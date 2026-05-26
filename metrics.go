@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"sync"
 	"time"
 
@@ -98,6 +99,7 @@ type managerImpl struct {
 	config     Config
 	collectors []Collector
 	client     *promwrite.Client
+	clientMu   sync.RWMutex
 	ctx        context.Context
 	cancel     context.CancelFunc
 	wg         sync.WaitGroup
@@ -109,6 +111,7 @@ type managerImpl struct {
 	lastResolve time.Time
 	dnsCfg      dnsConfig
 	dnsCache    map[string]dnsCacheEntry
+	dnsMu       sync.Mutex
 }
 
 type dnsConfig struct {
@@ -142,11 +145,6 @@ func NewManager(config Config) (Manager, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 
-	var client *promwrite.Client
-	if config.RemoteWriteURL != "" {
-		client = promwrite.NewClient(config.RemoteWriteURL)
-	}
-
 	// Parse target host for DNS refresh
 	var host string
 	if config.RemoteWriteURL != "" {
@@ -158,7 +156,6 @@ func NewManager(config Config) (Manager, error) {
 	mgr := &managerImpl{
 		config:     config,
 		collectors: []Collector{},
-		client:     client,
 		ctx:        ctx,
 		cancel:     cancel,
 		targetHost: host,
@@ -173,6 +170,7 @@ func NewManager(config Config) (Manager, error) {
 		},
 		dnsCache: make(map[string]dnsCacheEntry),
 	}
+	mgr.client = mgr.newRemoteWriteClient()
 	return mgr, nil
 }
 
@@ -198,7 +196,7 @@ func (m *managerImpl) RegisterCollector(collector Collector) {
 // Start implements Manager interface
 func (m *managerImpl) Start() error {
 	if m.client == nil && m.config.RemoteWriteURL != "" {
-		m.client = promwrite.NewClient(m.config.RemoteWriteURL)
+		m.setClient(m.newRemoteWriteClient())
 	}
 
 	if m.client == nil {
@@ -276,7 +274,8 @@ func (m *managerImpl) GetMetrics() []Metric {
 // writeMetrics sends collected metrics to remote write endpoint
 func (m *managerImpl) writeMetrics() error {
 	// Check if client is available
-	if m.client == nil {
+	client := m.getClient()
+	if client == nil {
 		return fmt.Errorf("no remote write client configured")
 	}
 
@@ -294,11 +293,15 @@ func (m *managerImpl) writeMetrics() error {
 		TimeSeries: tsList,
 	}
 
-	_, err := m.client.Write(ctx, req)
+	_, err := client.Write(ctx, req)
 	if err != nil {
 		// On DNS-related failures, try a forced DNS refresh once
 		if m.refreshDNS(true) {
-			_, retryErr := m.client.Write(ctx, req)
+			client = m.getClient()
+			if client == nil {
+				return fmt.Errorf("writing time series failed after dns refresh: no remote write client configured")
+			}
+			_, retryErr := client.Write(ctx, req)
 			if retryErr == nil {
 				return nil
 			}
@@ -317,6 +320,9 @@ func (m *managerImpl) RefreshDNS(force bool) bool {
 
 // refreshDNS resolves the target host and recreates the client if IP set changed
 func (m *managerImpl) refreshDNS(force bool) bool {
+	m.dnsMu.Lock()
+	defer m.dnsMu.Unlock()
+
 	if m.targetHost == "" {
 		return false
 	}
@@ -332,7 +338,7 @@ func (m *managerImpl) refreshDNS(force bool) bool {
 			m.resolvedIPs = ce.ips
 			m.lastResolve = time.Now()
 			if m.config.RemoteWriteURL != "" {
-				m.client = promwrite.NewClient(m.config.RemoteWriteURL)
+				m.setClient(m.newRemoteWriteClient())
 			}
 			if m.config.Logger != nil {
 				m.config.Logger.Info("DNS cache hit, refreshed client",
@@ -378,7 +384,7 @@ func (m *managerImpl) refreshDNS(force bool) bool {
 	if changed || force {
 		// Recreate client to force new connections
 		if m.config.RemoteWriteURL != "" {
-			m.client = promwrite.NewClient(m.config.RemoteWriteURL)
+			m.setClient(m.newRemoteWriteClient())
 			if m.config.Logger != nil {
 				m.config.Logger.Info("Refreshed remote write client after DNS update",
 					zap.String("host", m.targetHost), zap.Strings("ips", m.resolvedIPs))
@@ -389,16 +395,103 @@ func (m *managerImpl) refreshDNS(force bool) bool {
 	return false
 }
 
+func (m *managerImpl) getClient() *promwrite.Client {
+	m.clientMu.RLock()
+	defer m.clientMu.RUnlock()
+	return m.client
+}
+
+func (m *managerImpl) setClient(client *promwrite.Client) {
+	m.clientMu.Lock()
+	m.client = client
+	m.clientMu.Unlock()
+}
+
+func (m *managerImpl) newRemoteWriteClient() *promwrite.Client {
+	if m.config.RemoteWriteURL == "" {
+		return nil
+	}
+	if !m.dnsCfg.enabled || m.targetHost == "" || net.ParseIP(m.targetHost) != nil {
+		return promwrite.NewClient(m.config.RemoteWriteURL)
+	}
+
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	baseDialer := &net.Dialer{}
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil || !stringsEqualFold(host, m.targetHost) {
+			return baseDialer.DialContext(ctx, network, address)
+		}
+
+		ips, err := m.resolveHostForDial(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		var lastErr error
+		for _, ip := range ips {
+			conn, err := baseDialer.DialContext(ctx, network, net.JoinHostPort(ip, port))
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, fmt.Errorf("no resolved ips for %s", host)
+	}
+
+	return promwrite.NewClient(m.config.RemoteWriteURL, promwrite.HttpClient(&http.Client{
+		Timeout:   30 * time.Second,
+		Transport: transport,
+	}))
+}
+
+func (m *managerImpl) resolveHostForDial(ctx context.Context, host string) ([]string, error) {
+	m.dnsMu.Lock()
+	if ce, ok := m.dnsCache[host]; ok && time.Now().Before(ce.ttl) {
+		ips := append([]string(nil), ce.ips...)
+		m.resolvedIPs = ips
+		m.lastResolve = time.Now()
+		m.dnsMu.Unlock()
+		return ips, nil
+	}
+	m.dnsMu.Unlock()
+
+	resolveCtx, cancel := context.WithTimeout(ctx, m.dnsCfg.timeout)
+	defer cancel()
+
+	ips, err := m.resolveFastestWithContext(resolveCtx, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no dns result")
+	}
+
+	m.dnsMu.Lock()
+	ipCopy := append([]string(nil), ips...)
+	m.resolvedIPs = ipCopy
+	m.lastResolve = time.Now()
+	m.dnsCache[host] = dnsCacheEntry{ips: ipCopy, ttl: time.Now().Add(m.dnsCfg.cacheTTL)}
+	m.dnsMu.Unlock()
+	return ips, nil
+}
+
 // resolveFastest queries all configured resolvers concurrently and returns first success
 func (m *managerImpl) resolveFastest(host string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(m.ctx, m.dnsCfg.timeout)
 	defer cancel()
+	return m.resolveFastestWithContext(ctx, host)
+}
 
+func (m *managerImpl) resolveFastestWithContext(ctx context.Context, host string) ([]string, error) {
 	type result struct {
 		ips []string
 		err error
 	}
-	ch := make(chan result, 1)
+	attempts := 1 + len(m.dnsCfg.udpServers) + len(m.dnsCfg.tlsServers) + len(m.dnsCfg.dohEndpoints)
+	ch := make(chan result, attempts)
 	var wg sync.WaitGroup
 
 	// UDP servers
@@ -410,7 +503,7 @@ func (m *managerImpl) resolveFastest(host string) ([]string, error) {
 			ips, err := resolveUDP(ctx, host, s)
 			select {
 			case ch <- result{ips, err}:
-			default:
+			case <-ctx.Done():
 			}
 		}()
 	}
@@ -424,7 +517,7 @@ func (m *managerImpl) resolveFastest(host string) ([]string, error) {
 			ips, err := resolveTLS(ctx, host, s)
 			select {
 			case ch <- result{ips, err}:
-			default:
+			case <-ctx.Done():
 			}
 		}()
 	}
@@ -438,7 +531,7 @@ func (m *managerImpl) resolveFastest(host string) ([]string, error) {
 			ips, err := resolveDoH(ctx, host, e)
 			select {
 			case ch <- result{ips, err}:
-			default:
+			case <-ctx.Done():
 			}
 		}()
 	}
@@ -454,12 +547,11 @@ func (m *managerImpl) resolveFastest(host string) ([]string, error) {
 		}
 		select {
 		case ch <- result{ips, err}:
-		default:
+		case <-ctx.Done():
 		}
 	}()
 
 	var firstErr error
-	attempts := 1 + len(m.dnsCfg.udpServers) + len(m.dnsCfg.tlsServers) + len(m.dnsCfg.dohEndpoints)
 	for i := 0; i < attempts; i++ {
 		select {
 		case r := <-ch:
@@ -478,6 +570,26 @@ func (m *managerImpl) resolveFastest(host string) ([]string, error) {
 		firstErr = fmt.Errorf("no dns result")
 	}
 	return nil, firstErr
+}
+
+func stringsEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		ca := a[i]
+		cb := b[i]
+		if 'A' <= ca && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if 'A' <= cb && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
 }
 
 func resolveUDP(ctx context.Context, host, server string) ([]string, error) {
@@ -569,7 +681,7 @@ func stringSlicesEqual(a, b []string) bool {
 
 // convertToTimeSeries converts generic metrics to promwrite time series format
 func (m *managerImpl) convertToTimeSeries(metrics []Metric) []promwrite.TimeSeries {
-	var result []promwrite.TimeSeries
+	result := make([]promwrite.TimeSeries, 0, len(metrics))
 
 	prefix := fmt.Sprintf("%s_%s", m.config.Namespace, m.config.Subsystem)
 
@@ -579,13 +691,12 @@ func (m *managerImpl) convertToTimeSeries(metrics []Metric) []promwrite.TimeSeri
 		metricName := fmt.Sprintf("%s_%s", prefix, metric.Name)
 
 		labels := make([]promwrite.Label, 0, expectedCapacity)
-
-		labels = append(labels, []promwrite.Label{
-			{Name: "__name__", Value: metricName},
-			{Name: "_instance_", Value: m.config.InstanceIP},
-			{Name: "instance", Value: m.config.InstanceIP},
-			{Name: "_target_", Value: m.config.ServiceName},
-		}...)
+		labels = append(labels,
+			promwrite.Label{Name: "__name__", Value: metricName},
+			promwrite.Label{Name: "_instance_", Value: m.config.InstanceIP},
+			promwrite.Label{Name: "instance", Value: m.config.InstanceIP},
+			promwrite.Label{Name: "_target_", Value: m.config.ServiceName},
+		)
 
 		for k, v := range m.config.CustomLabels {
 			labels = append(labels, promwrite.Label{Name: k, Value: v})
@@ -594,6 +705,9 @@ func (m *managerImpl) convertToTimeSeries(metrics []Metric) []promwrite.TimeSeri
 		for k, v := range metric.Labels {
 			labels = append(labels, promwrite.Label{Name: k, Value: v})
 		}
+		sort.Slice(labels, func(i, j int) bool {
+			return labels[i].Name < labels[j].Name
+		})
 
 		ts := promwrite.TimeSeries{
 			Labels: labels,

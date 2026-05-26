@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -144,7 +145,8 @@ func (c *CounterCollector) Collect() []Metric {
 // LabeledCounterCollector provides labeled counter metrics
 type LabeledCounterCollector struct {
 	BaseCollector
-	values          map[string]*labeledCounterValue
+	values          map[string]map[uint64][]*labeledCounterValue
+	seriesCount     int
 	mutex           sync.RWMutex
 	seriesTTL       time.Duration
 	maxSeries       int
@@ -153,17 +155,18 @@ type LabeledCounterCollector struct {
 }
 
 type labeledCounterValue struct {
-	counter     *atomic.Int64
-	labelMap    map[string]string
+	metricName  string
+	labelPairs  []string
+	valueBits   atomic.Uint64
 	lastUpdated atomic.Int64
-	metricType  MetricType
+	metricType  atomic.Int32
 }
 
 // NewLabeledCounterCollector creates a new labeled counter collector
 func NewLabeledCounterCollector(name string, logger *zap.Logger) *LabeledCounterCollector {
 	return &LabeledCounterCollector{
 		BaseCollector:   NewBaseCollector(name, logger),
-		values:          make(map[string]*labeledCounterValue),
+		values:          make(map[string]map[uint64][]*labeledCounterValue),
 		seriesTTL:       60 * time.Minute,
 		maxSeries:       0, // 0 means no limit
 		cleanupInterval: 5 * time.Minute,
@@ -192,102 +195,108 @@ func (c *LabeledCounterCollector) ForceCleanup() {
 
 // Inc increments a labeled counter
 func (c *LabeledCounterCollector) Inc(metricName string, labels ...string) {
-	key := formatKey(metricName, labels)
+	labelHash := hashLabels(labels)
 	c.mutex.RLock()
-	valueEntry, exists := c.values[key]
+	valueEntry, exists := c.getValueEntryLocked(metricName, labelHash, labels)
 	c.mutex.RUnlock()
 
 	now := time.Now().UnixNano()
 	if !exists {
 		c.mutex.Lock()
-		if valueEntry, exists = c.values[key]; !exists {
-			labelMap := make(map[string]string, len(labels)/2)
-			for i := 0; i < len(labels); i += 2 {
-				if i+1 < len(labels) {
-					labelMap[labels[i]] = labels[i+1]
-				}
-			}
+		if valueEntry, exists = c.getValueEntryLocked(metricName, labelHash, labels); !exists {
 			valueEntry = &labeledCounterValue{
-				counter:    &atomic.Int64{},
-				labelMap:   labelMap,
-				metricType: Counter,
+				metricName: metricName,
+				labelPairs: append([]string(nil), labels...),
 			}
+			valueEntry.metricType.Store(int32(Counter))
 			valueEntry.lastUpdated.Store(now)
-			c.values[key] = valueEntry
+			c.setValueEntryLocked(metricName, labelHash, valueEntry)
 		}
 		c.mutex.Unlock()
 	}
 
-	valueEntry.counter.Add(1)
+	valueEntry.add(1, Counter)
 	valueEntry.lastUpdated.Store(now)
-	valueEntry.metricType = Counter
 }
 
 // Dec decrements a labeled counter
 func (c *LabeledCounterCollector) Dec(metricName string, labels ...string) {
-	key := formatKey(metricName, labels)
+	labelHash := hashLabels(labels)
 	c.mutex.RLock()
-	valueEntry, exists := c.values[key]
+	valueEntry, exists := c.getValueEntryLocked(metricName, labelHash, labels)
 	c.mutex.RUnlock()
 
 	if exists {
-		valueEntry.counter.Add(-1)
+		valueEntry.add(-1, Counter)
 		valueEntry.lastUpdated.Store(time.Now().UnixNano())
-		valueEntry.metricType = Counter
 	}
 }
 
 // Set sets a labeled counter to a specific value
 func (c *LabeledCounterCollector) Set(metricName string, value float64, labels ...string) {
-	key := formatKey(metricName, labels)
+	labelHash := hashLabels(labels)
 	c.mutex.RLock()
-	valueEntry, exists := c.values[key]
+	valueEntry, exists := c.getValueEntryLocked(metricName, labelHash, labels)
 	c.mutex.RUnlock()
 
 	now := time.Now().UnixNano()
 	if !exists {
 		c.mutex.Lock()
-		if valueEntry, exists = c.values[key]; !exists {
-			labelMap := make(map[string]string, len(labels)/2)
-			for i := 0; i < len(labels); i += 2 {
-				if i+1 < len(labels) {
-					labelMap[labels[i]] = labels[i+1]
-				}
-			}
+		if valueEntry, exists = c.getValueEntryLocked(metricName, labelHash, labels); !exists {
 			valueEntry = &labeledCounterValue{
-				counter:    &atomic.Int64{},
-				labelMap:   labelMap,
-				metricType: Gauge,
+				metricName: metricName,
+				labelPairs: append([]string(nil), labels...),
 			}
+			valueEntry.metricType.Store(int32(Gauge))
 			valueEntry.lastUpdated.Store(now)
-			c.values[key] = valueEntry
+			c.setValueEntryLocked(metricName, labelHash, valueEntry)
 		}
 		c.mutex.Unlock()
 	}
 
-	valueEntry.counter.Store(int64(value))
+	valueEntry.set(value, Gauge)
 	valueEntry.lastUpdated.Store(now)
-	valueEntry.metricType = Gauge
 }
 
 // Get gets the current value of a labeled counter
 func (c *LabeledCounterCollector) Get(metricName string, labels ...string) int64 {
-	key := formatKey(metricName, labels)
+	labelHash := hashLabels(labels)
 	c.mutex.RLock()
-	valueEntry, exists := c.values[key]
+	valueEntry, exists := c.getValueEntryLocked(metricName, labelHash, labels)
 	c.mutex.RUnlock()
 
 	if !exists {
 		return 0
 	}
-	return valueEntry.counter.Load()
+	return int64(valueEntry.getValue())
 }
 
 // Delete removes a specific labeled counter entry
 func (c *LabeledCounterCollector) Delete(metricName string, labels ...string) {
-	key := formatKey(metricName, labels)
+	labelHash := hashLabels(labels)
 	c.mutex.Lock()
-	delete(c.values, key)
+	if entries, ok := c.values[metricName]; ok {
+		bucket := entries[labelHash]
+		removed := false
+		for i, valueEntry := range bucket {
+			if labelsEqual(valueEntry.labelPairs, labels) {
+				bucket = append(bucket[:i], bucket[i+1:]...)
+				if len(bucket) == 0 {
+					delete(entries, labelHash)
+				} else {
+					entries[labelHash] = bucket
+				}
+				removed = true
+				break
+			}
+		}
+		if removed {
+			c.seriesCount--
+		}
+		if len(entries) == 0 {
+			delete(c.values, metricName)
+		}
+	}
 	c.mutex.Unlock()
 }
 
@@ -296,24 +305,33 @@ func (c *LabeledCounterCollector) Collect() []Metric {
 	c.mutex.RLock()
 	now := time.Now()
 
-	metrics := make([]Metric, 0, len(c.values))
+	valueCount := c.valueCountLocked()
+	metrics := make([]Metric, 0, valueCount)
 
-	for key, valueEntry := range c.values {
-		metricName, _ := parseKey(key)
+	for _, entries := range c.values {
+		for _, bucket := range entries {
+			for _, valueEntry := range bucket {
+				value, metricType, labels := valueEntry.snapshot()
 
-		metrics = append(metrics, Metric{
-			Name:       metricName,
-			Value:      float64(valueEntry.counter.Load()),
-			Labels:     valueEntry.labelMap,
-			MetricType: valueEntry.metricType,
-			Timestamp:  now,
-		})
+				metrics = append(metrics, Metric{
+					Name:       valueEntry.metricName,
+					Value:      value,
+					Labels:     labels,
+					MetricType: metricType,
+					Timestamp:  now,
+				})
+			}
+		}
 	}
+	seriesTTL := c.seriesTTL
+	maxSeries := c.maxSeries
+	cleanupInterval := c.cleanupInterval
+	lastCleanup := c.lastCleanup
 	c.mutex.RUnlock()
 
 	// Periodic cleanup - Force more frequent cleanup for memory protection
-	if c.seriesTTL > 0 || c.maxSeries > 0 {
-		if time.Since(c.lastCleanup) >= c.cleanupInterval || c.maxSeries > 0 && len(c.values) > c.maxSeries {
+	if seriesTTL > 0 || maxSeries > 0 {
+		if now.Sub(lastCleanup) >= cleanupInterval || maxSeries > 0 && valueCount > maxSeries {
 			c.cleanup(now)
 		}
 	}
@@ -325,7 +343,7 @@ func (c *LabeledCounterCollector) cleanup(now time.Time) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 
-	initialCount := len(c.values)
+	initialCount := c.valueCountLocked()
 	c.lastCleanup = now
 
 	ttlCleaned := 0
@@ -334,36 +352,74 @@ func (c *LabeledCounterCollector) cleanup(now time.Time) {
 	// TTL cleanup
 	if c.seriesTTL > 0 {
 		cutoff := now.Add(-c.seriesTTL).UnixNano()
-		for k, v := range c.values {
-			if v.lastUpdated.Load() < cutoff {
-				delete(c.values, k)
-				ttlCleaned++
+		for metricName, entries := range c.values {
+			for labelHash, bucket := range entries {
+				filtered := bucket[:0]
+				for _, v := range bucket {
+					if v.lastUpdated.Load() < cutoff {
+						ttlCleaned++
+						c.seriesCount--
+						continue
+					}
+					filtered = append(filtered, v)
+				}
+				if len(filtered) == 0 {
+					delete(entries, labelHash)
+				} else {
+					entries[labelHash] = filtered
+				}
+			}
+			if len(entries) == 0 {
+				delete(c.values, metricName)
 			}
 		}
 	}
 
 	// Max series cleanup (LRU eviction)
-	if c.maxSeries > 0 && len(c.values) > c.maxSeries {
+	if c.maxSeries > 0 && c.valueCountLocked() > c.maxSeries {
 		pairs := make([]struct {
-			key  string
-			last int64
-		}, 0, len(c.values))
-		for k, v := range c.values {
-			pairs = append(pairs, struct {
-				key  string
-				last int64
-			}{key: k, last: v.lastUpdated.Load()})
+			metricName string
+			labelHash  uint64
+			valueEntry *labeledCounterValue
+			last       int64
+		}, 0, c.valueCountLocked())
+		for metricName, entries := range c.values {
+			for labelHash, bucket := range entries {
+				for _, v := range bucket {
+					pairs = append(pairs, struct {
+						metricName string
+						labelHash  uint64
+						valueEntry *labeledCounterValue
+						last       int64
+					}{metricName: metricName, labelHash: labelHash, valueEntry: v, last: v.lastUpdated.Load()})
+				}
+			}
 		}
 		sort.Slice(pairs, func(i, j int) bool { return pairs[i].last < pairs[j].last })
-		excess := len(c.values) - c.maxSeries
+		excess := c.valueCountLocked() - c.maxSeries
 		for i := 0; i < excess; i++ {
-			delete(c.values, pairs[i].key)
+			entries := c.values[pairs[i].metricName]
+			bucket := entries[pairs[i].labelHash]
+			var removed bool
+			bucket, removed = removeValueEntry(bucket, pairs[i].valueEntry)
+			if !removed {
+				continue
+			}
+			c.seriesCount--
+			if len(bucket) == 0 {
+				delete(entries, pairs[i].labelHash)
+			} else {
+				entries[pairs[i].labelHash] = bucket
+			}
+			if len(entries) == 0 {
+				delete(c.values, pairs[i].metricName)
+			}
 			maxSeriesCleaned++
 		}
 	}
 
-	finalCount := len(c.values)
-	if ttlCleaned > 0 || maxSeriesCleaned > 0 {
+	finalCount := c.valueCountLocked()
+	if c.logger != nil && (ttlCleaned > 0 || maxSeriesCleaned > 0) {
 		c.logger.Info("cleaned up metrics",
 			zap.String("collector", c.name),
 			zap.Int("initial_count", initialCount),
@@ -402,9 +458,11 @@ func (h *HistogramCollector) RegisterHistogram(name string, buckets []float64) {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
 
+	bucketCopy := append([]float64(nil), buckets...)
+	sort.Float64s(bucketCopy)
 	h.histograms[name] = &histogram{
-		buckets: buckets,
-		counts:  make([]atomic.Int64, len(buckets)+1), // +1 for infinity bucket
+		buckets: bucketCopy,
+		counts:  make([]atomic.Int64, len(bucketCopy)+1), // +1 for infinity bucket
 	}
 }
 
@@ -417,22 +475,9 @@ func (h *HistogramCollector) Observe(name string, value float64) {
 	if !exists {
 		h.mutex.Lock()
 		if hist, exists = h.histograms[name]; !exists {
-			// Default buckets for response times (microseconds)
-			defaultBuckets := []float64{
-				0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 7.5,
-				10, 15, 22.5, 33.75, 50.625, 75.9375, 113.90625, 170.859375,
-				256.2890625, 384.43359375, 576.650390625, 864.9755859375, 1297.46337890625,
-				1946.195068359375, 2919.2926025390625, 4378.93890380859375, 6568.408355712891,
-				9852.612533569336, 14778.918800354004, 22168.378200531006, 33252.5673007965,
-				49878.85095119475, 74818.27642679212, 112227.41464018819, 168341.12196028227,
-				252511.6829404234, 378767.5244106351, 568151.2866159527, 852226.9299239291,
-				1278340.3948858936, 1917510.5923288405, 2876265.888493261, 4314398.832739891,
-				6471598.249109836, 9707397.373664754, 14561096.060497131, 21841644.090745698,
-				32762466.136118546, 49143699.20417782, 73715548.80626673,
-			}
 			hist = &histogram{
-				buckets: defaultBuckets,
-				counts:  make([]atomic.Int64, len(defaultBuckets)+1),
+				buckets: defaultHistogramBuckets,
+				counts:  make([]atomic.Int64, len(defaultHistogramBuckets)+1),
 			}
 			h.histograms[name] = hist
 		}
@@ -446,10 +491,9 @@ func (h *HistogramCollector) Observe(name string, value float64) {
 	hist.count.Add(1)
 
 	// Find appropriate bucket
-	i := 0
-	for i < len(hist.buckets) && value > hist.buckets[i] {
-		i++
-	}
+	i := sort.Search(len(hist.buckets), func(i int) bool {
+		return value <= hist.buckets[i]
+	})
 	hist.counts[i].Add(1)
 }
 
@@ -484,11 +528,11 @@ func (h *HistogramCollector) Collect() []Metric {
 		buckets, counts := getBucketsAndCountsSafely(hist)
 		cumulativeSum := int64(0)
 
-		for i := 0; i < len(buckets); i++ {
+		for i := 0; i < len(counts); i++ {
 			cumulativeSum += counts[i]
 
 			le := "+Inf"
-			if i < len(buckets)-1 {
+			if i < len(buckets) {
 				le = formatBucketLabel(buckets[i])
 			}
 
@@ -507,18 +551,116 @@ func (h *HistogramCollector) Collect() []Metric {
 
 // Helper functions
 
-// formatKey combines metric name and labels into a key
-func formatKey(metricName string, labels []string) string {
-	return metricName + "|" + strings.Join(labels, "|")
+func (c *LabeledCounterCollector) getValueEntryLocked(metricName string, labelHash uint64, labels []string) (*labeledCounterValue, bool) {
+	entries, ok := c.values[metricName]
+	if !ok {
+		return nil, false
+	}
+	for _, valueEntry := range entries[labelHash] {
+		if labelsEqual(valueEntry.labelPairs, labels) {
+			return valueEntry, true
+		}
+	}
+	return nil, false
 }
 
-// parseKey parses a key back into metric name and labels
-func parseKey(key string) (string, []string) {
-	parts := strings.Split(key, "|")
-	if len(parts) == 0 {
-		return "", []string{}
+func (c *LabeledCounterCollector) setValueEntryLocked(metricName string, labelHash uint64, valueEntry *labeledCounterValue) {
+	entries, ok := c.values[metricName]
+	if !ok {
+		entries = make(map[uint64][]*labeledCounterValue)
+		c.values[metricName] = entries
 	}
-	return parts[0], parts[1:]
+	entries[labelHash] = append(entries[labelHash], valueEntry)
+	c.seriesCount++
+}
+
+func (c *LabeledCounterCollector) valueCountLocked() int {
+	return c.seriesCount
+}
+
+func labelsEqual(a []string, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func hashLabels(labels []string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+
+	hash := uint64(offset64)
+	for _, label := range labels {
+		for i := 0; i < len(label); i++ {
+			hash ^= uint64(label[i])
+			hash *= prime64
+		}
+		hash ^= 0xff
+		hash *= prime64
+	}
+	return hash
+}
+
+func removeValueEntry(bucket []*labeledCounterValue, valueEntry *labeledCounterValue) ([]*labeledCounterValue, bool) {
+	for i, candidate := range bucket {
+		if candidate == valueEntry {
+			return append(bucket[:i], bucket[i+1:]...), true
+		}
+	}
+	return bucket, false
+}
+
+func labelsToMap(labels []string) map[string]string {
+	labelMap := make(map[string]string, len(labels)/2)
+	for i := 0; i < len(labels); i += 2 {
+		if i+1 < len(labels) {
+			labelMap[labels[i]] = labels[i+1]
+		}
+	}
+	return labelMap
+}
+
+func copyLabels(labels map[string]string) map[string]string {
+	if len(labels) == 0 {
+		return map[string]string{}
+	}
+	copied := make(map[string]string, len(labels))
+	for k, v := range labels {
+		copied[k] = v
+	}
+	return copied
+}
+
+func (v *labeledCounterValue) add(delta float64, metricType MetricType) {
+	for {
+		oldBits := v.valueBits.Load()
+		oldValue := math.Float64frombits(oldBits)
+		newBits := math.Float64bits(oldValue + delta)
+		if v.valueBits.CompareAndSwap(oldBits, newBits) {
+			break
+		}
+	}
+	v.metricType.Store(int32(metricType))
+}
+
+func (v *labeledCounterValue) set(value float64, metricType MetricType) {
+	v.valueBits.Store(math.Float64bits(value))
+	v.metricType.Store(int32(metricType))
+}
+
+func (v *labeledCounterValue) getValue() float64 {
+	return math.Float64frombits(v.valueBits.Load())
+}
+
+func (v *labeledCounterValue) snapshot() (float64, MetricType, map[string]string) {
+	return v.getValue(), MetricType(v.metricType.Load()), labelsToMap(v.labelPairs)
 }
 
 // getSumSafely safely gets histogram sum
@@ -540,4 +682,17 @@ func getBucketsAndCountsSafely(h *histogram) ([]float64, []int64) {
 // formatBucketLabel formats bucket label
 func formatBucketLabel(value float64) string {
 	return strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.6g", value), "0"), ".")
+}
+
+var defaultHistogramBuckets = []float64{
+	0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 7.5,
+	10, 15, 22.5, 33.75, 50.625, 75.9375, 113.90625, 170.859375,
+	256.2890625, 384.43359375, 576.650390625, 864.9755859375, 1297.46337890625,
+	1946.195068359375, 2919.2926025390625, 4378.93890380859375, 6568.408355712891,
+	9852.612533569336, 14778.918800354004, 22168.378200531006, 33252.5673007965,
+	49878.85095119475, 74818.27642679212, 112227.41464018819, 168341.12196028227,
+	252511.6829404234, 378767.5244106351, 568151.2866159527, 852226.9299239291,
+	1278340.3948858936, 1917510.5923288405, 2876265.888493261, 4314398.832739891,
+	6471598.249109836, 9707397.373664754, 14561096.060497131, 21841644.090745698,
+	32762466.136118546, 49143699.20417782, 73715548.80626673,
 }

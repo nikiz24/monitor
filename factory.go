@@ -3,6 +3,7 @@ package monitor
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -11,85 +12,90 @@ import (
 // Global monitor instance
 var (
 	globalManager         Manager
-	globalCounters        *CounterCollector
-	globalHistograms      *HistogramCollector
-	globalLabeledCounters *LabeledCounterCollector
-	initOnce              sync.Once
+	globalCounters        atomic.Pointer[CounterCollector]
+	globalHistograms      atomic.Pointer[HistogramCollector]
+	globalLabeledCounters atomic.Pointer[LabeledCounterCollector]
+	globalMu              sync.RWMutex
 )
 
 // Init initializes the global monitoring system
 func Init(config Config) error {
-	var initErr error
+	globalMu.Lock()
+	defer globalMu.Unlock()
 
-	initOnce.Do(func() {
-		mgr, err := NewManager(config)
-		if err != nil {
-			initErr = err
-			return
-		}
+	if globalManager != nil {
+		return nil
+	}
 
-		globalCounters = NewCounterCollector("counters", config.Logger)
-		mgr.RegisterCollector(globalCounters)
+	mgr, err := NewManager(config)
+	if err != nil {
+		return err
+	}
 
-		globalHistograms = NewHistogramCollector("histograms", config.Logger)
-		mgr.RegisterCollector(globalHistograms)
+	counters := NewCounterCollector("counters", config.Logger)
+	mgr.RegisterCollector(counters)
 
-		globalLabeledCounters = NewLabeledCounterCollector("labeled_counters", config.Logger)
-		globalLabeledCounters.SetTTL(60 * time.Minute)
-		mgr.RegisterCollector(globalLabeledCounters)
+	histograms := NewHistogramCollector("histograms", config.Logger)
+	mgr.RegisterCollector(histograms)
 
-		if err := mgr.Start(); err != nil {
-			initErr = err
-			return
-		}
+	labeledCounters := NewLabeledCounterCollector("labeled_counters", config.Logger)
+	labeledCounters.SetTTL(60 * time.Minute)
+	mgr.RegisterCollector(labeledCounters)
 
-		globalManager = mgr
+	if err := mgr.Start(); err != nil {
+		mgr.Stop()
+		return err
+	}
 
-		if config.Logger != nil {
-			config.Logger.Info("monitor system initialized",
-				zap.String("namespace", config.Namespace),
-				zap.String("subsystem", config.Subsystem),
-				zap.String("service", config.ServiceName))
-		}
-	})
+	globalCounters.Store(counters)
+	globalHistograms.Store(histograms)
+	globalLabeledCounters.Store(labeledCounters)
+	globalManager = mgr
 
-	return initErr
+	if config.Logger != nil {
+		config.Logger.Info("monitor system initialized",
+			zap.String("namespace", config.Namespace),
+			zap.String("subsystem", config.Subsystem),
+			zap.String("service", config.ServiceName))
+	}
+
+	return nil
 }
 
 // Counter functions
 
 // IncrementCounter increments a counter by 1
 func IncrementCounter(name string) {
-	if globalCounters != nil {
-		globalCounters.Inc(name)
+	if counters := getGlobalCounters(); counters != nil {
+		counters.Inc(name)
 	}
 }
 
 // DecrementCounter decrements a counter by 1
 func DecrementCounter(name string) {
-	if globalCounters != nil {
-		globalCounters.Add(name, -1)
+	if counters := getGlobalCounters(); counters != nil {
+		counters.Add(name, -1)
 	}
 }
 
 // AddCounter adds a specific value to a counter
 func AddCounter(name string, delta int64) {
-	if globalCounters != nil {
-		globalCounters.Add(name, delta)
+	if counters := getGlobalCounters(); counters != nil {
+		counters.Add(name, delta)
 	}
 }
 
 // SetCounter sets a counter to a specific value
 func SetCounter(name string, value int64) {
-	if globalCounters != nil {
-		globalCounters.Set(name, value)
+	if counters := getGlobalCounters(); counters != nil {
+		counters.Set(name, value)
 	}
 }
 
 // GetCounter gets the current value of a counter
 func GetCounter(name string) int64 {
-	if globalCounters != nil {
-		return globalCounters.Get(name)
+	if counters := getGlobalCounters(); counters != nil {
+		return counters.Get(name)
 	}
 	return 0
 }
@@ -99,37 +105,37 @@ func GetCounter(name string) int64 {
 // IncrementLabeledCounter increments a labeled counter
 // labels should be provided as [key1, value1, key2, value2, ...]
 func IncrementLabeledCounter(name string, labels ...string) {
-	if globalLabeledCounters != nil {
-		globalLabeledCounters.Inc(name, labels...)
+	if counters := getGlobalLabeledCounters(); counters != nil {
+		counters.Inc(name, labels...)
 	}
 }
 
 // DecrementLabeledCounter decrements a labeled counter
 func DecrementLabeledCounter(name string, labels ...string) {
-	if globalLabeledCounters != nil {
-		globalLabeledCounters.Dec(name, labels...)
+	if counters := getGlobalLabeledCounters(); counters != nil {
+		counters.Dec(name, labels...)
 	}
 }
 
 // SetLabeledCounter sets a labeled counter to a specific value
 func SetLabeledCounter(name string, value float64, labels ...string) {
-	if globalLabeledCounters != nil {
-		globalLabeledCounters.Set(name, value, labels...)
+	if counters := getGlobalLabeledCounters(); counters != nil {
+		counters.Set(name, value, labels...)
 	}
 }
 
 // GetLabeledCounter gets the current value of a labeled counter
 func GetLabeledCounter(name string, labels ...string) int64 {
-	if globalLabeledCounters != nil {
-		return globalLabeledCounters.Get(name, labels...)
+	if counters := getGlobalLabeledCounters(); counters != nil {
+		return counters.Get(name, labels...)
 	}
 	return 0
 }
 
 // DeleteLabeledCounter deletes a specific labeled counter
 func DeleteLabeledCounter(name string, labels ...string) {
-	if globalLabeledCounters != nil {
-		globalLabeledCounters.Delete(name, labels...)
+	if counters := getGlobalLabeledCounters(); counters != nil {
+		counters.Delete(name, labels...)
 	}
 }
 
@@ -137,15 +143,15 @@ func DeleteLabeledCounter(name string, labels ...string) {
 
 // ObserveHistogram records a value in a histogram
 func ObserveHistogram(name string, value float64) {
-	if globalHistograms != nil {
-		globalHistograms.Observe(name, value)
+	if histograms := getGlobalHistograms(); histograms != nil {
+		histograms.Observe(name, value)
 	}
 }
 
 // RegisterHistogramBuckets registers custom histogram buckets
 func RegisterHistogramBuckets(name string, buckets []float64) {
-	if globalHistograms != nil {
-		globalHistograms.RegisterHistogram(name, buckets)
+	if histograms := getGlobalHistograms(); histograms != nil {
+		histograms.RegisterHistogram(name, buckets)
 	}
 }
 
@@ -153,28 +159,33 @@ func RegisterHistogramBuckets(name string, buckets []float64) {
 
 // RegisterCollector registers a custom metrics collector
 func RegisterCollector(collector Collector) error {
-	if globalManager == nil {
+	manager := getGlobalManager()
+	if manager == nil {
 		return fmt.Errorf("global monitor is not initialized")
 	}
 
-	globalManager.RegisterCollector(collector)
+	manager.RegisterCollector(collector)
 	return nil
 }
 
 // Shutdown shuts down the global monitoring system
 func Shutdown() {
-	if globalManager != nil {
-		globalManager.Stop()
-		globalManager = nil
-		globalCounters = nil
-		globalHistograms = nil
-		globalLabeledCounters = nil
+	globalMu.Lock()
+	manager := globalManager
+	globalManager = nil
+	globalCounters.Store(nil)
+	globalHistograms.Store(nil)
+	globalLabeledCounters.Store(nil)
+	globalMu.Unlock()
+
+	if manager != nil {
+		manager.Stop()
 	}
 }
 
 // HealthCheck performs a health check on the monitoring system
 func HealthCheck() error {
-	if globalManager == nil {
+	if getGlobalManager() == nil {
 		return fmt.Errorf("monitor system not initialized")
 	}
 
@@ -186,12 +197,13 @@ func HealthCheck() error {
 // RefreshConnection attempts to refresh the remote write connection
 // This is useful for DNS changes or network connectivity issues
 func RefreshConnection() error {
-	if globalManager == nil {
+	manager := getGlobalManager()
+	if manager == nil {
 		return fmt.Errorf("monitor system not initialized")
 	}
 
 	// Get the underlying implementation to access refresh functionality
-	if impl, ok := globalManager.(*managerImpl); ok {
+	if impl, ok := manager.(*managerImpl); ok {
 		// Force a DNS refresh if DNS is enabled
 		refreshed := impl.RefreshDNS(true)
 		if refreshed {
@@ -209,19 +221,21 @@ func RefreshConnection() error {
 func GetStatus() map[string]interface{} {
 	status := make(map[string]interface{})
 
-	if globalManager == nil {
+	manager := getGlobalManager()
+	if manager == nil {
 		status["initialized"] = false
 		status["error"] = "monitor system not initialized"
 		return status
 	}
 
 	status["initialized"] = true
-	status["counters_available"] = globalCounters != nil
-	status["histograms_available"] = globalHistograms != nil
-	status["labeled_counters_available"] = globalLabeledCounters != nil
+	counters := getGlobalCounters()
+	status["counters_available"] = counters != nil
+	status["histograms_available"] = getGlobalHistograms() != nil
+	status["labeled_counters_available"] = getGlobalLabeledCounters() != nil
 
 	// Get some basic metrics for health check
-	if globalCounters != nil {
+	if counters != nil {
 		status["total_connections"] = GetCounter("total_connections")
 		status["heartbeat"] = GetCounter("monitor_heartbeat")
 	}
@@ -232,12 +246,13 @@ func GetStatus() map[string]interface{} {
 // ForceWrite immediately writes all current metrics to the remote endpoint
 // This is useful for health checks and testing
 func ForceWrite() error {
-	if globalManager == nil {
+	manager := getGlobalManager()
+	if manager == nil {
 		return fmt.Errorf("monitor system not initialized")
 	}
 
 	// Get the underlying implementation to access write functionality
-	if impl, ok := globalManager.(*managerImpl); ok {
+	if impl, ok := manager.(*managerImpl); ok {
 		return impl.writeMetrics()
 	}
 
@@ -249,8 +264,26 @@ func ForceWrite() error {
 // NewApplicationCollector creates an application-specific collector
 func NewApplicationCollector(name string, logger *zap.Logger) *LabeledCounterCollector {
 	collector := NewLabeledCounterCollector(name, logger)
-	if globalManager != nil {
-		globalManager.RegisterCollector(collector)
+	if manager := getGlobalManager(); manager != nil {
+		manager.RegisterCollector(collector)
 	}
 	return collector
+}
+
+func getGlobalManager() Manager {
+	globalMu.RLock()
+	defer globalMu.RUnlock()
+	return globalManager
+}
+
+func getGlobalCounters() *CounterCollector {
+	return globalCounters.Load()
+}
+
+func getGlobalHistograms() *HistogramCollector {
+	return globalHistograms.Load()
+}
+
+func getGlobalLabeledCounters() *LabeledCounterCollector {
+	return globalLabeledCounters.Load()
 }
