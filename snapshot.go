@@ -52,20 +52,25 @@ type snapshot struct {
 }
 
 type snapshotBuildConfig struct {
-	capturedAt   time.Time
-	namespace    string
-	subsystem    string
-	commonLabels []SnapshotLabel
-	maxBytes     int64
+	capturedAt    time.Time
+	namespace     string
+	subsystem     string
+	commonLabels  []SnapshotLabel
+	maxBytes      int64
+	maxLabels     int
+	maxLabelBytes int
 }
 
+// SnapshotAppender is valid only for the synchronous duration of a
+// SnapshotCollector.CollectTo call. Collectors must not retain it or use it
+// concurrently.
 type SnapshotAppender interface {
 	AppendScalar(name string, metricType MetricType, value float64, labels []SnapshotLabel) error
 	AppendHistogram(name string, histogram *dto.Histogram, labels []SnapshotLabel) error
 }
 
 type SnapshotCollector interface {
-	Name() string
+	Collector
 	CollectTo(SnapshotAppender) error
 }
 
@@ -74,8 +79,7 @@ type snapshotPairAppender interface {
 }
 
 type builderSample struct {
-	familyName string
-	metricType MetricType
+	familyID   uint32
 	value      float64
 	labelStart uint32
 	labelCount uint16
@@ -83,26 +87,43 @@ type builderSample struct {
 }
 
 type seriesRef struct {
-	name       string
+	familyID   uint32
 	labelStart uint32
 	labelCount uint16
 }
 
+type builderFamily struct {
+	name       string
+	metricType MetricType
+}
+
+type preparedFamily struct {
+	id         uint32
+	name       string
+	metricType MetricType
+	isNew      bool
+}
+
 type snapshotBuilder struct {
-	capturedAt      time.Time
-	namespace       string
-	subsystem       string
-	commonLabels    []snapshotLabel
-	commonNames     map[string]struct{}
-	families        map[string]MetricType
-	samples         []builderSample
-	labels          []snapshotLabel
-	series          map[uint64]seriesRef
-	collisionSeries map[uint64][]seriesRef
-	hashSeries      func(string, []snapshotLabel) uint64
-	estimatedBytes  int64
-	maxBytes        int64
-	finished        bool
+	capturedAt       time.Time
+	namespace        string
+	subsystem        string
+	commonLabels     []snapshotLabel
+	commonNames      map[string]struct{}
+	commonLabelBytes int64
+	families         []builderFamily
+	familyIDs        map[string]uint32
+	familyPrefixLen  int
+	samples          []builderSample
+	labels           []snapshotLabel
+	series           map[uint64]seriesRef
+	collisionSeries  map[uint64][]seriesRef
+	hashSeries       func(string, []snapshotLabel) uint64
+	estimatedBytes   int64
+	maxBytes         int64
+	maxLabels        int
+	maxLabelBytes    int
+	finished         bool
 }
 
 const (
@@ -115,7 +136,12 @@ const (
 )
 
 func newSnapshotBuilder(config snapshotBuildConfig) (*snapshotBuilder, error) {
+	if len(config.commonLabels) > math.MaxUint16 {
+		return nil, ErrSnapshotLimit
+	}
 	estimate := snapshotBaseEstimate
+	commonLabelBytes := int64(0)
+	common := make([]snapshotLabel, len(config.commonLabels))
 	for i, label := range config.commonLabels {
 		if !validPrometheusName(label.Name, false) {
 			return nil, fmt.Errorf("%w: invalid common label name %q", ErrInvalidLabels, label.Name)
@@ -123,10 +149,11 @@ func newSnapshotBuilder(config snapshotBuildConfig) (*snapshotBuilder, error) {
 		if !utf8.ValidString(label.Value) {
 			return nil, fmt.Errorf("%w: common label %q has an invalid UTF-8 value", ErrInvalidLabels, label.Name)
 		}
-		for previous := 0; previous < i; previous++ {
-			if config.commonLabels[previous].Name == label.Name {
-				return nil, fmt.Errorf("%w: duplicate common label %q", ErrLabelConflict, label.Name)
-			}
+		common[i] = snapshotLabel{Name: strings.Clone(label.Name), Value: strings.Clone(label.Value)}
+		var ok bool
+		commonLabelBytes, ok = addEstimate(commonLabelBytes, int64(len(label.Name))+int64(len(label.Value)))
+		if !ok {
+			return nil, ErrSnapshotLimit
 		}
 		added, ok := addEstimate(estimate, labelEstimate(label))
 		if !ok {
@@ -134,28 +161,33 @@ func newSnapshotBuilder(config snapshotBuildConfig) (*snapshotBuilder, error) {
 		}
 		estimate = added
 	}
+	sortSnapshotLabels(common)
+	if duplicate, ok := duplicateSnapshotLabelName(common); ok {
+		return nil, fmt.Errorf("%w: duplicate common label %q", ErrLabelConflict, duplicate)
+	}
 	if config.maxBytes > 0 && estimate > config.maxBytes {
 		return nil, ErrSnapshotLimit
 	}
 
-	common := make([]snapshotLabel, len(config.commonLabels))
 	commonNames := make(map[string]struct{}, len(config.commonLabels))
-	for i, label := range config.commonLabels {
-		common[i] = snapshotLabel{Name: strings.Clone(label.Name), Value: strings.Clone(label.Value)}
-		commonNames[common[i].Name] = struct{}{}
+	for _, label := range common {
+		commonNames[label.Name] = struct{}{}
 	}
-	sortSnapshotLabels(common)
 
 	builder := &snapshotBuilder{
-		capturedAt:     config.capturedAt,
-		namespace:      strings.Clone(config.namespace),
-		subsystem:      strings.Clone(config.subsystem),
-		commonLabels:   common,
-		commonNames:    commonNames,
-		families:       make(map[string]MetricType),
-		series:         make(map[uint64]seriesRef),
-		estimatedBytes: estimate,
-		maxBytes:       config.maxBytes,
+		capturedAt:       config.capturedAt,
+		namespace:        strings.Clone(config.namespace),
+		subsystem:        strings.Clone(config.subsystem),
+		commonLabels:     common,
+		commonNames:      commonNames,
+		commonLabelBytes: commonLabelBytes,
+		familyIDs:        make(map[string]uint32),
+		familyPrefixLen:  len(config.namespace) + len(config.subsystem) + 2,
+		series:           make(map[uint64]seriesRef),
+		estimatedBytes:   estimate,
+		maxBytes:         config.maxBytes,
+		maxLabels:        config.maxLabels,
+		maxLabelBytes:    config.maxLabelBytes,
 	}
 	builder.hashSeries = func(name string, labels []snapshotLabel) uint64 {
 		return hashSnapshotSeries(name, builder.commonLabels, labels)
@@ -177,11 +209,16 @@ func (b *snapshotBuilder) AppendHistogram(name string, histogram *dto.Histogram,
 	if err := validateSnapshotHistogram(histogram); err != nil {
 		return err
 	}
-	dtoBytes, ok := estimateHistogramBytes(histogram)
+	clonedHistogram := proto.Clone(histogram).(*dto.Histogram)
+	if buckets := clonedHistogram.Bucket; len(buckets) > 0 && math.IsInf(buckets[len(buckets)-1].GetUpperBound(), 1) {
+		buckets[len(buckets)-1] = nil
+		clonedHistogram.Bucket = buckets[:len(buckets)-1]
+	}
+	dtoBytes, ok := estimateHistogramBytes(clonedHistogram)
 	if !ok {
 		return ErrSnapshotLimit
 	}
-	return b.appendWithDTO(name, Histogram, 0, histogram, dtoBytes, labels)
+	return b.appendWithDTO(name, Histogram, 0, clonedHistogram, dtoBytes, labels)
 }
 
 func (b *snapshotBuilder) appendScalarPairs(name string, metricType MetricType, value float64, labelPairs []string) error {
@@ -194,43 +231,53 @@ func (b *snapshotBuilder) appendScalarPairs(name string, metricType MetricType, 
 	if len(labelPairs)%2 != 0 {
 		return fmt.Errorf("%w: labels must be key/value pairs", ErrInvalidLabels)
 	}
-	if len(labelPairs)/2 > math.MaxUint16 {
-		return ErrSnapshotLimit
-	}
-	qualifiedName, err := b.prepareFamily(name, metricType)
-	if err != nil {
-		return err
-	}
-	labelBytes := int64(0)
+	labelCount := len(labelPairs) / 2
+	labelBytes, labelDataBytes := int64(0), int64(0)
 	for i := 0; i < len(labelPairs); i += 2 {
-		name, value := labelPairs[i], labelPairs[i+1]
-		if err := b.validatePairLabel(labelPairs, i, name, value); err != nil {
+		labelName, labelValue := labelPairs[i], labelPairs[i+1]
+		if err := b.validateSampleLabel(labelName, labelValue); err != nil {
 			return err
 		}
 		var ok bool
-		labelBytes, ok = addEstimate(labelBytes, snapshotLabelEstimate+int64(len(name))+int64(len(value)))
+		dataBytes := int64(len(labelName)) + int64(len(labelValue))
+		labelDataBytes, ok = addEstimate(labelDataBytes, dataBytes)
+		if !ok {
+			return ErrSnapshotLimit
+		}
+		labelBytes, ok = addEstimate(labelBytes, snapshotLabelEstimate+dataBytes)
 		if !ok {
 			return ErrSnapshotLimit
 		}
 	}
-	charge, err := b.prepareCharge(qualifiedName, len(labelPairs)/2, labelBytes, 0)
+	if err := b.validateLabelLimits(labelCount, labelDataBytes); err != nil {
+		return err
+	}
+	family, err := b.prepareFamily(name, metricType)
+	if err != nil {
+		return err
+	}
+	charge, err := b.prepareCharge(family, labelCount, labelBytes, 0)
 	if err != nil {
 		return err
 	}
 
-	labelStart := len(b.labels)
+	originalLabels := b.labels
+	labelStart := len(originalLabels)
 	for i := 0; i < len(labelPairs); i += 2 {
 		b.labels = append(b.labels, snapshotLabel{Name: strings.Clone(labelPairs[i]), Value: strings.Clone(labelPairs[i+1])})
 	}
 	labels := b.labels[labelStart:]
 	sortSnapshotLabels(labels)
-	hash := b.hashSeries(qualifiedName, labels)
-	if b.isDuplicate(hash, qualifiedName, labels) {
-		clear(b.labels[labelStart:])
-		b.labels = b.labels[:labelStart]
-		return fmt.Errorf("%w: %q", ErrDuplicateSeries, qualifiedName)
+	if duplicate, ok := duplicateSnapshotLabelName(labels); ok {
+		b.rollbackLabels(originalLabels, labelStart)
+		return fmt.Errorf("%w: duplicate label %q", ErrLabelConflict, duplicate)
 	}
-	b.commitAppend(qualifiedName, metricType, value, nil, charge, uint32(labelStart), uint16(len(labels)), hash)
+	hash := b.hashSeries(family.name, labels)
+	if b.isDuplicate(hash, family.id, labels) {
+		b.rollbackLabels(originalLabels, labelStart)
+		return fmt.Errorf("%w: %q", ErrDuplicateSeries, family.name)
+	}
+	b.commitAppend(family, value, nil, charge, uint32(labelStart), uint16(len(labels)), hash)
 	return nil
 }
 
@@ -254,64 +301,77 @@ func (b *snapshotBuilder) appendWithDTO(name string, metricType MetricType, valu
 	if b.finished {
 		return ErrSnapshotFinished
 	}
-	if len(labels) > math.MaxUint16 {
-		return ErrSnapshotLimit
-	}
-	if err := b.validateSampleLabels(labels); err != nil {
-		return err
-	}
-	qualifiedName, err := b.prepareFamily(name, metricType)
-	if err != nil {
-		return err
-	}
-	labelBytes := int64(0)
+	labelBytes, labelDataBytes := int64(0), int64(0)
 	for _, label := range labels {
+		if err := b.validateSampleLabel(label.Name, label.Value); err != nil {
+			return err
+		}
 		var ok bool
-		labelBytes, ok = addEstimate(labelBytes, labelEstimate(label))
+		dataBytes := int64(len(label.Name)) + int64(len(label.Value))
+		labelDataBytes, ok = addEstimate(labelDataBytes, dataBytes)
+		if !ok {
+			return ErrSnapshotLimit
+		}
+		labelBytes, ok = addEstimate(labelBytes, snapshotLabelEstimate+dataBytes)
 		if !ok {
 			return ErrSnapshotLimit
 		}
 	}
-	charge, err := b.prepareCharge(qualifiedName, len(labels), labelBytes, dtoBytes)
+	if err := b.validateLabelLimits(len(labels), labelDataBytes); err != nil {
+		return err
+	}
+	family, err := b.prepareFamily(name, metricType)
+	if err != nil {
+		return err
+	}
+	charge, err := b.prepareCharge(family, len(labels), labelBytes, dtoBytes)
 	if err != nil {
 		return err
 	}
 
-	prepared := make([]snapshotLabel, len(labels))
-	for i, label := range labels {
-		prepared[i] = snapshotLabel{Name: strings.Clone(label.Name), Value: strings.Clone(label.Value)}
+	originalLabels := b.labels
+	labelStart := len(originalLabels)
+	for _, label := range labels {
+		b.labels = append(b.labels, snapshotLabel{Name: strings.Clone(label.Name), Value: strings.Clone(label.Value)})
 	}
+	prepared := b.labels[labelStart:]
 	sortSnapshotLabels(prepared)
-	hash := b.hashSeries(qualifiedName, prepared)
-	if b.isDuplicate(hash, qualifiedName, prepared) {
-		return fmt.Errorf("%w: %q", ErrDuplicateSeries, qualifiedName)
+	if duplicate, ok := duplicateSnapshotLabelName(prepared); ok {
+		b.rollbackLabels(originalLabels, labelStart)
+		return fmt.Errorf("%w: duplicate label %q", ErrLabelConflict, duplicate)
+	}
+	hash := b.hashSeries(family.name, prepared)
+	if b.isDuplicate(hash, family.id, prepared) {
+		b.rollbackLabels(originalLabels, labelStart)
+		return fmt.Errorf("%w: %q", ErrDuplicateSeries, family.name)
 	}
 
-	var clonedHistogram *dto.Histogram
-	if histogram != nil {
-		clonedHistogram = proto.Clone(histogram).(*dto.Histogram)
-	}
-	labelStart := uint32(len(b.labels))
-	b.labels = append(b.labels, prepared...)
-	b.commitAppend(qualifiedName, metricType, value, clonedHistogram, charge, labelStart, uint16(len(prepared)), hash)
+	b.commitAppend(family, value, histogram, charge, uint32(labelStart), uint16(len(prepared)), hash)
 	return nil
 }
 
-func (b *snapshotBuilder) prepareFamily(name string, metricType MetricType) (string, error) {
+func (b *snapshotBuilder) prepareFamily(name string, metricType MetricType) (preparedFamily, error) {
 	if err := validateMetricName(name); err != nil {
-		return "", err
+		return preparedFamily{}, err
+	}
+	if familyID, exists := b.familyIDs[name]; exists {
+		family := b.families[familyID]
+		if family.metricType != metricType {
+			return preparedFamily{}, fmt.Errorf("%w: %q is %d and %d", ErrMetricTypeConflict, family.name, family.metricType, metricType)
+		}
+		return preparedFamily{id: familyID, name: family.name, metricType: family.metricType}, nil
+	}
+	if len(b.families) == math.MaxUint32 {
+		return preparedFamily{}, ErrSnapshotLimit
 	}
 	qualifiedName := fullyQualifiedMetricName(b.namespace, b.subsystem, name)
 	if err := validateMetricName(qualifiedName); err != nil {
-		return "", err
+		return preparedFamily{}, err
 	}
-	if current, exists := b.families[qualifiedName]; exists && current != metricType {
-		return "", fmt.Errorf("%w: %q is %d and %d", ErrMetricTypeConflict, qualifiedName, current, metricType)
-	}
-	return qualifiedName, nil
+	return preparedFamily{id: uint32(len(b.families)), name: qualifiedName, metricType: metricType, isNew: true}, nil
 }
 
-func (b *snapshotBuilder) prepareCharge(qualifiedName string, labelCount int, labelBytes, dtoBytes int64) (int64, error) {
+func (b *snapshotBuilder) prepareCharge(family preparedFamily, labelCount int, labelBytes, dtoBytes int64) (int64, error) {
 	if uint64(len(b.labels))+uint64(labelCount) > math.MaxUint32 || len(b.samples) == math.MaxUint32 {
 		return 0, ErrSnapshotLimit
 	}
@@ -323,8 +383,8 @@ func (b *snapshotBuilder) prepareCharge(qualifiedName string, labelCount int, la
 	if !ok {
 		return 0, ErrSnapshotLimit
 	}
-	if _, exists := b.families[qualifiedName]; !exists {
-		charge, ok = addEstimate(charge, snapshotFamilyEstimate+int64(len(qualifiedName)))
+	if family.isNew {
+		charge, ok = addEstimate(charge, snapshotFamilyEstimate+int64(len(family.name)))
 		if !ok {
 			return 0, ErrSnapshotLimit
 		}
@@ -335,15 +395,15 @@ func (b *snapshotBuilder) prepareCharge(qualifiedName string, labelCount int, la
 	return charge, nil
 }
 
-func (b *snapshotBuilder) commitAppend(qualifiedName string, metricType MetricType, value float64, histogram *dto.Histogram, charge int64, labelStart uint32, labelCount uint16, hash uint64) {
-	ref := seriesRef{name: strings.Clone(qualifiedName), labelStart: labelStart, labelCount: labelCount}
-	b.addSeries(hash, ref)
-	if _, exists := b.families[qualifiedName]; !exists {
-		b.families[ref.name] = metricType
+func (b *snapshotBuilder) commitAppend(family preparedFamily, value float64, histogram *dto.Histogram, charge int64, labelStart uint32, labelCount uint16, hash uint64) {
+	if family.isNew {
+		b.families = append(b.families, builderFamily{name: family.name, metricType: family.metricType})
+		b.familyIDs[family.name[b.familyPrefixLen:]] = family.id
 	}
+	ref := seriesRef{familyID: family.id, labelStart: labelStart, labelCount: labelCount}
+	b.addSeries(hash, ref)
 	b.samples = append(b.samples, builderSample{
-		familyName: ref.name,
-		metricType: metricType,
+		familyID:   family.id,
 		value:      value,
 		labelStart: labelStart,
 		labelCount: labelCount,
@@ -352,30 +412,7 @@ func (b *snapshotBuilder) commitAppend(qualifiedName string, metricType MetricTy
 	b.estimatedBytes += charge
 }
 
-func (b *snapshotBuilder) validateSampleLabels(labels []SnapshotLabel) error {
-	for i, label := range labels {
-		if !validPrometheusName(label.Name, false) {
-			return fmt.Errorf("%w: invalid label name %q", ErrInvalidLabels, label.Name)
-		}
-		if !utf8.ValidString(label.Value) {
-			return fmt.Errorf("%w: label %q has an invalid UTF-8 value", ErrInvalidLabels, label.Name)
-		}
-		if isReservedLabel(label.Name) {
-			return fmt.Errorf("%w: label %q is reserved", ErrLabelConflict, label.Name)
-		}
-		if _, exists := b.commonNames[label.Name]; exists {
-			return fmt.Errorf("%w: label %q conflicts with common label", ErrLabelConflict, label.Name)
-		}
-		for previous := 0; previous < i; previous++ {
-			if labels[previous].Name == label.Name {
-				return fmt.Errorf("%w: duplicate label %q", ErrLabelConflict, label.Name)
-			}
-		}
-	}
-	return nil
-}
-
-func (b *snapshotBuilder) validatePairLabel(pairs []string, index int, name, value string) error {
+func (b *snapshotBuilder) validateSampleLabel(name, value string) error {
 	if !validPrometheusName(name, false) {
 		return fmt.Errorf("%w: invalid label name %q", ErrInvalidLabels, name)
 	}
@@ -388,12 +425,24 @@ func (b *snapshotBuilder) validatePairLabel(pairs []string, index int, name, val
 	if _, exists := b.commonNames[name]; exists {
 		return fmt.Errorf("%w: label %q conflicts with common label", ErrLabelConflict, name)
 	}
-	for previous := 0; previous < index; previous += 2 {
-		if pairs[previous] == name {
-			return fmt.Errorf("%w: duplicate label %q", ErrLabelConflict, name)
-		}
+	return nil
+}
+
+func (b *snapshotBuilder) validateLabelLimits(labelCount int, labelDataBytes int64) error {
+	totalCount := uint64(len(b.commonLabels)) + uint64(labelCount)
+	if totalCount > math.MaxUint16 || b.maxLabels > 0 && totalCount > uint64(b.maxLabels) {
+		return ErrSnapshotLimit
+	}
+	totalBytes, ok := addEstimate(b.commonLabelBytes, labelDataBytes)
+	if !ok || b.maxLabelBytes > 0 && totalBytes > int64(b.maxLabelBytes) {
+		return ErrSnapshotLimit
 	}
 	return nil
+}
+
+func (b *snapshotBuilder) rollbackLabels(original []snapshotLabel, appendedStart int) {
+	clear(b.labels[appendedStart:])
+	b.labels = original
 }
 
 func (b *snapshotBuilder) checkEstimate(charge int64) error {
@@ -404,24 +453,24 @@ func (b *snapshotBuilder) checkEstimate(charge int64) error {
 	return nil
 }
 
-func (b *snapshotBuilder) isDuplicate(hash uint64, name string, labels []snapshotLabel) bool {
+func (b *snapshotBuilder) isDuplicate(hash uint64, familyID uint32, labels []snapshotLabel) bool {
 	first, exists := b.series[hash]
 	if !exists {
 		return false
 	}
-	if b.seriesEqual(first, name, labels) {
+	if b.seriesEqual(first, familyID, labels) {
 		return true
 	}
 	for _, ref := range b.collisionSeries[hash] {
-		if b.seriesEqual(ref, name, labels) {
+		if b.seriesEqual(ref, familyID, labels) {
 			return true
 		}
 	}
 	return false
 }
 
-func (b *snapshotBuilder) seriesEqual(ref seriesRef, name string, labels []snapshotLabel) bool {
-	if ref.name != name || int(ref.labelCount) != len(labels) {
+func (b *snapshotBuilder) seriesEqual(ref seriesRef, familyID uint32, labels []snapshotLabel) bool {
+	if ref.familyID != familyID || int(ref.labelCount) != len(labels) {
 		return false
 	}
 	stored := b.labels[int(ref.labelStart) : int(ref.labelStart)+int(ref.labelCount)]
@@ -429,17 +478,12 @@ func (b *snapshotBuilder) seriesEqual(ref seriesRef, name string, labels []snaps
 }
 
 func (b *snapshotBuilder) addSeries(hash uint64, ref seriesRef) {
-	first, exists := b.series[hash]
-	if !exists {
+	if _, exists := b.series[hash]; !exists {
 		b.series[hash] = ref
 		return
 	}
 	if b.collisionSeries == nil {
 		b.collisionSeries = make(map[uint64][]seriesRef)
-	}
-	if _, exists := b.collisionSeries[hash]; !exists {
-		b.collisionSeries[hash] = []seriesRef{first, ref}
-		return
 	}
 	b.collisionSeries[hash] = append(b.collisionSeries[hash], ref)
 }
@@ -452,8 +496,10 @@ func (b *snapshotBuilder) Finish() (*snapshot, error) {
 
 	sort.Slice(b.samples, func(i, j int) bool {
 		left, right := b.samples[i], b.samples[j]
-		if left.familyName != right.familyName {
-			return left.familyName < right.familyName
+		leftFamily := b.families[left.familyID]
+		rightFamily := b.families[right.familyID]
+		if leftFamily.name != rightFamily.name {
+			return leftFamily.name < rightFamily.name
 		}
 		return compareSnapshotLabels(b.sampleLabels(left), b.sampleLabels(right)) < 0
 	})
@@ -462,10 +508,11 @@ func (b *snapshotBuilder) Finish() (*snapshot, error) {
 	labels := make([]snapshotLabel, 0, len(b.labels))
 	families := make([]snapshotFamily, 0, len(b.families))
 	for _, pending := range b.samples {
-		if len(families) == 0 || families[len(families)-1].Name != pending.familyName {
+		family := b.families[pending.familyID]
+		if len(families) == 0 || families[len(families)-1].Name != family.name {
 			families = append(families, snapshotFamily{
-				Name:        pending.familyName,
-				MetricType:  pending.metricType,
+				Name:        family.name,
+				MetricType:  family.metricType,
 				SampleStart: uint32(len(samples)),
 			})
 		}
@@ -491,6 +538,7 @@ func (b *snapshotBuilder) Finish() (*snapshot, error) {
 	}
 	b.commonLabels = nil
 	b.families = nil
+	b.familyIDs = nil
 	b.samples = nil
 	b.labels = nil
 	b.series = nil
@@ -510,13 +558,21 @@ func fullyQualifiedMetricName(namespace, subsystem, name string) string {
 }
 
 func validateSnapshotHistogram(histogram *dto.Histogram) error {
-	if histogram == nil || histogram.SampleCount == nil || histogram.SampleSum == nil || histogram.SampleCountFloat != nil {
+	// Created timestamps are rejected with native fields because canonical
+	// classic histogram output has no path that preserves them.
+	if histogram == nil || histogram.SampleCount == nil || histogram.SampleSum == nil || histogram.SampleCountFloat != nil ||
+		histogram.CreatedTimestamp != nil || histogram.Schema != nil || histogram.ZeroThreshold != nil ||
+		histogram.ZeroCount != nil || histogram.ZeroCountFloat != nil || len(histogram.NegativeSpan) != 0 ||
+		len(histogram.NegativeDelta) != 0 || len(histogram.NegativeCount) != 0 || len(histogram.PositiveSpan) != 0 ||
+		len(histogram.PositiveDelta) != 0 || len(histogram.PositiveCount) != 0 || len(histogram.Exemplars) != 0 ||
+		len(histogram.ProtoReflect().GetUnknown()) != 0 {
 		return ErrMalformedHistogram
 	}
 	var previousBound float64
 	var previousCount uint64
 	for i, bucket := range histogram.Bucket {
-		if bucket == nil || bucket.CumulativeCount == nil || bucket.UpperBound == nil || bucket.CumulativeCountFloat != nil {
+		if bucket == nil || bucket.CumulativeCount == nil || bucket.UpperBound == nil || bucket.CumulativeCountFloat != nil ||
+			bucket.Exemplar != nil || len(bucket.ProtoReflect().GetUnknown()) != 0 {
 			return ErrMalformedHistogram
 		}
 		bound := bucket.GetUpperBound()
@@ -782,6 +838,15 @@ func sortSnapshotLabels(labels []snapshotLabel) {
 		}
 		return labels[i].Value < labels[j].Value
 	})
+}
+
+func duplicateSnapshotLabelName(labels []snapshotLabel) (string, bool) {
+	for i := 1; i < len(labels); i++ {
+		if labels[i-1].Name == labels[i].Name {
+			return labels[i].Name, true
+		}
+	}
+	return "", false
 }
 
 func compareSnapshotLabels(left, right []snapshotLabel) int {

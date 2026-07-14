@@ -417,15 +417,21 @@ func (m *managerImpl) buildSnapshot(ctx context.Context) (*snapshot, error) {
 	m.mutex.RUnlock()
 
 	maxBytes := int64(0)
+	maxLabels := 0
+	maxLabelBytes := 0
 	if m.exporterConfig != nil {
 		maxBytes = m.exporterConfig.MaxSnapshotBytes
+		maxLabels = m.exporterConfig.MaxLabelsPerSeries
+		maxLabelBytes = m.exporterConfig.MaxLabelBytesPerSeries
 	}
 	builder, err := newSnapshotBuilder(snapshotBuildConfig{
-		capturedAt:   time.Now(),
-		namespace:    m.config.Namespace,
-		subsystem:    m.config.Subsystem,
-		commonLabels: m.commonLabels,
-		maxBytes:     maxBytes,
+		capturedAt:    time.Now(),
+		namespace:     m.config.Namespace,
+		subsystem:     m.config.Subsystem,
+		commonLabels:  m.commonLabels,
+		maxBytes:      maxBytes,
+		maxLabels:     maxLabels,
+		maxLabelBytes: maxLabelBytes,
 	})
 	if err != nil {
 		return nil, err

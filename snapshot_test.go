@@ -6,11 +6,14 @@ import (
 	"math"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	dto "github.com/prometheus/client_model/go"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type snapshotLegacyCollector struct {
@@ -74,6 +77,11 @@ func newTestSnapshotBuilder(t *testing.T, mutate ...func(*snapshotBuildConfig)) 
 		t.Fatal(err)
 	}
 	return b
+}
+
+func configureSnapshotLabelLimits(config *snapshotBuildConfig, maxLabels, maxLabelBytes int) {
+	config.maxLabels = maxLabels
+	config.maxLabelBytes = maxLabelBytes
 }
 
 func newSnapshotOnlyManager(t *testing.T, collectors ...Collector) *managerImpl {
@@ -174,6 +182,83 @@ func TestSnapshotBuilderUsesExactComparisonForHashCollisions(t *testing.T) {
 	if len(b.collisionSeries) != 1 {
 		t.Fatalf("collision index entries = %d, want 1", len(b.collisionSeries))
 	}
+	if got := len(b.collisionSeries[7]); got != 1 {
+		t.Fatalf("collision refs = %d, want only the additional ref", got)
+	}
+	if err := b.AppendScalar("other_value", Gauge, 4, []SnapshotLabel{{Name: "route", Value: "/a"}}); err != nil {
+		t.Fatalf("same labels in a different colliding family rejected: %v", err)
+	}
+}
+
+func TestSnapshotBuilderInternsFamilyNameOnce(t *testing.T) {
+	const sampleCount = 256
+	metricName := "metric_" + strings.Repeat("x", 8<<10)
+	qualifiedName := "app_test_" + metricName
+	perSample := snapshotSampleEstimate + snapshotLabelEstimate + int64(len("series")) + int64(len(strconv.Itoa(sampleCount)))
+	budget := snapshotBaseEstimate + snapshotFamilyEstimate + int64(len(qualifiedName)) + sampleCount*perSample
+	b := newTestSnapshotBuilder(t, func(c *snapshotBuildConfig) {
+		c.commonLabels = nil
+		c.maxBytes = budget
+	})
+
+	for i := 0; i < sampleCount; i++ {
+		if err := b.AppendScalar(metricName, Gauge, float64(i), []SnapshotLabel{{Name: "series", Value: strconv.Itoa(i)}}); err != nil {
+			t.Fatalf("append %d under one-name budget: %v", i, err)
+		}
+	}
+	if len(b.families) != 1 || len(b.familyIDs) != 1 {
+		t.Fatalf("family intern state = %d families, %d IDs; want 1 and 1", len(b.families), len(b.familyIDs))
+	}
+	if got := retainedBuilderFamilyNameBackings(b); got != 1 {
+		t.Fatalf("builder retained %d distinct family-name backings for one family, want 1", got)
+	}
+	if b.estimatedBytes > budget {
+		t.Fatalf("estimated bytes = %d, budget = %d", b.estimatedBytes, budget)
+	}
+	if _, retained := reflect.TypeOf(builderSample{}).FieldByName("metricType"); retained {
+		t.Fatal("builderSample retains a per-series metric type; want type interned only in builderFamily")
+	}
+}
+
+func retainedBuilderFamilyNameBackings(b *snapshotBuilder) int {
+	backings := make(map[uintptr]struct{})
+	addString := func(value string) {
+		if value != "" {
+			backings[uintptr(unsafe.Pointer(unsafe.StringData(value)))] = struct{}{}
+		}
+	}
+	addStringField := func(value reflect.Value, fieldName string) {
+		field := value.FieldByName(fieldName)
+		if !field.IsValid() || field.Kind() != reflect.String || field.Len() == 0 {
+			return
+		}
+		addString(field.String())
+	}
+	familyStore := reflect.ValueOf(b).Elem().FieldByName("families")
+	switch familyStore.Kind() {
+	case reflect.Map:
+		for _, key := range familyStore.MapKeys() {
+			if key.Kind() == reflect.String {
+				addString(key.String())
+			}
+		}
+	case reflect.Slice:
+		for i := 0; i < familyStore.Len(); i++ {
+			addStringField(familyStore.Index(i), "name")
+		}
+	}
+	for _, sample := range b.samples {
+		addStringField(reflect.ValueOf(sample), "familyName")
+	}
+	for _, ref := range b.series {
+		addStringField(reflect.ValueOf(ref), "name")
+	}
+	for _, refs := range b.collisionSeries {
+		for _, ref := range refs {
+			addStringField(reflect.ValueOf(ref), "name")
+		}
+	}
+	return len(backings)
 }
 
 func TestSnapshotBuilderRejectsFamilyTypeConflictAndSummary(t *testing.T) {
@@ -243,6 +328,49 @@ func TestSnapshotBuilderRejectsInvalidCommonLabels(t *testing.T) {
 	}
 }
 
+func TestSnapshotBuilderEnforcesFullLabelLimits(t *testing.T) {
+	tests := []struct {
+		name          string
+		pairs         bool
+		maxLabels     int
+		maxLabelBytes int
+		want          error
+	}{
+		{name: "public exact count", maxLabels: 2},
+		{name: "public count one over", maxLabels: 1, want: ErrSnapshotLimit},
+		{name: "public exact bytes", maxLabelBytes: 5},
+		{name: "public bytes one over", maxLabelBytes: 4, want: ErrSnapshotLimit},
+		{name: "pairs exact count", pairs: true, maxLabels: 2},
+		{name: "pairs count one over", pairs: true, maxLabels: 1, want: ErrSnapshotLimit},
+		{name: "pairs exact bytes", pairs: true, maxLabelBytes: 5},
+		{name: "pairs bytes one over", pairs: true, maxLabelBytes: 4, want: ErrSnapshotLimit},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) {
+				config.commonLabels = []SnapshotLabel{{Name: "c", Value: "v"}}
+				configureSnapshotLabelLimits(config, tt.maxLabels, tt.maxLabelBytes)
+			})
+			var err error
+			if tt.pairs {
+				err = b.appendScalarPairs("value", Gauge, 1, []string{"a", "bc"})
+			} else {
+				err = b.AppendScalar("value", Gauge, 1, []SnapshotLabel{{Name: "a", Value: "bc"}})
+			}
+			if !errors.Is(err, tt.want) {
+				t.Fatalf("error = %v, want %v", err, tt.want)
+			}
+			wantSamples := 1
+			if tt.want != nil {
+				wantSamples = 0
+			}
+			if len(b.samples) != wantSamples {
+				t.Fatalf("samples = %d, want %d", len(b.samples), wantSamples)
+			}
+		})
+	}
+}
+
 func TestSnapshotBuilderLimitIsAtomic(t *testing.T) {
 	b := newTestSnapshotBuilder(t)
 	if err := b.AppendScalar("kept", Gauge, 1, nil); err != nil {
@@ -258,6 +386,57 @@ func TestSnapshotBuilderLimitIsAtomic(t *testing.T) {
 	}
 	if len(s.Families) != 1 || len(s.Samples) != 1 || s.Families[0].Name != "app_test_kept" {
 		t.Fatalf("partial rejected series remained: families=%#v samples=%#v", s.Families, s.Samples)
+	}
+}
+
+func TestSnapshotBuilderDuplicatePairRollbackRestoresLabelBacking(t *testing.T) {
+	b := newTestSnapshotBuilder(t)
+	pairs := []string{"route", "/v1"}
+	if err := b.appendScalarPairs("requests", Counter, 1, pairs); err != nil {
+		t.Fatal(err)
+	}
+	b.labels = b.labels[:len(b.labels):len(b.labels)]
+	originalLabels := b.labels
+	originalPointer := unsafe.SliceData(b.labels)
+	originalEstimate := b.estimatedBytes
+	originalSamples := len(b.samples)
+	originalFamilies := len(b.families)
+	originalSeries := len(b.series)
+	originalCollisions := len(b.collisionSeries)
+
+	if err := b.appendScalarPairs("requests", Counter, 2, pairs); !errors.Is(err, ErrDuplicateSeries) {
+		t.Fatalf("duplicate error = %v, want ErrDuplicateSeries", err)
+	}
+	if len(b.labels) != len(originalLabels) || cap(b.labels) != cap(originalLabels) || unsafe.SliceData(b.labels) != originalPointer {
+		t.Fatalf("label header after rollback = len %d cap %d ptr %p, want len %d cap %d ptr %p", len(b.labels), cap(b.labels), unsafe.SliceData(b.labels), len(originalLabels), cap(originalLabels), originalPointer)
+	}
+	if !reflect.DeepEqual(b.labels, originalLabels) {
+		t.Fatalf("labels after rollback = %#v, want %#v", b.labels, originalLabels)
+	}
+	if b.estimatedBytes != originalEstimate || len(b.samples) != originalSamples || len(b.families) != originalFamilies || len(b.series) != originalSeries || len(b.collisionSeries) != originalCollisions {
+		t.Fatalf("duplicate rollback changed state: estimate=%d samples=%d families=%d series=%d collisions=%d", b.estimatedBytes, len(b.samples), len(b.families), len(b.series), len(b.collisionSeries))
+	}
+}
+
+func TestSnapshotBuilderDuplicatePublicRollbackRestoresLabelBacking(t *testing.T) {
+	b := newTestSnapshotBuilder(t)
+	labels := []SnapshotLabel{{Name: "route", Value: "/v1"}}
+	if err := b.AppendScalar("requests", Counter, 1, labels); err != nil {
+		t.Fatal(err)
+	}
+	b.labels = b.labels[:len(b.labels):len(b.labels)]
+	originalLabels := b.labels
+	originalPointer := unsafe.SliceData(b.labels)
+	originalEstimate := b.estimatedBytes
+
+	if err := b.AppendScalar("requests", Counter, 2, labels); !errors.Is(err, ErrDuplicateSeries) {
+		t.Fatalf("duplicate error = %v, want ErrDuplicateSeries", err)
+	}
+	if len(b.labels) != len(originalLabels) || cap(b.labels) != cap(originalLabels) || unsafe.SliceData(b.labels) != originalPointer {
+		t.Fatalf("label header after rollback = len %d cap %d ptr %p, want len %d cap %d ptr %p", len(b.labels), cap(b.labels), unsafe.SliceData(b.labels), len(originalLabels), cap(originalLabels), originalPointer)
+	}
+	if !reflect.DeepEqual(b.labels, originalLabels) || b.estimatedBytes != originalEstimate || len(b.samples) != 1 || len(b.families) != 1 || len(b.series) != 1 {
+		t.Fatalf("duplicate rollback changed builder: labels=%#v estimate=%d samples=%d families=%d series=%d", b.labels, b.estimatedBytes, len(b.samples), len(b.families), len(b.series))
 	}
 }
 
@@ -314,6 +493,31 @@ func TestSnapshotBuilderBaseEstimateBoundaries(t *testing.T) {
 	}
 	if first.EstimatedBytes != config.maxBytes || len(first.Families) != 1 || len(first.Samples) != 1 {
 		t.Fatalf("first snapshot=%#v, want one sample at %d estimated bytes", first, config.maxBytes)
+	}
+}
+
+func TestSnapshotBuilderEnforcesUint16FullLabelCount(t *testing.T) {
+	labelPairs := make([]string, 0, 2*math.MaxUint16)
+	for i := 0; i < math.MaxUint16; i++ {
+		labelPairs = append(labelPairs, "label_"+strconv.Itoa(i), "x")
+	}
+
+	exact := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) { config.commonLabels = nil })
+	if err := exact.appendScalarPairs("value", Gauge, 1, labelPairs); err != nil {
+		t.Fatalf("exact uint16 label count rejected: %v", err)
+	}
+	if got := len(exact.labels); got != math.MaxUint16 {
+		t.Fatalf("stored labels = %d, want %d", got, math.MaxUint16)
+	}
+
+	over := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) {
+		config.commonLabels = []SnapshotLabel{{Name: "common", Value: "x"}}
+	})
+	if err := over.appendScalarPairs("value", Gauge, 1, labelPairs); !errors.Is(err, ErrSnapshotLimit) {
+		t.Fatalf("one-over uint16 error = %v, want ErrSnapshotLimit", err)
+	}
+	if len(over.labels) != 0 || len(over.samples) != 0 || len(over.families) != 0 {
+		t.Fatalf("one-over append changed builder: labels=%d samples=%d families=%d", len(over.labels), len(over.samples), len(over.families))
 	}
 }
 
@@ -394,6 +598,60 @@ func TestSnapshotBuilderAcceptsTerminalInfinityHistogramBucket(t *testing.T) {
 	if err := b.AppendHistogram("latency", h, nil); err != nil {
 		t.Fatalf("valid terminal +Inf bucket rejected: %v", err)
 	}
+	if len(h.Bucket) != 2 {
+		t.Fatalf("AppendHistogram mutated input buckets: %#v", h.Bucket)
+	}
+	s, err := b.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := s.Samples[0].Histogram
+	if got := stored.GetSampleCount(); got != count {
+		t.Fatalf("stored sample count = %d, want %d", got, count)
+	}
+	if got := stored.Bucket; len(got) != 1 || got[0].GetUpperBound() != finiteBound || math.IsInf(got[0].GetUpperBound(), 0) {
+		t.Fatalf("stored buckets = %#v, want only the finite bucket", got)
+	}
+}
+
+func TestSnapshotBuilderRejectsUnsupportedHistogramFields(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*dto.Histogram)
+	}{
+		{name: "float sample count", mutate: func(h *dto.Histogram) { value := 1.0; h.SampleCountFloat = &value }},
+		{name: "created timestamp", mutate: func(h *dto.Histogram) { h.CreatedTimestamp = timestamppb.New(time.Unix(1, 0)) }},
+		{name: "schema", mutate: func(h *dto.Histogram) { value := int32(1); h.Schema = &value }},
+		{name: "zero threshold", mutate: func(h *dto.Histogram) { value := 0.001; h.ZeroThreshold = &value }},
+		{name: "zero count", mutate: func(h *dto.Histogram) { value := uint64(1); h.ZeroCount = &value }},
+		{name: "float zero count", mutate: func(h *dto.Histogram) { value := 1.0; h.ZeroCountFloat = &value }},
+		{name: "negative span", mutate: func(h *dto.Histogram) { h.NegativeSpan = []*dto.BucketSpan{{}} }},
+		{name: "negative delta", mutate: func(h *dto.Histogram) { h.NegativeDelta = []int64{1} }},
+		{name: "negative count", mutate: func(h *dto.Histogram) { h.NegativeCount = []float64{1} }},
+		{name: "positive span", mutate: func(h *dto.Histogram) { h.PositiveSpan = []*dto.BucketSpan{{}} }},
+		{name: "positive delta", mutate: func(h *dto.Histogram) { h.PositiveDelta = []int64{1} }},
+		{name: "positive count", mutate: func(h *dto.Histogram) { h.PositiveCount = []float64{1} }},
+		{name: "native exemplar", mutate: func(h *dto.Histogram) { h.Exemplars = []*dto.Exemplar{{}} }},
+		{name: "bucket float count", mutate: func(h *dto.Histogram) { value := 1.0; h.Bucket[0].CumulativeCountFloat = &value }},
+		{name: "bucket exemplar", mutate: func(h *dto.Histogram) { h.Bucket[0].Exemplar = &dto.Exemplar{} }},
+		{name: "unknown histogram field", mutate: func(h *dto.Histogram) { h.ProtoReflect().SetUnknown([]byte{0x80, 0x06, 0x01}) }},
+		{name: "unknown bucket field", mutate: func(h *dto.Histogram) { h.Bucket[0].ProtoReflect().SetUnknown([]byte{0x80, 0x06, 0x01}) }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			count, sum, cumulative, bound := uint64(1), 1.0, uint64(1), 1.0
+			histogram := &dto.Histogram{
+				SampleCount: &count,
+				SampleSum:   &sum,
+				Bucket:      []*dto.Bucket{{CumulativeCount: &cumulative, UpperBound: &bound}},
+			}
+			tt.mutate(histogram)
+			b := newTestSnapshotBuilder(t)
+			if err := b.AppendHistogram("latency", histogram, nil); !errors.Is(err, ErrMalformedHistogram) {
+				t.Fatalf("error = %v, want ErrMalformedHistogram", err)
+			}
+		})
+	}
 }
 
 func TestBuildSnapshotUsesFastPathLegacyFallbackAndReleasesManagerLock(t *testing.T) {
@@ -461,6 +719,25 @@ func TestBuildSnapshotUsesSingleCaptureTimeAndCopiesLegacyMap(t *testing.T) {
 				t.Fatalf("legacy map mutated snapshot: %q", got)
 			}
 		}
+	}
+}
+
+func TestBuildSnapshotPushOnlyAllowsLargeLegacyLabelSet(t *testing.T) {
+	const labelCount = 10_000
+	labels := make(map[string]string, labelCount)
+	for i := 0; i < labelCount; i++ {
+		labels["label_"+strconv.Itoa(i)] = "x"
+	}
+	m := newSnapshotOnlyManager(t, snapshotLegacyCollector{name: "legacy", metrics: []Metric{{Name: "value", Value: 1, Labels: labels, MetricType: Gauge}}})
+	if m.exporterConfig != nil {
+		t.Fatalf("push-only manager unexpectedly has exporter config: %#v", m.exporterConfig)
+	}
+	s, err := m.buildSnapshot(context.Background())
+	if err != nil {
+		t.Fatalf("large push-only label set rejected: %v", err)
+	}
+	if len(s.Samples) != 1 || int(s.Samples[0].LabelCount) != labelCount {
+		t.Fatalf("snapshot samples=%#v, want one sample with %d labels", s.Samples, labelCount)
 	}
 }
 
@@ -610,6 +887,67 @@ func TestBuildSnapshotUsesExporterByteLimit(t *testing.T) {
 	}
 	if s, err := manager.(*managerImpl).buildSnapshot(context.Background()); s != nil || !errors.Is(err, ErrSnapshotLimit) {
 		t.Fatalf("snapshot=%v error=%v, want nil ErrSnapshotLimit", s, err)
+	}
+}
+
+func TestBuildSnapshotUsesExporterLabelLimits(t *testing.T) {
+	tests := []struct {
+		name          string
+		collector     Collector
+		maxLabels     int
+		maxLabelBytes int
+		want          error
+	}{
+		{
+			name: "custom collector exact boundary",
+			collector: snapshotStaticCollector{name: "fast", collectTo: func(app SnapshotAppender) error {
+				return app.AppendScalar("value", Gauge, 1, []SnapshotLabel{{Name: "route", Value: "/v1"}})
+			}},
+			maxLabels:     4,
+			maxLabelBytes: 55,
+		},
+		{
+			name: "custom collector count one over",
+			collector: snapshotStaticCollector{name: "fast", collectTo: func(app SnapshotAppender) error {
+				return app.AppendScalar("value", Gauge, 1, []SnapshotLabel{{Name: "route", Value: "/v1"}, {Name: "method", Value: "GET"}})
+			}},
+			maxLabels:     4,
+			maxLabelBytes: 1 << 10,
+			want:          ErrSnapshotLimit,
+		},
+		{
+			name:          "legacy map bytes one over",
+			collector:     snapshotLegacyCollector{name: "legacy", metrics: []Metric{{Name: "value", MetricType: Gauge, Labels: map[string]string{"route": "/v12"}}}},
+			maxLabels:     32,
+			maxLabelBytes: 55,
+			want:          ErrSnapshotLimit,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			manager, err := NewManager(Config{
+				Namespace:   "app",
+				Subsystem:   "test",
+				ServiceName: "svc",
+				InstanceIP:  "127.0.0.1",
+				PrometheusExporter: &PrometheusExporterConfig{
+					ListenAddress:          "127.0.0.1:0",
+					MaxLabelsPerSeries:     tt.maxLabels,
+					MaxLabelBytesPerSeries: tt.maxLabelBytes,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			manager.RegisterCollector(tt.collector)
+			snapshot, err := manager.(*managerImpl).buildSnapshot(context.Background())
+			if !errors.Is(err, tt.want) {
+				t.Fatalf("error = %v, want %v", err, tt.want)
+			}
+			if tt.want == nil && (snapshot == nil || len(snapshot.Samples) != 1) {
+				t.Fatalf("snapshot = %#v, want one sample", snapshot)
+			}
+		})
 	}
 }
 
