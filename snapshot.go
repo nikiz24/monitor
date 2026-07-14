@@ -106,7 +106,8 @@ type snapshotBuilder struct {
 }
 
 const (
-	snapshotBaseEstimate   = int64(128)
+	// snapshotBaseEstimate conservatively covers fixed snapshot and builder bookkeeping.
+	snapshotBaseEstimate   = int64(256)
 	snapshotFamilyEstimate = int64(48)
 	snapshotSampleEstimate = int64(40)
 	snapshotLabelEstimate  = int64(32)
@@ -666,7 +667,7 @@ func addLegacyHistogramMetric(groups map[string]*legacyHistogramGroup, metric Me
 }
 
 func (g *legacyHistogramGroup) finish() (*dto.Histogram, error) {
-	if g.sum == nil || g.count == nil || g.infCount == nil || *g.infCount != *g.count {
+	if g.sum == nil || g.count == nil || g.infCount == nil || len(g.buckets) == 0 || *g.infCount != *g.count {
 		return nil, fmt.Errorf("%w: incomplete histogram %q", ErrMalformedHistogram, g.baseName)
 	}
 	sort.Slice(g.buckets, func(i, j int) bool { return g.buckets[i].bound < g.buckets[j].bound })

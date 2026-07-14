@@ -261,6 +261,62 @@ func TestSnapshotBuilderLimitIsAtomic(t *testing.T) {
 	}
 }
 
+func TestSnapshotBuilderBaseEstimateBoundaries(t *testing.T) {
+	const conservativeBase = int64(256)
+	config := snapshotBuildConfig{
+		capturedAt: time.Unix(1_700_000_000, 123),
+		namespace:  "app",
+		subsystem:  "test",
+	}
+
+	config.maxBytes = conservativeBase - 1
+	if b, err := newSnapshotBuilder(config); b != nil || !errors.Is(err, ErrSnapshotLimit) {
+		t.Fatalf("below-base builder=%v error=%v, want nil ErrSnapshotLimit", b, err)
+	}
+
+	config.maxBytes = conservativeBase
+	b, err := newSnapshotBuilder(config)
+	if err != nil {
+		t.Fatalf("exact-base builder rejected: %v", err)
+	}
+	empty, err := b.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if empty.EstimatedBytes != conservativeBase || len(empty.Families) != 0 || len(empty.Samples) != 0 || len(empty.Labels) != 0 {
+		t.Fatalf("empty snapshot=%#v, want %d estimated bytes and no appended state", empty, conservativeBase)
+	}
+
+	firstCharge := snapshotFamilyEstimate + int64(len("app_test_value")) + snapshotSampleEstimate
+	config.maxBytes = conservativeBase + firstCharge - 1
+	b, err = newSnapshotBuilder(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.AppendScalar("value", Gauge, 1, nil); !errors.Is(err, ErrSnapshotLimit) {
+		t.Fatalf("below-first-boundary error=%v, want ErrSnapshotLimit", err)
+	}
+	if b.estimatedBytes != conservativeBase || len(b.families) != 0 || len(b.samples) != 0 || len(b.labels) != 0 || len(b.series) != 0 {
+		t.Fatalf("rejected append changed builder: estimate=%d families=%#v samples=%#v labels=%#v series=%#v", b.estimatedBytes, b.families, b.samples, b.labels, b.series)
+	}
+
+	config.maxBytes = conservativeBase + firstCharge
+	b, err = newSnapshotBuilder(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.AppendScalar("value", Gauge, 1, nil); err != nil {
+		t.Fatalf("exact-first-boundary append rejected: %v", err)
+	}
+	first, err := b.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.EstimatedBytes != config.maxBytes || len(first.Families) != 1 || len(first.Samples) != 1 {
+		t.Fatalf("first snapshot=%#v, want one sample at %d estimated bytes", first, config.maxBytes)
+	}
+}
+
 func TestSnapshotBuilderCopiesInputsAndRejectsUseAfterFinish(t *testing.T) {
 	b := newTestSnapshotBuilder(t)
 	labels := []SnapshotLabel{{Name: "route", Value: "/v1"}}
@@ -454,6 +510,7 @@ func TestLegacyHistogramRejectsMalformedGroups(t *testing.T) {
 		mutate func([]Metric) []Metric
 	}{
 		{name: "missing infinity", mutate: func(m []Metric) []Metric { return m[:3] }},
+		{name: "no finite buckets", mutate: func(m []Metric) []Metric { return []Metric{m[0], m[1], m[3]} }},
 		{name: "infinity differs from count", mutate: func(m []Metric) []Metric { m[3].Value = 1; return m }},
 		{name: "duplicate sum", mutate: func(m []Metric) []Metric { return append(m, m[0]) }},
 		{name: "duplicate count", mutate: func(m []Metric) []Metric { return append(m, m[1]) }},
