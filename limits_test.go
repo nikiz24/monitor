@@ -643,10 +643,289 @@ func TestManagerLimiterRejectsLabeledCollectorReattachmentAndPreservesOwner(t *t
 		t.Fatalf("first limiter series = %d, want 1", got)
 	}
 	assertLimiterEmpty(t, second)
+	managerTwo.Stop()
+	if collector.limiter != first {
+		t.Fatal("stopping rejected manager detached the owning limiter")
+	}
+	if got := first.series.Load(); got != 1 {
+		t.Fatalf("first limiter series after rejected manager Stop = %d, want 1", got)
+	}
+	assertLimiterEmpty(t, second)
 
 	collector.Delete("requests_total", "route", "/v1")
 	assertLimiterEmpty(t, first)
 	assertLimiterEmpty(t, second)
+}
+
+func TestManagerLimiterRejectsMixedLimitedAndPushRegistration(t *testing.T) {
+	t.Run("limited to push", func(t *testing.T) {
+		limited := newTestLimitedManager(t, nil)
+		push := newTestPushManager(t, nil)
+		collector := NewLabeledCounterCollector("shared", nil)
+		if err := collector.tryInc("requests_total", "route", "/v1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := limited.registerCollector(collector); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := push.registerCollector(collector); !errors.Is(err, ErrCollectorLimiterConflict) {
+			t.Fatalf("mixed registration error = %v, want ErrCollectorLimiterConflict", err)
+		}
+		if got := len(push.collectors); got != 0 {
+			t.Fatalf("push manager collectors = %d, want 0", got)
+		}
+		if collector.limiter != limited.limiter {
+			t.Fatal("rejected push registration changed the collector limiter")
+		}
+		if got := limited.limiter.series.Load(); got != 1 {
+			t.Fatalf("limited manager series = %d, want 1", got)
+		}
+		collector.Delete("requests_total", "route", "/v1")
+		assertLimiterEmpty(t, limited.limiter)
+	})
+
+	t.Run("push to limited", func(t *testing.T) {
+		push := newTestPushManager(t, nil)
+		limited := newTestLimitedManager(t, nil)
+		collector := NewLabeledCounterCollector("shared", nil)
+		if err := collector.tryInc("requests_total", "route", "/v1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := push.registerCollector(collector); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := limited.registerCollector(collector); !errors.Is(err, ErrCollectorLimiterConflict) {
+			t.Fatalf("mixed registration error = %v, want ErrCollectorLimiterConflict", err)
+		}
+		if got := len(limited.collectors); got != 0 {
+			t.Fatalf("limited manager collectors = %d, want 0", got)
+		}
+		if collector.limiter != nil {
+			t.Fatal("rejected limited registration constrained the push collector")
+		}
+		assertLimiterEmpty(t, limited.limiter)
+		if err := collector.tryInc("requests_total", "route", "/v2"); err != nil {
+			t.Fatalf("push-only collector update after rejection: %v", err)
+		}
+		if got := len(collector.Collect()); got != 2 {
+			t.Fatalf("push-only series = %d, want 2", got)
+		}
+	})
+}
+
+func TestManagerLimiterSameManagerRegistrationIsIdempotent(t *testing.T) {
+	tests := []struct {
+		name    string
+		manager func(t *testing.T) *managerImpl
+	}{
+		{name: "limited", manager: func(t *testing.T) *managerImpl { return newTestLimitedManager(t, nil) }},
+		{name: "push", manager: func(t *testing.T) *managerImpl { return newTestPushManager(t, nil) }},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			manager := test.manager(t)
+			collector := NewLabeledCounterCollector("shared", nil)
+			if err := collector.tryInc("requests_total", "route", "/v1"); err != nil {
+				t.Fatal(err)
+			}
+			if err := manager.registerCollector(collector); err != nil {
+				t.Fatal(err)
+			}
+			if err := manager.registerCollector(collector); err != nil {
+				t.Fatal(err)
+			}
+			if got := len(manager.collectors); got != 1 {
+				t.Fatalf("registered collectors = %d, want 1", got)
+			}
+			if manager.limiter != nil {
+				if got := manager.limiter.series.Load(); got != 1 {
+					t.Fatalf("accounted series = %d, want 1", got)
+				}
+			}
+		})
+	}
+}
+
+func TestManagerLimiterAllowsSharingBetweenPushManagers(t *testing.T) {
+	first := newTestPushManager(t, nil)
+	second := newTestPushManager(t, nil)
+	collector := NewLabeledCounterCollector("shared", nil)
+	if err := first.registerCollector(collector); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.registerCollector(collector); err != nil {
+		t.Fatalf("second push registration returned error: %v", err)
+	}
+	if len(first.collectors) != 1 || len(second.collectors) != 1 {
+		t.Fatalf("push collector counts = %d, %d; want 1, 1", len(first.collectors), len(second.collectors))
+	}
+	if err := collector.tryInc("requests_total", "route", "/v1"); err != nil {
+		t.Fatal(err)
+	}
+	if collector.limiter != nil {
+		t.Fatal("push sharing attached a limiter")
+	}
+
+	first.Stop()
+	limited := newTestLimitedManager(t, nil)
+	if err := limited.registerCollector(collector); !errors.Is(err, ErrCollectorLimiterConflict) {
+		t.Fatalf("limited registration with one push owner error = %v, want ErrCollectorLimiterConflict", err)
+	}
+	second.Stop()
+	if err := limited.registerCollector(collector); err != nil {
+		t.Fatalf("limited registration after push detach returned error: %v", err)
+	}
+	if got := limited.limiter.series.Load(); got != 1 {
+		t.Fatalf("limited series after push detach = %d, want 1", got)
+	}
+	limited.Stop()
+	assertLimiterEmpty(t, limited.limiter)
+}
+
+func TestManagerLimiterStopDetachesCollectorForReuse(t *testing.T) {
+	first := newTestLimitedManager(t, nil)
+	collector := NewLabeledCounterCollector("shared", nil)
+	if err := collector.tryInc("requests_total", "route", "/v1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.registerCollector(collector); err != nil {
+		t.Fatal(err)
+	}
+	oldLimiter := first.limiter
+
+	first.Stop()
+	first.Stop()
+	assertLimiterEmpty(t, oldLimiter)
+	if collector.limiter != nil {
+		t.Fatal("stopped manager limiter remains attached")
+	}
+	if got := collector.Get("requests_total", "route", "/v1"); got != 1 {
+		t.Fatalf("retained collector value = %d, want 1", got)
+	}
+	if err := collector.tryInc("requests_total", "route", "/v2"); err != nil {
+		t.Fatalf("retained collector update after Stop: %v", err)
+	}
+
+	second := newTestLimitedManager(t, nil)
+	if err := second.registerCollector(collector); err != nil {
+		t.Fatalf("registration after detach returned error: %v", err)
+	}
+	if got := second.limiter.series.Load(); got != 2 {
+		t.Fatalf("reattached series = %d, want 2", got)
+	}
+	assertLimiterEmpty(t, oldLimiter)
+	collector.Delete("requests_total", "route", "/v1")
+	collector.Delete("requests_total", "route", "/v2")
+	assertLimiterEmpty(t, second.limiter)
+}
+
+func TestManagerLimiterStopDetachesAllSDKCollectorTypes(t *testing.T) {
+	tests := []struct {
+		name      string
+		collector func(t *testing.T) Collector
+	}{
+		{name: "counter", collector: func(t *testing.T) Collector {
+			collector := NewCounterCollector("counter", nil)
+			if err := collector.tryAdd("requests_total", 1); err != nil {
+				t.Fatal(err)
+			}
+			return collector
+		}},
+		{name: "histogram", collector: func(t *testing.T) Collector {
+			collector := NewHistogramCollector("histogram", nil)
+			if err := collector.tryRegisterHistogram("latency_seconds", []float64{1}); err != nil {
+				t.Fatal(err)
+			}
+			return collector
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			first := newTestLimitedManager(t, nil)
+			collector := test.collector(t)
+			if err := first.registerCollector(collector); err != nil {
+				t.Fatal(err)
+			}
+			oldLimiter := first.limiter
+			first.Stop()
+			assertLimiterEmpty(t, oldLimiter)
+
+			second := newTestLimitedManager(t, nil)
+			if err := second.registerCollector(collector); err != nil {
+				t.Fatalf("registration after Stop returned error: %v", err)
+			}
+			if got := second.limiter.series.Load(); got != 1 {
+				t.Fatalf("reattached series = %d, want 1", got)
+			}
+			second.Stop()
+			assertLimiterEmpty(t, second.limiter)
+		})
+	}
+}
+
+func TestManagerLimiterConcurrentRegisterStopAndMutation(t *testing.T) {
+	for iteration := 0; iteration < 20; iteration++ {
+		manager := newTestLimitedManager(t, nil)
+		collector := NewLabeledCounterCollector("shared", nil)
+		if err := collector.tryInc("requests_total", "route", "/existing"); err != nil {
+			t.Fatal(err)
+		}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = manager.registerCollector(collector)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			manager.Stop()
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = collector.tryInc("requests_total", "route", "/new")
+		}()
+		close(start)
+		wg.Wait()
+		manager.Stop()
+		assertLimiterEmpty(t, manager.limiter)
+		if collector.limiter != nil {
+			t.Fatal("collector retained stopped manager limiter")
+		}
+	}
+}
+
+func TestManagerLimiterVoidRegistrationDoesNotInvokeUnsafeErrorHandler(t *testing.T) {
+	first := newTestLimitedManager(t, nil)
+	second := newTestLimitedManager(t, func(error) { panic("unsafe error handler invoked") })
+	core, _ := observer.New(zap.WarnLevel)
+	second.config.Logger = zap.New(core, zap.Hooks(func(zapcore.Entry) error {
+		panic("unsafe logger hook invoked")
+	}))
+	collector := NewLabeledCounterCollector("shared", nil)
+	if err := first.registerCollector(collector); err != nil {
+		t.Fatal(err)
+	}
+
+	func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				t.Fatalf("void registration propagated ErrorHandler panic: %v", recovered)
+			}
+		}()
+		second.RegisterCollector(collector)
+	}()
+	if got := len(second.collectors); got != 0 {
+		t.Fatalf("second manager collectors = %d, want 0", got)
+	}
+	if got := second.internal.collectorRegistrationErrors.Load(); got != 1 {
+		t.Fatalf("collector registration errors = %d, want 1", got)
+	}
 }
 
 func TestManagerLimiterRejectsCounterAndHistogramReattachment(t *testing.T) {
@@ -724,16 +1003,52 @@ func TestManagerLimiterRegistrationReportsConflictThroughCheckedAndVoidAPIs(t *t
 	}
 
 	managerTwo.RegisterCollector(collector)
+	if got := managerTwo.internal.collectorRegistrationErrors.Load(); got != 1 {
+		t.Fatalf("collector registration errors = %d, want 1", got)
+	}
 	select {
 	case err := <-reported:
-		if !errors.Is(err, ErrCollectorLimiterConflict) {
-			t.Fatalf("reported error = %v, want ErrCollectorLimiterConflict", err)
-		}
-	case <-time.After(250 * time.Millisecond):
-		t.Fatal("void registration did not report limiter conflict")
+		t.Fatalf("void registration invoked ErrorHandler with %v", err)
+	default:
 	}
 	if got := len(managerTwo.collectors); got != 0 {
 		t.Fatalf("manager two collectors = %d, want 0", got)
+	}
+}
+
+func TestManagerLimiterCheckedRegistrationIsAvailableThroughPublicManager(t *testing.T) {
+	first := newTestLimitedManager(t, nil)
+	collector := NewLabeledCounterCollector("shared", nil)
+	if err := first.registerCollector(collector); err != nil {
+		t.Fatal(err)
+	}
+
+	var public Manager = newTestLimitedManager(t, nil)
+	registrar, ok := public.(CheckedCollectorRegistrar)
+	if !ok {
+		t.Fatal("Manager does not implement CheckedCollectorRegistrar")
+	}
+	own := NewLabeledCounterCollector("own", nil)
+	if err := own.tryInc("own_total", "route", "/v1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := registrar.RegisterCollectorChecked(own); err != nil {
+		t.Fatal(err)
+	}
+	if err := registrar.RegisterCollectorChecked(own); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(public.(*managerImpl).collectors); got != 1 {
+		t.Fatalf("collectors after repeated checked registration = %d, want 1", got)
+	}
+	if got := public.(*managerImpl).limiter.series.Load(); got != 1 {
+		t.Fatalf("series after repeated checked registration = %d, want 1", got)
+	}
+	if err := registrar.RegisterCollectorChecked(collector); !errors.Is(err, ErrCollectorLimiterConflict) {
+		t.Fatalf("checked registration error = %v, want ErrCollectorLimiterConflict", err)
+	}
+	if got := len(public.(*managerImpl).collectors); got != 1 {
+		t.Fatalf("second manager collectors = %d, want 1", got)
 	}
 }
 
@@ -852,6 +1167,17 @@ func newTestLimitedManager(t *testing.T, errorHandler func(error)) *managerImpl 
 		ListenAddress:   "127.0.0.1:0",
 		MaxStoredSeries: 100,
 	})
+	cfg.ErrorHandler = errorHandler
+	manager, err := NewManager(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return manager.(*managerImpl)
+}
+
+func newTestPushManager(t *testing.T, errorHandler func(error)) *managerImpl {
+	t.Helper()
+	cfg := limitedManagerConfig(nil)
 	cfg.ErrorHandler = errorHandler
 	manager, err := NewManager(cfg)
 	if err != nil {

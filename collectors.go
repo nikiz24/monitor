@@ -35,11 +35,12 @@ func NewBaseCollector(name string, logger *zap.Logger) BaseCollector {
 // CounterCollector provides simple counter metrics
 type CounterCollector struct {
 	BaseCollector
-	counters    map[string]*counterValue
-	types       map[string]MetricType
-	mutex       sync.RWMutex
-	admissionMu sync.Mutex
-	limiter     *seriesLimiter
+	counters      map[string]*counterValue
+	types         map[string]MetricType
+	mutex         sync.RWMutex
+	admissionMu   sync.Mutex
+	limiter       *seriesLimiter
+	registrations collectorRegistrations
 }
 
 type counterValue struct {
@@ -68,16 +69,53 @@ func (c *CounterCollector) setSeriesLimiter(limiter *seriesLimiter) error {
 	if c.limiter == limiter {
 		return nil
 	}
-	if c.limiter != nil {
+	if c.limiter != nil || collectorHasRegistrations(&c.registrations) {
 		return ErrCollectorLimiterConflict
 	}
+	c.attachSeriesLimiterLocked(limiter)
+	return nil
+}
+
+func (c *CounterCollector) registerManager(token *collectorRegistrationToken, limiter *seriesLimiter) (bool, error) {
+	c.admissionMu.Lock()
+	defer c.admissionMu.Unlock()
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
+	already, err := registerCollectorBinding(&c.registrations, token, c.limiter, limiter)
+	if err != nil || already {
+		return already, err
+	}
+	if token.limited {
+		c.attachSeriesLimiterLocked(limiter)
+	}
+	return false, nil
+}
+
+func (c *CounterCollector) unregisterManager(token *collectorRegistrationToken) {
+	c.admissionMu.Lock()
+	defer c.admissionMu.Unlock()
+	c.mutex.Lock()
+	if !unregisterCollectorBinding(&c.registrations, token) {
+		c.mutex.Unlock()
+		return
+	}
+	moved := make([]seriesReservation, 0, len(c.counters))
+	for _, counter := range c.counters {
+		moveSeriesReservation(&counter.reservation, &moved)
+	}
+	c.limiter = nil
+	c.mutex.Unlock()
+	releaseMovedReservations(moved)
+}
+
+func (c *CounterCollector) attachSeriesLimiterLocked(limiter *seriesLimiter) {
 	c.limiter = limiter
 	for name, counter := range c.counters {
 		if !counter.reservation.active {
 			counter.reservation = limiter.forceAccount(name, nil)
 		}
 	}
-	return nil
 }
 
 // Inc increments a counter by 1
@@ -267,6 +305,7 @@ type LabeledCounterCollector struct {
 	lastCleanup     time.Time
 	cleanupInterval time.Duration
 	limiter         *seriesLimiter
+	registrations   collectorRegistrations
 }
 
 type labeledCounterValue struct {
@@ -331,9 +370,51 @@ func (c *LabeledCounterCollector) setSeriesLimiter(limiter *seriesLimiter) error
 	if c.limiter == limiter {
 		return nil
 	}
-	if c.limiter != nil {
+	if c.limiter != nil || collectorHasRegistrations(&c.registrations) {
 		return ErrCollectorLimiterConflict
 	}
+	c.attachSeriesLimiterLocked(limiter)
+	return nil
+}
+
+func (c *LabeledCounterCollector) registerManager(token *collectorRegistrationToken, limiter *seriesLimiter) (bool, error) {
+	c.admissionMu.Lock()
+	defer c.admissionMu.Unlock()
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
+	already, err := registerCollectorBinding(&c.registrations, token, c.limiter, limiter)
+	if err != nil || already {
+		return already, err
+	}
+	if token.limited {
+		c.attachSeriesLimiterLocked(limiter)
+	}
+	return false, nil
+}
+
+func (c *LabeledCounterCollector) unregisterManager(token *collectorRegistrationToken) {
+	c.admissionMu.Lock()
+	defer c.admissionMu.Unlock()
+	c.mutex.Lock()
+	if !unregisterCollectorBinding(&c.registrations, token) {
+		c.mutex.Unlock()
+		return
+	}
+	moved := make([]seriesReservation, 0, c.valueCountLocked())
+	for _, entries := range c.values {
+		for _, bucket := range entries {
+			for _, valueEntry := range bucket {
+				moveSeriesReservation(&valueEntry.reservation, &moved)
+			}
+		}
+	}
+	c.limiter = nil
+	c.mutex.Unlock()
+	releaseMovedReservations(moved)
+}
+
+func (c *LabeledCounterCollector) attachSeriesLimiterLocked(limiter *seriesLimiter) {
 	c.limiter = limiter
 	for _, entries := range c.values {
 		for _, bucket := range entries {
@@ -344,7 +425,6 @@ func (c *LabeledCounterCollector) setSeriesLimiter(limiter *seriesLimiter) error
 			}
 		}
 	}
-	return nil
 }
 
 // Inc increments a labeled counter
@@ -691,10 +771,11 @@ func (c *LabeledCounterCollector) cleanup(now time.Time, report bool) {
 // HistogramCollector provides histogram metrics
 type HistogramCollector struct {
 	BaseCollector
-	histograms  map[string]*histogram
-	mutex       sync.RWMutex
-	admissionMu sync.Mutex
-	limiter     *seriesLimiter
+	histograms    map[string]*histogram
+	mutex         sync.RWMutex
+	admissionMu   sync.Mutex
+	limiter       *seriesLimiter
+	registrations collectorRegistrations
 }
 
 type histogram struct {
@@ -726,16 +807,53 @@ func (h *HistogramCollector) setSeriesLimiter(limiter *seriesLimiter) error {
 	if h.limiter == limiter {
 		return nil
 	}
-	if h.limiter != nil {
+	if h.limiter != nil || collectorHasRegistrations(&h.registrations) {
 		return ErrCollectorLimiterConflict
 	}
+	h.attachSeriesLimiterLocked(limiter)
+	return nil
+}
+
+func (h *HistogramCollector) registerManager(token *collectorRegistrationToken, limiter *seriesLimiter) (bool, error) {
+	h.admissionMu.Lock()
+	defer h.admissionMu.Unlock()
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+
+	already, err := registerCollectorBinding(&h.registrations, token, h.limiter, limiter)
+	if err != nil || already {
+		return already, err
+	}
+	if token.limited {
+		h.attachSeriesLimiterLocked(limiter)
+	}
+	return false, nil
+}
+
+func (h *HistogramCollector) unregisterManager(token *collectorRegistrationToken) {
+	h.admissionMu.Lock()
+	defer h.admissionMu.Unlock()
+	h.mutex.Lock()
+	if !unregisterCollectorBinding(&h.registrations, token) {
+		h.mutex.Unlock()
+		return
+	}
+	moved := make([]seriesReservation, 0, len(h.histograms))
+	for _, hist := range h.histograms {
+		moveSeriesReservation(&hist.reservation, &moved)
+	}
+	h.limiter = nil
+	h.mutex.Unlock()
+	releaseMovedReservations(moved)
+}
+
+func (h *HistogramCollector) attachSeriesLimiterLocked(limiter *seriesLimiter) {
 	h.limiter = limiter
 	for name, hist := range h.histograms {
 		if !hist.reservation.active {
 			hist.reservation = limiter.forceAccount(name, nil)
 		}
 	}
-	return nil
 }
 
 // RegisterHistogram registers a histogram with specified buckets

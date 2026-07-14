@@ -10,6 +10,7 @@ import (
 var (
 	ErrSeriesLimit              = errors.New("monitor series limit reached")
 	ErrCollectorLimiterConflict = errors.New("monitor collector already attached to a different series limiter")
+	ErrManagerStopped           = errors.New("monitor manager stopped")
 )
 
 type seriesReservation struct {
@@ -36,6 +37,20 @@ type seriesLimiter struct {
 
 type seriesLimitedCollector interface {
 	setSeriesLimiter(*seriesLimiter) error
+}
+
+type managerRegisteredCollector interface {
+	registerManager(*collectorRegistrationToken, *seriesLimiter) (bool, error)
+	unregisterManager(*collectorRegistrationToken)
+}
+
+type collectorRegistrationToken struct {
+	limited bool
+}
+
+type collectorRegistrations struct {
+	limited *collectorRegistrationToken
+	push    map[*collectorRegistrationToken]struct{}
 }
 
 type admissionCleanupCollector interface {
@@ -110,6 +125,63 @@ func (l *seriesLimiter) release(reservation *seriesReservation) {
 func releaseSeriesReservation(reservation *seriesReservation) {
 	if reservation != nil && reservation.owner != nil {
 		reservation.owner.release(reservation)
+	}
+}
+
+func registerCollectorBinding(registrations *collectorRegistrations, token *collectorRegistrationToken, current, requested *seriesLimiter) (bool, error) {
+	if token.limited {
+		if registrations.limited == token {
+			return true, nil
+		}
+		if registrations.limited != nil || len(registrations.push) != 0 || requested == nil || current != nil && current != requested {
+			return false, ErrCollectorLimiterConflict
+		}
+		registrations.limited = token
+		return false, nil
+	}
+
+	if _, exists := registrations.push[token]; exists {
+		return true, nil
+	}
+	if registrations.limited != nil || current != nil {
+		return false, ErrCollectorLimiterConflict
+	}
+	if registrations.push == nil {
+		registrations.push = make(map[*collectorRegistrationToken]struct{})
+	}
+	registrations.push[token] = struct{}{}
+	return false, nil
+}
+
+func unregisterCollectorBinding(registrations *collectorRegistrations, token *collectorRegistrationToken) bool {
+	if token.limited {
+		if registrations.limited != token {
+			return false
+		}
+		registrations.limited = nil
+		return true
+	}
+	delete(registrations.push, token)
+	if len(registrations.push) == 0 {
+		registrations.push = nil
+	}
+	return false
+}
+
+func collectorHasRegistrations(registrations *collectorRegistrations) bool {
+	return registrations.limited != nil || len(registrations.push) != 0
+}
+
+func moveSeriesReservation(reservation *seriesReservation, moved *[]seriesReservation) {
+	if reservation.active {
+		*moved = append(*moved, *reservation)
+	}
+	*reservation = seriesReservation{}
+}
+
+func releaseMovedReservations(reservations []seriesReservation) {
+	for i := range reservations {
+		releaseSeriesReservation(&reservations[i])
 	}
 }
 

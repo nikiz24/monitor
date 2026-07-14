@@ -73,6 +73,12 @@ type Manager interface {
 	GetMetrics() []Metric
 }
 
+// CheckedCollectorRegistrar exposes collector registration errors without
+// changing the legacy Manager interface.
+type CheckedCollectorRegistrar interface {
+	RegisterCollectorChecked(collector Collector) error
+}
+
 // Collector defines a metrics collector that can provide multiple metrics
 type Collector interface {
 	Collect() []Metric
@@ -100,18 +106,21 @@ const (
 
 // managerImpl is the implementation of Manager
 type managerImpl struct {
-	config         Config
-	exporterConfig *PrometheusExporterConfig
-	commonLabels   []SnapshotLabel
-	limiter        *seriesLimiter
-	internal       *internalMetrics
-	collectors     []Collector
-	client         *promwrite.Client
-	clientMu       sync.RWMutex
-	ctx            context.Context
-	cancel         context.CancelFunc
-	wg             sync.WaitGroup
-	mutex          sync.RWMutex
+	config            Config
+	exporterConfig    *PrometheusExporterConfig
+	commonLabels      []SnapshotLabel
+	limiter           *seriesLimiter
+	internal          *internalMetrics
+	collectors        []Collector
+	client            *promwrite.Client
+	clientMu          sync.RWMutex
+	ctx               context.Context
+	cancel            context.CancelFunc
+	wg                sync.WaitGroup
+	mutex             sync.RWMutex
+	registrationMu    sync.Mutex
+	registrationToken *collectorRegistrationToken
+	stopped           bool
 
 	// DNS functionality
 	targetHost  string
@@ -198,7 +207,8 @@ func NewManager(config Config) (Manager, error) {
 			tlsServers:      append([]string(nil), config.DNSTLSServers...),
 			dohEndpoints:    append([]string(nil), config.DNSDoHEndpoints...),
 		},
-		dnsCache: make(map[string]dnsCacheEntry),
+		dnsCache:          make(map[string]dnsCacheEntry),
+		registrationToken: &collectorRegistrationToken{limited: exporterConfig != nil},
 	}
 	if exporterConfig != nil {
 		mgr.limiter = &seriesLimiter{
@@ -242,18 +252,33 @@ func (m *managerImpl) RegisterCollector(collector Collector) {
 	}
 }
 
+// RegisterCollectorChecked registers a collector and returns ownership errors.
+func (m *managerImpl) RegisterCollectorChecked(collector Collector) error {
+	return m.registerCollector(collector)
+}
+
 func (m *managerImpl) registerCollector(collector Collector) error {
-	if m.limiter != nil {
-		if limited, ok := collector.(seriesLimitedCollector); ok {
-			if err := limited.setSeriesLimiter(m.limiter); err != nil {
-				return err
-			}
+	m.registrationMu.Lock()
+	if m.stopped {
+		m.registrationMu.Unlock()
+		return ErrManagerStopped
+	}
+	if registered, ok := collector.(managerRegisteredCollector); ok {
+		already, err := registered.registerManager(m.registrationToken, m.limiter)
+		if err != nil {
+			m.registrationMu.Unlock()
+			return err
+		}
+		if already {
+			m.registrationMu.Unlock()
+			return nil
 		}
 	}
 
 	m.mutex.Lock()
 	m.collectors = append(m.collectors, collector)
 	m.mutex.Unlock()
+	m.registrationMu.Unlock()
 
 	if m.config.Logger != nil {
 		m.config.Logger.Debug("Registered metrics collector",
@@ -263,11 +288,14 @@ func (m *managerImpl) registerCollector(collector Collector) error {
 }
 
 func (m *managerImpl) reportCollectorRegistrationError(err error) {
-	if m.config.ErrorHandler != nil {
-		m.config.ErrorHandler(err)
+	if m.internal != nil {
+		m.internal.collectorRegistrationErrors.Add(1)
 	}
 	if m.config.Logger != nil {
-		m.config.Logger.Warn("monitor collector registration rejected", zap.Error(err))
+		func() {
+			defer func() { _ = recover() }()
+			m.config.Logger.Warn("monitor collector registration rejected", zap.Error(err))
+		}()
 	}
 }
 
@@ -346,6 +374,24 @@ func (m *managerImpl) Start() error {
 func (m *managerImpl) Stop() {
 	m.cancel()
 	m.wg.Wait()
+	m.detachRegisteredCollectors()
+}
+
+func (m *managerImpl) detachRegisteredCollectors() {
+	m.registrationMu.Lock()
+	defer m.registrationMu.Unlock()
+	if m.stopped {
+		return
+	}
+	m.stopped = true
+	m.mutex.RLock()
+	collectors := append([]Collector(nil), m.collectors...)
+	m.mutex.RUnlock()
+	for _, collector := range collectors {
+		if registered, ok := collector.(managerRegisteredCollector); ok {
+			registered.unregisterManager(m.registrationToken)
+		}
+	}
 }
 
 // GetMetrics implements Manager interface

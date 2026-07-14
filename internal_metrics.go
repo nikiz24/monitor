@@ -20,10 +20,11 @@ const (
 )
 
 type internalMetrics struct {
-	metricErrors         [metricErrorReasonCount]atomic.Uint64
-	lastErrorLog         [metricErrorReasonCount]atomic.Int64
-	droppedSeries        atomic.Uint64
-	lastDroppedSeriesLog atomic.Int64
+	metricErrors                [metricErrorReasonCount]atomic.Uint64
+	lastErrorLog                [metricErrorReasonCount]atomic.Int64
+	droppedSeries               atomic.Uint64
+	lastDroppedSeriesLog        atomic.Int64
+	collectorRegistrationErrors atomic.Uint64
 }
 
 func (m *internalMetrics) recordMetricError(reason metricErrorReason) {
