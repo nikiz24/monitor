@@ -407,6 +407,50 @@ func (m *managerImpl) GetMetrics() []Metric {
 	return metrics
 }
 
+func (m *managerImpl) buildSnapshot(ctx context.Context) (*snapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	m.mutex.RLock()
+	collectors := append([]Collector(nil), m.collectors...)
+	m.mutex.RUnlock()
+
+	maxBytes := int64(0)
+	if m.exporterConfig != nil {
+		maxBytes = m.exporterConfig.MaxSnapshotBytes
+	}
+	builder, err := newSnapshotBuilder(snapshotBuildConfig{
+		capturedAt:   time.Now(),
+		namespace:    m.config.Namespace,
+		subsystem:    m.config.Subsystem,
+		commonLabels: m.commonLabels,
+		maxBytes:     maxBytes,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	for _, collector := range collectors {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if fast, ok := collector.(SnapshotCollector); ok {
+			if err := fast.CollectTo(builder); err != nil {
+				return nil, fmt.Errorf("collector %q: %w", collector.Name(), err)
+			}
+		} else {
+			if err := adaptLegacyMetrics(ctx, builder, collector.Collect()); err != nil {
+				return nil, fmt.Errorf("collector %q: %w", collector.Name(), err)
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return builder.Finish()
+}
+
 // writeMetrics sends collected metrics to remote write endpoint
 func (m *managerImpl) writeMetrics() error {
 	// Check if client is available
