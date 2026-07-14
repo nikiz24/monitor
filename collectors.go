@@ -625,7 +625,22 @@ func (h *HistogramCollector) tryRegisterHistogram(name string, buckets []float64
 
 // Observe records a value in a histogram
 func (h *HistogramCollector) Observe(name string, value float64) {
-	if err := h.tryObserve(name, value); err != nil {
+	h.mutex.RLock()
+	hist, exists := h.histograms[name]
+	h.mutex.RUnlock()
+	if exists {
+		hist.mutex.Lock()
+		hist.sum += value
+		hist.mutex.Unlock()
+		hist.count.Add(1)
+		i := sort.Search(len(hist.buckets), func(i int) bool {
+			return value <= hist.buckets[i]
+		})
+		hist.counts[i].Add(1)
+		return
+	}
+
+	if err := h.tryObserveMissing(name, value); err != nil {
 		reportGlobalMetricError(err)
 	}
 }
@@ -634,28 +649,38 @@ func (h *HistogramCollector) tryObserve(name string, value float64) error {
 	h.mutex.RLock()
 	hist, exists := h.histograms[name]
 	h.mutex.RUnlock()
+	if exists {
+		observeHistogramValue(hist, value)
+		return nil
+	}
+	return h.tryObserveMissing(name, value)
+}
 
+func (h *HistogramCollector) tryObserveMissing(name string, value float64) error {
+	h.admissionMu.Lock()
+	defer h.admissionMu.Unlock()
+
+	h.mutex.RLock()
+	hist, exists := h.histograms[name]
+	h.mutex.RUnlock()
 	if !exists {
-		h.admissionMu.Lock()
-		defer h.admissionMu.Unlock()
-
-		h.mutex.RLock()
-		hist, exists = h.histograms[name]
-		h.mutex.RUnlock()
-		if !exists {
-			if err := validateMetricName(name); err != nil {
-				return err
-			}
-			hist = &histogram{
-				buckets: defaultHistogramBuckets,
-				counts:  make([]atomic.Int64, len(defaultHistogramBuckets)+1),
-			}
-			h.mutex.Lock()
-			h.histograms[name] = hist
-			h.mutex.Unlock()
+		if err := validateMetricName(name); err != nil {
+			return err
 		}
+		hist = &histogram{
+			buckets: defaultHistogramBuckets,
+			counts:  make([]atomic.Int64, len(defaultHistogramBuckets)+1),
+		}
+		h.mutex.Lock()
+		h.histograms[name] = hist
+		h.mutex.Unlock()
 	}
 
+	observeHistogramValue(hist, value)
+	return nil
+}
+
+func observeHistogramValue(hist *histogram, value float64) {
 	hist.mutex.Lock()
 	hist.sum += value
 	hist.mutex.Unlock()
@@ -667,7 +692,6 @@ func (h *HistogramCollector) tryObserve(name string, value float64) error {
 		return value <= hist.buckets[i]
 	})
 	hist.counts[i].Add(1)
-	return nil
 }
 
 // Collect implements Collector interface

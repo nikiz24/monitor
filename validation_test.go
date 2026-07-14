@@ -3,6 +3,7 @@ package monitor
 import (
 	"errors"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -343,6 +344,97 @@ func TestValidateInternalMetricErrorReasonIsFixedCardinality(t *testing.T) {
 	}
 	if got := len(internal.metricErrors); got != int(metricErrorReasonCount) {
 		t.Fatalf("metric error slots = %d, want %d", got, metricErrorReasonCount)
+	}
+}
+
+func TestConcurrentSameSeriesFirstCreationCounter(t *testing.T) {
+	collector := NewCounterCollector("concurrent_counter", nil)
+	const workers = 32
+	const increments = 100
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for j := 0; j < increments; j++ {
+				collector.Inc("requests_total")
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if got, want := collector.Get("requests_total"), int64(workers*increments); got != want {
+		t.Fatalf("counter value = %d, want %d", got, want)
+	}
+	if metrics := collector.Collect(); len(metrics) != 1 {
+		t.Fatalf("counter cardinality = %d, want 1: %#v", len(metrics), metrics)
+	}
+}
+
+func TestConcurrentSameSeriesFirstCreationLabeledCounter(t *testing.T) {
+	collector := NewLabeledCounterCollector("concurrent_labeled", nil)
+	const workers = 32
+	const increments = 100
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for j := 0; j < increments; j++ {
+				collector.Inc("requests_total", "route", "/v1")
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if got, want := collector.Get("requests_total", "route", "/v1"), int64(workers*increments); got != want {
+		t.Fatalf("labeled counter value = %d, want %d", got, want)
+	}
+	if metrics := collector.Collect(); len(metrics) != 1 {
+		t.Fatalf("labeled counter cardinality = %d, want 1: %#v", len(metrics), metrics)
+	}
+}
+
+func TestConcurrentSameSeriesFirstCreationHistogram(t *testing.T) {
+	collector := NewHistogramCollector("concurrent_histogram", nil)
+	const workers = 32
+	const observations = 100
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for j := 0; j < observations; j++ {
+				collector.Observe("latency_seconds", 1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	collector.mutex.RLock()
+	stored := len(collector.histograms)
+	hist := collector.histograms["latency_seconds"]
+	collector.mutex.RUnlock()
+	if stored != 1 || hist == nil {
+		t.Fatalf("stored histograms = %d, latency entry = %v; want one entry", stored, hist != nil)
+	}
+	if got, want := hist.count.Load(), int64(workers*observations); got != want {
+		t.Fatalf("histogram count = %d, want %d", got, want)
+	}
+	if got, want := getSumSafely(hist), float64(workers*observations); got != want {
+		t.Fatalf("histogram sum = %v, want %v", got, want)
 	}
 }
 

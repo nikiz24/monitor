@@ -199,9 +199,7 @@ func DeleteLabeledCounter(name string, labels ...string) {
 // ObserveHistogram records a value in a histogram
 func ObserveHistogram(name string, value float64) {
 	if histograms := getGlobalHistograms(); histograms != nil {
-		if err := histograms.tryObserve(name, value); err != nil {
-			reportGlobalMetricError(err)
-		}
+		histograms.Observe(name, value)
 	}
 }
 
