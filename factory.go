@@ -39,6 +39,7 @@ func Init(config Config) error {
 	mgr.RegisterCollector(histograms)
 
 	labeledCounters := NewLabeledCounterCollector("labeled_counters", config.Logger)
+	labeledCounters.setCustomLabels(mgr.(*managerImpl).config.CustomLabels)
 	labeledCounters.SetTTL(60 * time.Minute)
 	mgr.RegisterCollector(labeledCounters)
 
@@ -74,21 +75,42 @@ func IncrementCounter(name string) {
 // DecrementCounter decrements a counter by 1
 func DecrementCounter(name string) {
 	if counters := getGlobalCounters(); counters != nil {
-		counters.Add(name, -1)
+		if err := counters.add(name, -1); err != nil {
+			reportGlobalMetricError(err)
+			return
+		}
+		reportGlobalMetricError(ErrNonMonotonicCounter)
 	}
 }
 
 // AddCounter adds a specific value to a counter
 func AddCounter(name string, delta int64) {
 	if counters := getGlobalCounters(); counters != nil {
-		counters.Add(name, delta)
+		if err := counters.add(name, delta); err != nil {
+			reportGlobalMetricError(err)
+			return
+		}
+		if delta < 0 {
+			reportGlobalMetricError(ErrNonMonotonicCounter)
+		}
 	}
+}
+
+// TryAddCounter adds a non-negative value to a counter and returns validation errors.
+func TryAddCounter(name string, delta int64) error {
+	counters := getGlobalCounters()
+	if counters == nil {
+		return fmt.Errorf("monitor system not initialized")
+	}
+	return counters.tryAdd(name, delta)
 }
 
 // SetCounter sets a counter to a specific value
 func SetCounter(name string, value int64) {
 	if counters := getGlobalCounters(); counters != nil {
-		counters.Set(name, value)
+		if err := counters.trySet(name, value); err != nil {
+			reportGlobalMetricError(err)
+		}
 	}
 }
 
@@ -105,23 +127,56 @@ func GetCounter(name string) int64 {
 // IncrementLabeledCounter increments a labeled counter
 // labels should be provided as [key1, value1, key2, value2, ...]
 func IncrementLabeledCounter(name string, labels ...string) {
-	if counters := getGlobalLabeledCounters(); counters != nil {
-		counters.Inc(name, labels...)
+	if err := TryIncrementLabeledCounter(name, labels...); err != nil {
+		reportGlobalMetricError(err)
 	}
+}
+
+// TryIncrementLabeledCounter increments a labeled counter and returns validation errors.
+func TryIncrementLabeledCounter(name string, labels ...string) error {
+	counters := getGlobalLabeledCounters()
+	if counters == nil {
+		return fmt.Errorf("monitor system not initialized")
+	}
+	return counters.tryInc(name, labels...)
 }
 
 // DecrementLabeledCounter decrements a labeled counter
 func DecrementLabeledCounter(name string, labels ...string) {
-	if counters := getGlobalLabeledCounters(); counters != nil {
-		counters.Dec(name, labels...)
+	counters := getGlobalLabeledCounters()
+	if counters == nil {
+		return
 	}
+	if err := counters.dec(name, labels); err != nil {
+		reportGlobalMetricError(err)
+		return
+	}
+	reportGlobalMetricError(ErrNonMonotonicCounter)
+}
+
+// TryDecrementLabeledCounter rejects a non-monotonic labeled-counter operation.
+func TryDecrementLabeledCounter(name string, labels ...string) error {
+	counters := getGlobalLabeledCounters()
+	if counters == nil {
+		return fmt.Errorf("monitor system not initialized")
+	}
+	return counters.tryDec(name, labels...)
 }
 
 // SetLabeledCounter sets a labeled counter to a specific value
 func SetLabeledCounter(name string, value float64, labels ...string) {
-	if counters := getGlobalLabeledCounters(); counters != nil {
-		counters.Set(name, value, labels...)
+	if err := TrySetLabeledCounter(name, value, labels...); err != nil {
+		reportGlobalMetricError(err)
 	}
+}
+
+// TrySetLabeledCounter sets a labeled gauge and returns validation errors.
+func TrySetLabeledCounter(name string, value float64, labels ...string) error {
+	counters := getGlobalLabeledCounters()
+	if counters == nil {
+		return fmt.Errorf("monitor system not initialized")
+	}
+	return counters.trySet(name, value, labels...)
 }
 
 // GetLabeledCounter gets the current value of a labeled counter
@@ -144,14 +199,18 @@ func DeleteLabeledCounter(name string, labels ...string) {
 // ObserveHistogram records a value in a histogram
 func ObserveHistogram(name string, value float64) {
 	if histograms := getGlobalHistograms(); histograms != nil {
-		histograms.Observe(name, value)
+		if err := histograms.tryObserve(name, value); err != nil {
+			reportGlobalMetricError(err)
+		}
 	}
 }
 
 // RegisterHistogramBuckets registers custom histogram buckets
 func RegisterHistogramBuckets(name string, buckets []float64) {
 	if histograms := getGlobalHistograms(); histograms != nil {
-		histograms.RegisterHistogram(name, buckets)
+		if err := histograms.tryRegisterHistogram(name, buckets); err != nil {
+			reportGlobalMetricError(err)
+		}
 	}
 }
 
@@ -265,6 +324,9 @@ func ForceWrite() error {
 func NewApplicationCollector(name string, logger *zap.Logger) *LabeledCounterCollector {
 	collector := NewLabeledCounterCollector(name, logger)
 	if manager := getGlobalManager(); manager != nil {
+		if impl, ok := manager.(*managerImpl); ok {
+			collector.setCustomLabels(impl.config.CustomLabels)
+		}
 		manager.RegisterCollector(collector)
 	}
 	return collector

@@ -102,6 +102,8 @@ const (
 type managerImpl struct {
 	config         Config
 	exporterConfig *PrometheusExporterConfig
+	commonLabels   []SnapshotLabel
+	internal       *internalMetrics
 	collectors     []Collector
 	client         *promwrite.Client
 	clientMu       sync.RWMutex
@@ -140,13 +142,8 @@ func NewManager(config Config) (Manager, error) {
 		return nil, fmt.Errorf("service name cannot be empty")
 	}
 
-	var exporterConfig *PrometheusExporterConfig
-	if config.PrometheusExporter != nil {
-		normalized, err := normalizeExporterConfig(config.PrometheusExporter)
-		if err != nil {
-			return nil, err
-		}
-		exporterConfig = &normalized
+	if err := validateMetricName(config.Namespace + "_" + config.Subsystem); err != nil {
+		return nil, fmt.Errorf("invalid namespace/subsystem prefix: %w", err)
 	}
 
 	if config.InstanceIP == "" {
@@ -155,6 +152,21 @@ func NewManager(config Config) (Manager, error) {
 			return nil, fmt.Errorf("failed to get outbound IPv4: %w", err)
 		}
 		config.InstanceIP = ip
+	}
+
+	commonLabels, err := exportedCommonLabels(config)
+	if err != nil {
+		return nil, err
+	}
+	config.CustomLabels = cloneStringMap(config.CustomLabels)
+
+	var exporterConfig *PrometheusExporterConfig
+	if config.PrometheusExporter != nil {
+		normalized, err := normalizeExporterConfig(config.PrometheusExporter)
+		if err != nil {
+			return nil, err
+		}
+		exporterConfig = &normalized
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -170,6 +182,8 @@ func NewManager(config Config) (Manager, error) {
 	mgr := &managerImpl{
 		config:         config,
 		exporterConfig: exporterConfig,
+		commonLabels:   commonLabels,
+		internal:       &internalMetrics{},
 		collectors:     []Collector{},
 		ctx:            ctx,
 		cancel:         cancel,
@@ -187,6 +201,17 @@ func NewManager(config Config) (Manager, error) {
 	}
 	mgr.client = mgr.newRemoteWriteClient()
 	return mgr, nil
+}
+
+func cloneStringMap(values map[string]string) map[string]string {
+	if values == nil {
+		return nil
+	}
+	cloned := make(map[string]string, len(values))
+	for key, value := range values {
+		cloned[key] = value
+	}
+	return cloned
 }
 
 func pickDuration(v time.Duration, def time.Duration) time.Duration {
@@ -701,20 +726,14 @@ func (m *managerImpl) convertToTimeSeries(metrics []Metric) []promwrite.TimeSeri
 	prefix := fmt.Sprintf("%s_%s", m.config.Namespace, m.config.Subsystem)
 
 	for _, metric := range metrics {
-		expectedCapacity := 4 + len(m.config.CustomLabels) + len(metric.Labels)
+		expectedCapacity := 1 + len(m.commonLabels) + len(metric.Labels)
 
 		metricName := fmt.Sprintf("%s_%s", prefix, metric.Name)
 
 		labels := make([]promwrite.Label, 0, expectedCapacity)
-		labels = append(labels,
-			promwrite.Label{Name: "__name__", Value: metricName},
-			promwrite.Label{Name: "_instance_", Value: m.config.InstanceIP},
-			promwrite.Label{Name: "instance", Value: m.config.InstanceIP},
-			promwrite.Label{Name: "_target_", Value: m.config.ServiceName},
-		)
-
-		for k, v := range m.config.CustomLabels {
-			labels = append(labels, promwrite.Label{Name: k, Value: v})
+		labels = append(labels, promwrite.Label{Name: "__name__", Value: metricName})
+		for _, label := range m.commonLabels {
+			labels = append(labels, promwrite.Label{Name: label.Name, Value: label.Value})
 		}
 
 		for k, v := range metric.Labels {

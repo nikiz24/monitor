@@ -35,9 +35,10 @@ func NewBaseCollector(name string, logger *zap.Logger) BaseCollector {
 // CounterCollector provides simple counter metrics
 type CounterCollector struct {
 	BaseCollector
-	counters map[string]*atomic.Int64
-	types    map[string]MetricType
-	mutex    sync.RWMutex
+	counters    map[string]*atomic.Int64
+	types       map[string]MetricType
+	mutex       sync.RWMutex
+	admissionMu sync.Mutex
 }
 
 // NewCounterCollector creates a new counter collector
@@ -54,59 +55,112 @@ func (c *CounterCollector) Inc(name string) {
 	c.mutex.RLock()
 	counter, exists := c.counters[name]
 	c.mutex.RUnlock()
-
-	if !exists {
-		c.mutex.Lock()
-		if counter, exists = c.counters[name]; !exists {
-			counter = &atomic.Int64{}
-			c.counters[name] = counter
-		}
-		c.types[name] = Counter
-		c.mutex.Unlock()
+	if exists {
+		counter.Add(1)
+		return
 	}
-
-	counter.Add(1)
+	if err := c.addMissing(name, 1); err != nil {
+		reportGlobalMetricError(err)
+	}
 }
 
 // Add adds a specific value to a counter
 func (c *CounterCollector) Add(name string, delta int64) {
+	if err := c.add(name, delta); err != nil {
+		reportGlobalMetricError(err)
+		return
+	}
+	if delta < 0 {
+		reportGlobalMetricError(ErrNonMonotonicCounter)
+	}
+}
+
+func (c *CounterCollector) tryInc(name string) error {
+	return c.add(name, 1)
+}
+
+func (c *CounterCollector) tryDec(name string) error {
+	return fmt.Errorf("%w: counter %q cannot be decremented", ErrNonMonotonicCounter, name)
+}
+
+func (c *CounterCollector) tryAdd(name string, delta int64) error {
+	if delta < 0 {
+		return fmt.Errorf("%w: negative delta %d for %q", ErrNonMonotonicCounter, delta, name)
+	}
+	return c.add(name, delta)
+}
+
+func (c *CounterCollector) add(name string, delta int64) error {
 	c.mutex.RLock()
 	counter, exists := c.counters[name]
 	c.mutex.RUnlock()
+	if exists {
+		counter.Add(delta)
+		return nil
+	}
+	return c.addMissing(name, delta)
+}
 
-	if !exists {
-		c.mutex.Lock()
-		if counter, exists = c.counters[name]; !exists {
-			counter = &atomic.Int64{}
-			c.counters[name] = counter
-		}
-		c.types[name] = Counter
-		c.mutex.Unlock()
+func (c *CounterCollector) addMissing(name string, delta int64) error {
+	c.admissionMu.Lock()
+	defer c.admissionMu.Unlock()
+
+	c.mutex.RLock()
+	counter, exists := c.counters[name]
+	c.mutex.RUnlock()
+	if exists {
+		counter.Add(delta)
+		return nil
+	}
+	if err := validateMetricName(name); err != nil {
+		return err
 	}
 
+	counter = &atomic.Int64{}
+	c.mutex.Lock()
+	c.counters[name] = counter
+	c.types[name] = Counter
+	c.mutex.Unlock()
 	counter.Add(delta)
+	return nil
 }
 
 // Set sets a counter to a specific value (makes it a gauge)
 func (c *CounterCollector) Set(name string, value int64) {
+	if err := c.trySet(name, value); err != nil {
+		reportGlobalMetricError(err)
+	}
+}
+
+func (c *CounterCollector) trySet(name string, value int64) error {
 	c.mutex.RLock()
 	counter, exists := c.counters[name]
 	c.mutex.RUnlock()
 
 	if !exists {
-		c.mutex.Lock()
-		if counter, exists = c.counters[name]; !exists {
+		c.admissionMu.Lock()
+		defer c.admissionMu.Unlock()
+
+		c.mutex.RLock()
+		counter, exists = c.counters[name]
+		c.mutex.RUnlock()
+		if !exists {
+			if err := validateMetricName(name); err != nil {
+				return err
+			}
 			counter = &atomic.Int64{}
+			c.mutex.Lock()
 			c.counters[name] = counter
+			c.types[name] = Gauge
+			c.mutex.Unlock()
 		}
-		c.types[name] = Gauge
-		c.mutex.Unlock()
 	}
 
 	counter.Store(value)
 	c.mutex.Lock()
 	c.types[name] = Gauge
 	c.mutex.Unlock()
+	return nil
 }
 
 // Get gets the current value of a counter
@@ -148,6 +202,8 @@ type LabeledCounterCollector struct {
 	values          map[string]map[uint64][]*labeledCounterValue
 	seriesCount     int
 	mutex           sync.RWMutex
+	admissionMu     sync.Mutex
+	customLabels    map[string]string
 	seriesTTL       time.Duration
 	maxSeries       int
 	lastCleanup     time.Time
@@ -193,34 +249,107 @@ func (c *LabeledCounterCollector) ForceCleanup() {
 	c.cleanup(time.Now())
 }
 
+func (c *LabeledCounterCollector) setCustomLabels(labels map[string]string) {
+	c.admissionMu.Lock()
+	c.customLabels = cloneStringMap(labels)
+	c.admissionMu.Unlock()
+}
+
 // Inc increments a labeled counter
 func (c *LabeledCounterCollector) Inc(metricName string, labels ...string) {
+	if err := c.tryInc(metricName, labels...); err != nil {
+		reportGlobalMetricError(err)
+	}
+}
+
+func (c *LabeledCounterCollector) tryInc(metricName string, labels ...string) error {
+	return c.tryUpdate(metricName, 1, Counter, false, labels)
+}
+
+func (c *LabeledCounterCollector) tryUpdate(metricName string, value float64, metricType MetricType, set bool, labels []string) error {
 	labelHash := hashLabels(labels)
 	c.mutex.RLock()
 	valueEntry, exists := c.getValueEntryLocked(metricName, labelHash, labels)
 	c.mutex.RUnlock()
 
 	now := time.Now().UnixNano()
-	if !exists {
-		c.mutex.Lock()
-		if valueEntry, exists = c.getValueEntryLocked(metricName, labelHash, labels); !exists {
-			valueEntry = &labeledCounterValue{
-				metricName: metricName,
-				labelPairs: append([]string(nil), labels...),
-			}
-			valueEntry.metricType.Store(int32(Counter))
-			valueEntry.lastUpdated.Store(now)
-			c.setValueEntryLocked(metricName, labelHash, valueEntry)
+	if exists {
+		if set {
+			valueEntry.set(value, metricType)
+		} else {
+			valueEntry.add(value, metricType)
 		}
-		c.mutex.Unlock()
+		valueEntry.lastUpdated.Store(now)
+		return nil
 	}
 
-	valueEntry.add(1, Counter)
+	c.admissionMu.Lock()
+	defer c.admissionMu.Unlock()
+
+	c.mutex.RLock()
+	valueEntry, exists = c.getValueEntryLocked(metricName, labelHash, labels)
+	c.mutex.RUnlock()
+	if exists {
+		if set {
+			valueEntry.set(value, metricType)
+		} else {
+			valueEntry.add(value, metricType)
+		}
+		valueEntry.lastUpdated.Store(now)
+		return nil
+	}
+	if err := validateMetricName(metricName); err != nil {
+		return err
+	}
+	if err := validateLabelPairs(labels, c.customLabels); err != nil {
+		return err
+	}
+
+	valueEntry = &labeledCounterValue{
+		metricName: metricName,
+		labelPairs: append([]string(nil), labels...),
+	}
+	valueEntry.metricType.Store(int32(metricType))
 	valueEntry.lastUpdated.Store(now)
+	c.mutex.Lock()
+	c.setValueEntryLocked(metricName, labelHash, valueEntry)
+	c.mutex.Unlock()
+
+	if set {
+		valueEntry.set(value, metricType)
+	} else {
+		valueEntry.add(value, metricType)
+	}
+	valueEntry.lastUpdated.Store(now)
+	return nil
 }
 
 // Dec decrements a labeled counter
 func (c *LabeledCounterCollector) Dec(metricName string, labels ...string) {
+	if err := c.dec(metricName, labels); err != nil {
+		reportGlobalMetricError(err)
+		return
+	}
+	reportGlobalMetricError(ErrNonMonotonicCounter)
+}
+
+func (c *LabeledCounterCollector) tryDec(metricName string, labels ...string) error {
+	labelHash := hashLabels(labels)
+	c.mutex.RLock()
+	_, exists := c.getValueEntryLocked(metricName, labelHash, labels)
+	c.mutex.RUnlock()
+	if !exists {
+		if err := validateMetricName(metricName); err != nil {
+			return err
+		}
+		if err := validateLabelPairs(labels, c.customLabels); err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("%w: counter %q cannot be decremented", ErrNonMonotonicCounter, metricName)
+}
+
+func (c *LabeledCounterCollector) dec(metricName string, labels []string) error {
 	labelHash := hashLabels(labels)
 	c.mutex.RLock()
 	valueEntry, exists := c.getValueEntryLocked(metricName, labelHash, labels)
@@ -229,33 +358,23 @@ func (c *LabeledCounterCollector) Dec(metricName string, labels ...string) {
 	if exists {
 		valueEntry.add(-1, Counter)
 		valueEntry.lastUpdated.Store(time.Now().UnixNano())
+		return nil
 	}
+	if err := validateMetricName(metricName); err != nil {
+		return err
+	}
+	return validateLabelPairs(labels, c.customLabels)
 }
 
 // Set sets a labeled counter to a specific value
 func (c *LabeledCounterCollector) Set(metricName string, value float64, labels ...string) {
-	labelHash := hashLabels(labels)
-	c.mutex.RLock()
-	valueEntry, exists := c.getValueEntryLocked(metricName, labelHash, labels)
-	c.mutex.RUnlock()
-
-	now := time.Now().UnixNano()
-	if !exists {
-		c.mutex.Lock()
-		if valueEntry, exists = c.getValueEntryLocked(metricName, labelHash, labels); !exists {
-			valueEntry = &labeledCounterValue{
-				metricName: metricName,
-				labelPairs: append([]string(nil), labels...),
-			}
-			valueEntry.metricType.Store(int32(Gauge))
-			valueEntry.lastUpdated.Store(now)
-			c.setValueEntryLocked(metricName, labelHash, valueEntry)
-		}
-		c.mutex.Unlock()
+	if err := c.trySet(metricName, value, labels...); err != nil {
+		reportGlobalMetricError(err)
 	}
+}
 
-	valueEntry.set(value, Gauge)
-	valueEntry.lastUpdated.Store(now)
+func (c *LabeledCounterCollector) trySet(metricName string, value float64, labels ...string) error {
+	return c.tryUpdate(metricName, value, Gauge, true, labels)
 }
 
 // Get gets the current value of a labeled counter
@@ -273,11 +392,17 @@ func (c *LabeledCounterCollector) Get(metricName string, labels ...string) int64
 
 // Delete removes a specific labeled counter entry
 func (c *LabeledCounterCollector) Delete(metricName string, labels ...string) {
+	if err := c.tryDelete(metricName, labels); err != nil {
+		reportGlobalMetricError(err)
+	}
+}
+
+func (c *LabeledCounterCollector) tryDelete(metricName string, labels []string) error {
 	labelHash := hashLabels(labels)
 	c.mutex.Lock()
+	removed := false
 	if entries, ok := c.values[metricName]; ok {
 		bucket := entries[labelHash]
-		removed := false
 		for i, valueEntry := range bucket {
 			if labelsEqual(valueEntry.labelPairs, labels) {
 				bucket = append(bucket[:i], bucket[i+1:]...)
@@ -298,6 +423,14 @@ func (c *LabeledCounterCollector) Delete(metricName string, labels ...string) {
 		}
 	}
 	c.mutex.Unlock()
+
+	if removed {
+		return nil
+	}
+	if err := validateMetricName(metricName); err != nil {
+		return err
+	}
+	return validateLabelPairs(labels, c.customLabels)
 }
 
 // Collect implements Collector interface
@@ -433,8 +566,9 @@ func (c *LabeledCounterCollector) cleanup(now time.Time) {
 // HistogramCollector provides histogram metrics
 type HistogramCollector struct {
 	BaseCollector
-	histograms map[string]*histogram
-	mutex      sync.RWMutex
+	histograms  map[string]*histogram
+	mutex       sync.RWMutex
+	admissionMu sync.Mutex
 }
 
 type histogram struct {
@@ -455,33 +589,71 @@ func NewHistogramCollector(name string, logger *zap.Logger) *HistogramCollector 
 
 // RegisterHistogram registers a histogram with specified buckets
 func (h *HistogramCollector) RegisterHistogram(name string, buckets []float64) {
-	h.mutex.Lock()
-	defer h.mutex.Unlock()
+	if err := h.tryRegisterHistogram(name, buckets); err != nil {
+		reportGlobalMetricError(err)
+	}
+}
+
+func (h *HistogramCollector) tryRegisterHistogram(name string, buckets []float64) error {
+	h.mutex.RLock()
+	_, exists := h.histograms[name]
+	h.mutex.RUnlock()
+	if !exists {
+		h.admissionMu.Lock()
+		defer h.admissionMu.Unlock()
+
+		h.mutex.RLock()
+		_, exists = h.histograms[name]
+		h.mutex.RUnlock()
+		if !exists {
+			if err := validateMetricName(name); err != nil {
+				return err
+			}
+		}
+	}
 
 	bucketCopy := append([]float64(nil), buckets...)
 	sort.Float64s(bucketCopy)
+	h.mutex.Lock()
 	h.histograms[name] = &histogram{
 		buckets: bucketCopy,
 		counts:  make([]atomic.Int64, len(bucketCopy)+1), // +1 for infinity bucket
 	}
+	h.mutex.Unlock()
+	return nil
 }
 
 // Observe records a value in a histogram
 func (h *HistogramCollector) Observe(name string, value float64) {
+	if err := h.tryObserve(name, value); err != nil {
+		reportGlobalMetricError(err)
+	}
+}
+
+func (h *HistogramCollector) tryObserve(name string, value float64) error {
 	h.mutex.RLock()
 	hist, exists := h.histograms[name]
 	h.mutex.RUnlock()
 
 	if !exists {
-		h.mutex.Lock()
-		if hist, exists = h.histograms[name]; !exists {
+		h.admissionMu.Lock()
+		defer h.admissionMu.Unlock()
+
+		h.mutex.RLock()
+		hist, exists = h.histograms[name]
+		h.mutex.RUnlock()
+		if !exists {
+			if err := validateMetricName(name); err != nil {
+				return err
+			}
 			hist = &histogram{
 				buckets: defaultHistogramBuckets,
 				counts:  make([]atomic.Int64, len(defaultHistogramBuckets)+1),
 			}
+			h.mutex.Lock()
 			h.histograms[name] = hist
+			h.mutex.Unlock()
 		}
-		h.mutex.Unlock()
 	}
 
 	hist.mutex.Lock()
@@ -495,6 +667,7 @@ func (h *HistogramCollector) Observe(name string, value float64) {
 		return value <= hist.buckets[i]
 	})
 	hist.counts[i].Add(1)
+	return nil
 }
 
 // Collect implements Collector interface
