@@ -36,7 +36,11 @@ type Config struct {
 	CustomLabels map[string]string
 
 	// Optional logger
-	Logger *zap.Logger
+	Logger       *zap.Logger
+	ErrorHandler func(error)
+
+	// Optional Prometheus pull exporter configuration
+	PrometheusExporter *PrometheusExporterConfig
 
 	// DNS resolver options (optional, for advanced use cases)
 	DNSEnable          bool
@@ -96,14 +100,15 @@ const (
 
 // managerImpl is the implementation of Manager
 type managerImpl struct {
-	config     Config
-	collectors []Collector
-	client     *promwrite.Client
-	clientMu   sync.RWMutex
-	ctx        context.Context
-	cancel     context.CancelFunc
-	wg         sync.WaitGroup
-	mutex      sync.RWMutex
+	config         Config
+	exporterConfig *PrometheusExporterConfig
+	collectors     []Collector
+	client         *promwrite.Client
+	clientMu       sync.RWMutex
+	ctx            context.Context
+	cancel         context.CancelFunc
+	wg             sync.WaitGroup
+	mutex          sync.RWMutex
 
 	// DNS functionality
 	targetHost  string
@@ -135,6 +140,15 @@ func NewManager(config Config) (Manager, error) {
 		return nil, fmt.Errorf("service name cannot be empty")
 	}
 
+	var exporterConfig *PrometheusExporterConfig
+	if config.PrometheusExporter != nil {
+		normalized, err := normalizeExporterConfig(config.PrometheusExporter)
+		if err != nil {
+			return nil, err
+		}
+		exporterConfig = &normalized
+	}
+
 	if config.InstanceIP == "" {
 		ip, err := GetOutboundIPv4()
 		if err != nil {
@@ -154,11 +168,12 @@ func NewManager(config Config) (Manager, error) {
 	}
 
 	mgr := &managerImpl{
-		config:     config,
-		collectors: []Collector{},
-		ctx:        ctx,
-		cancel:     cancel,
-		targetHost: host,
+		config:         config,
+		exporterConfig: exporterConfig,
+		collectors:     []Collector{},
+		ctx:            ctx,
+		cancel:         cancel,
+		targetHost:     host,
 		dnsCfg: dnsConfig{
 			enabled:         config.DNSEnable,
 			cacheTTL:        pickDuration(config.DNSCacheTTL, 10*time.Minute),
