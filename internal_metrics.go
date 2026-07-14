@@ -52,6 +52,19 @@ func reportGlobalMetricError(err error) {
 	if !ok || impl.internal == nil {
 		return
 	}
+	if errors.Is(err, ErrSeriesLimit) {
+		impl.internal.droppedSeries.Add(1)
+		if impl.config.Logger == nil {
+			return
+		}
+		now := time.Now().UnixNano()
+		last := impl.internal.lastDroppedSeriesLog.Load()
+		if now-last < int64(time.Minute) || !impl.internal.lastDroppedSeriesLog.CompareAndSwap(last, now) {
+			return
+		}
+		impl.config.Logger.Warn("monitor series dropped", zap.Error(err))
+		return
+	}
 
 	reason := classifyMetricError(err)
 	impl.internal.recordMetricError(reason)

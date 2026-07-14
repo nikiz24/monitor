@@ -1,0 +1,552 @@
+package monitor
+
+import (
+	"errors"
+	"reflect"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+)
+
+func TestSeriesLimiterExactChargeAndRelease(t *testing.T) {
+	limiter := &seriesLimiter{
+		namespace: "ns",
+		subsystem: "worker",
+		commonLabels: []validatedLabel{
+			{Name: "_instance_", Value: "10.0.0.1"},
+			{Name: "region", Value: "west"},
+		},
+		maxSeries:     10,
+		maxBytes:      1 << 20,
+		maxLabels:     10,
+		maxLabelBytes: 1 << 10,
+		now:           time.Now,
+	}
+
+	reservation, err := limiter.reserve("requests_total", []string{"route", "/v1", "status", "200"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wantBytes := int64(256 +
+		len("ns") + 1 + len("worker") + 1 + len("requests_total") +
+		32 + len("_instance_") + len("10.0.0.1") +
+		32 + len("region") + len("west") +
+		32 + len("route") + len("/v1") +
+		32 + len("status") + len("200"))
+	if got := limiter.series.Load(); got != 1 {
+		t.Fatalf("series = %d, want 1", got)
+	}
+	if got := limiter.bytes.Load(); got != wantBytes {
+		t.Fatalf("bytes = %d, want %d", got, wantBytes)
+	}
+	if !reservation.active || reservation.bytes != wantBytes {
+		t.Fatalf("reservation = %+v, want active with %d bytes", reservation, wantBytes)
+	}
+
+	limiter.release(&reservation)
+	limiter.release(&reservation)
+	if got := limiter.series.Load(); got != 0 {
+		t.Fatalf("series after release = %d, want 0", got)
+	}
+	if got := limiter.bytes.Load(); got != 0 {
+		t.Fatalf("bytes after release = %d, want 0", got)
+	}
+}
+
+func TestSeriesLimiterCommonLabelsCountAgainstPerSeriesLimits(t *testing.T) {
+	common := []validatedLabel{
+		{Name: "instance", Value: "node-a"},
+		{Name: "region", Value: "west"},
+	}
+
+	t.Run("count", func(t *testing.T) {
+		limiter := newTestSeriesLimiter(10, 1<<20, 2, 1<<10, common)
+		_, err := limiter.reserve("requests_total", []string{"route", "/v1"})
+		if !errors.Is(err, ErrSeriesLimit) {
+			t.Fatalf("reserve error = %v, want ErrSeriesLimit", err)
+		}
+		assertLimiterEmpty(t, limiter)
+	})
+
+	t.Run("bytes", func(t *testing.T) {
+		commonBytes := len("instance") + len("node-a") + len("region") + len("west")
+		limiter := newTestSeriesLimiter(10, 1<<20, 10, commonBytes-1, common)
+		_, err := limiter.reserve("requests_total", nil)
+		if !errors.Is(err, ErrSeriesLimit) {
+			t.Fatalf("reserve error = %v, want ErrSeriesLimit", err)
+		}
+		assertLimiterEmpty(t, limiter)
+	})
+}
+
+func TestSeriesLimiterHardLimitCleansBeforeRejectingAndRetries(t *testing.T) {
+	limiter := newTestSeriesLimiter(1, 1<<20, 10, 1<<10, nil)
+	var first seriesReservation
+	var cleanupCalls atomic.Int64
+	limiter.cleanup = func() {
+		cleanupCalls.Add(1)
+		limiter.release(&first)
+	}
+
+	var err error
+	first, err = limiter.reserve("first_total", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	callsBeforeHardLimit := cleanupCalls.Load()
+
+	second, err := limiter.reserve("second_total", nil)
+	if err != nil {
+		t.Fatalf("reserve after cleanup returned error: %v", err)
+	}
+	if got := cleanupCalls.Load(); got != callsBeforeHardLimit+1 {
+		t.Fatalf("hard-limit cleanup calls = %d, want %d", got, callsBeforeHardLimit+1)
+	}
+	if first.active {
+		t.Fatal("cleanup did not release first reservation")
+	}
+	if got := limiter.series.Load(); got != 1 {
+		t.Fatalf("series = %d, want 1", got)
+	}
+	limiter.release(&second)
+
+	limiter.cleanup = func() { cleanupCalls.Add(1) }
+	occupied, err := limiter.reserve("occupied_total", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = limiter.reserve("rejected_total", nil)
+	if !errors.Is(err, ErrSeriesLimit) {
+		t.Fatalf("reserve error = %v, want ErrSeriesLimit", err)
+	}
+	limiter.release(&occupied)
+}
+
+func TestSeriesLimiterPressureCleanupIsThrottled(t *testing.T) {
+	now := time.Unix(1_000, 0)
+	limiter := newTestSeriesLimiter(10, 1<<60, 10, 1<<10, nil)
+	limiter.now = func() time.Time { return now }
+	var cleanupCalls atomic.Int64
+	limiter.cleanup = func() { cleanupCalls.Add(1) }
+
+	reservations := make([]seriesReservation, 0, 10)
+	for i := 0; i < 8; i++ {
+		reservation, err := limiter.reserve("pressure_total", []string{"slot", string(rune('a' + i))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		reservations = append(reservations, reservation)
+	}
+	if got := cleanupCalls.Load(); got != 1 {
+		t.Fatalf("cleanup calls at 80%% = %d, want 1", got)
+	}
+
+	reservation, err := limiter.reserve("pressure_total", []string{"slot", "i"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reservations = append(reservations, reservation)
+	if got := cleanupCalls.Load(); got != 1 {
+		t.Fatalf("cleanup calls inside throttle window = %d, want 1", got)
+	}
+
+	now = now.Add(time.Minute)
+	reservation, err = limiter.reserve("pressure_total", []string{"slot", "j"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reservations = append(reservations, reservation)
+	if got := cleanupCalls.Load(); got != 2 {
+		t.Fatalf("cleanup calls after throttle window = %d, want 2", got)
+	}
+
+	for i := range reservations {
+		limiter.release(&reservations[i])
+	}
+}
+
+func TestCounterExistingSeriesContinuesAtLimit(t *testing.T) {
+	limiter := newTestSeriesLimiter(1, 1<<20, 10, 1<<10, nil)
+	collector := NewCounterCollector("counter", nil)
+	collector.setSeriesLimiter(limiter)
+
+	if err := collector.tryAdd("accepted_total", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := collector.tryAdd("rejected_total", 1); !errors.Is(err, ErrSeriesLimit) {
+		t.Fatalf("new series error = %v, want ErrSeriesLimit", err)
+	}
+	if err := collector.tryAdd("accepted_total", 2); err != nil {
+		t.Fatalf("existing update returned error: %v", err)
+	}
+	if got := collector.Get("accepted_total"); got != 3 {
+		t.Fatalf("existing value = %d, want 3", got)
+	}
+}
+
+func TestLabeledCounterLimitDeleteReleasesReservation(t *testing.T) {
+	limiter := newTestSeriesLimiter(10, 1<<20, 10, 1<<10, nil)
+	collector := NewLabeledCounterCollector("labeled", nil)
+	collector.setSeriesLimiter(limiter)
+
+	if err := collector.tryInc("requests_total", "route", "/v1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := limiter.series.Load(); got != 1 {
+		t.Fatalf("series before delete = %d, want 1", got)
+	}
+	collector.Delete("requests_total", "route", "/v1")
+	assertLimiterEmpty(t, limiter)
+}
+
+func TestLabeledCounterCleanupReleasesTTLAndLRUReservations(t *testing.T) {
+	t.Run("ttl", func(t *testing.T) {
+		limiter := newTestSeriesLimiter(10, 1<<20, 10, 1<<10, nil)
+		collector := NewLabeledCounterCollector("labeled", nil)
+		collector.setSeriesLimiter(limiter)
+		collector.SetTTL(time.Nanosecond)
+		if err := collector.tryInc("requests_total", "route", "/v1"); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+		collector.ForceCleanup()
+		assertLimiterEmpty(t, limiter)
+	})
+
+	t.Run("lru", func(t *testing.T) {
+		limiter := newTestSeriesLimiter(10, 1<<20, 10, 1<<10, nil)
+		collector := NewLabeledCounterCollector("labeled", nil)
+		collector.setSeriesLimiter(limiter)
+		collector.SetTTL(0)
+		collector.SetMaxSeries(1)
+		if err := collector.tryInc("requests_total", "route", "/old"); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Nanosecond)
+		if err := collector.tryInc("requests_total", "route", "/new"); err != nil {
+			t.Fatal(err)
+		}
+		collector.ForceCleanup()
+		if got := limiter.series.Load(); got != 1 {
+			t.Fatalf("series after LRU cleanup = %d, want 1", got)
+		}
+		if got := len(collector.Collect()); got != 1 {
+			t.Fatalf("stored series after LRU cleanup = %d, want 1", got)
+		}
+	})
+}
+
+func TestCounterLimitConcurrentFirstInsertionReservesOnce(t *testing.T) {
+	limiter := newTestSeriesLimiter(100, 1<<20, 10, 1<<10, nil)
+	collector := NewCounterCollector("counter", nil)
+	collector.setSeriesLimiter(limiter)
+	runConcurrent(t, func() error { return collector.tryAdd("requests_total", 1) })
+	if got := limiter.series.Load(); got != 1 {
+		t.Fatalf("series = %d, want 1", got)
+	}
+}
+
+func TestLabeledCounterLimitConcurrentFirstInsertionReservesOnce(t *testing.T) {
+	limiter := newTestSeriesLimiter(100, 1<<20, 10, 1<<10, nil)
+	collector := NewLabeledCounterCollector("labeled", nil)
+	collector.setSeriesLimiter(limiter)
+	runConcurrent(t, func() error { return collector.tryInc("requests_total", "route", "/v1") })
+	if got := limiter.series.Load(); got != 1 {
+		t.Fatalf("series = %d, want 1", got)
+	}
+}
+
+func TestHistogramReservationConcurrentFirstInsertionReservesOnce(t *testing.T) {
+	limiter := newTestSeriesLimiter(100, 1<<20, 10, 1<<10, nil)
+	collector := NewHistogramCollector("histogram", nil)
+	collector.setSeriesLimiter(limiter)
+	runConcurrent(t, func() error { return collector.tryObserve("latency_seconds", 1) })
+	if got := limiter.series.Load(); got != 1 {
+		t.Fatalf("series = %d, want 1", got)
+	}
+}
+
+func TestHistogramReservationReplacementReusesReservation(t *testing.T) {
+	limiter := newTestSeriesLimiter(1, 1<<20, 10, 1<<10, nil)
+	collector := NewHistogramCollector("histogram", nil)
+	collector.setSeriesLimiter(limiter)
+
+	if err := collector.tryRegisterHistogram("latency_seconds", []float64{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := collector.tryObserve("latency_seconds", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := collector.tryRegisterHistogram("latency_seconds", []float64{5, 10}); err != nil {
+		t.Fatalf("replacement returned error at capacity: %v", err)
+	}
+	if got := limiter.series.Load(); got != 1 {
+		t.Fatalf("series after replacement = %d, want 1", got)
+	}
+	collector.mutex.RLock()
+	hist := collector.histograms["latency_seconds"]
+	collector.mutex.RUnlock()
+	if got := hist.count.Load(); got != 0 {
+		t.Fatalf("replacement count = %d, want reset to 0", got)
+	}
+	if !reflect.DeepEqual(hist.buckets, []float64{5, 10}) {
+		t.Fatalf("replacement buckets = %v, want [5 10]", hist.buckets)
+	}
+	if err := collector.tryRegisterHistogram("other_seconds", []float64{1}); !errors.Is(err, ErrSeriesLimit) {
+		t.Fatalf("new histogram error = %v, want ErrSeriesLimit", err)
+	}
+}
+
+func TestManagerLimiterDisabledPreservesPushOnlyStorage(t *testing.T) {
+	mgr, err := NewManager(Config{
+		Namespace:   "unit",
+		Subsystem:   "test",
+		ServiceName: "svc",
+		InstanceIP:  "127.0.0.1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	impl := mgr.(*managerImpl)
+	if impl.limiter != nil {
+		t.Fatalf("limiter = %+v, want nil", impl.limiter)
+	}
+	collector := NewCounterCollector("counter", nil)
+	mgr.RegisterCollector(collector)
+	if collector.limiter != nil {
+		t.Fatalf("collector limiter = %+v, want nil", collector.limiter)
+	}
+	for i := 0; i < 3; i++ {
+		if err := collector.tryAdd(string(rune('a'+i))+"_total", 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := len(collector.Collect()); got != 3 {
+		t.Fatalf("stored push-only series = %d, want 3", got)
+	}
+}
+
+func TestManagerLimiterUsesNormalizedConfiguration(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		mgr, err := NewManager(limitedManagerConfig(&PrometheusExporterConfig{ListenAddress: "127.0.0.1:0"}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		limiter := mgr.(*managerImpl).limiter
+		if limiter == nil {
+			t.Fatal("limiter is nil")
+		}
+		if limiter.maxSeries != 1_000_000 || limiter.maxBytes != 256<<20 ||
+			limiter.maxLabels != 32 || limiter.maxLabelBytes != 16<<10 {
+			t.Fatalf("unexpected normalized limiter: %+v", limiter)
+		}
+	})
+
+	t.Run("explicit and immutable labels", func(t *testing.T) {
+		cfg := limitedManagerConfig(&PrometheusExporterConfig{
+			ListenAddress:          "127.0.0.1:0",
+			MaxStoredSeries:        17,
+			MaxEstimatedStoreBytes: 4096,
+			MaxLabelsPerSeries:     7,
+			MaxLabelBytesPerSeries: 512,
+		})
+		cfg.CustomLabels = map[string]string{"region": "west"}
+		mgr, err := NewManager(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		impl := mgr.(*managerImpl)
+		limiter := impl.limiter
+		if limiter.namespace != cfg.Namespace || limiter.subsystem != cfg.Subsystem ||
+			limiter.maxSeries != 17 || limiter.maxBytes != 4096 ||
+			limiter.maxLabels != 7 || limiter.maxLabelBytes != 512 {
+			t.Fatalf("unexpected explicit limiter: %+v", limiter)
+		}
+		if !reflect.DeepEqual(limiter.commonLabels, []validatedLabel(impl.commonLabels)) {
+			t.Fatalf("limiter labels = %#v, manager labels = %#v", limiter.commonLabels, impl.commonLabels)
+		}
+		cfg.CustomLabels["region"] = "east"
+		for _, label := range limiter.commonLabels {
+			if label.Name == "region" && label.Value != "west" {
+				t.Fatalf("limiter common labels changed after caller mutation: %#v", limiter.commonLabels)
+			}
+		}
+	})
+}
+
+func TestManagerLimiterAttachesToBuiltinsApplicationAndRegisteredCollectors(t *testing.T) {
+	Shutdown()
+	t.Cleanup(Shutdown)
+	cfg := limitedManagerConfig(&PrometheusExporterConfig{
+		ListenAddress:   "127.0.0.1:0",
+		MaxStoredSeries: 100,
+	})
+	if err := Init(cfg); err != nil {
+		t.Fatal(err)
+	}
+	limiter := getGlobalManager().(*managerImpl).limiter
+	if getGlobalCounters().limiter != limiter || getGlobalHistograms().limiter != limiter ||
+		getGlobalLabeledCounters().limiter != limiter {
+		t.Fatal("Init built-in collectors did not receive the manager limiter")
+	}
+	application := NewApplicationCollector("application", nil)
+	if application.limiter != limiter {
+		t.Fatal("application collector did not receive the manager limiter")
+	}
+	sdkCounter := NewCounterCollector("sdk", nil)
+	if err := sdkCounter.tryAdd("before_registration_total", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := RegisterCollector(sdkCounter); err != nil {
+		t.Fatal(err)
+	}
+	if sdkCounter.limiter != limiter {
+		t.Fatal("registered SDK collector did not receive the manager limiter")
+	}
+	if got := limiter.series.Load(); got != 1 {
+		t.Fatalf("accounted registered SDK series = %d, want 1", got)
+	}
+}
+
+func TestManagerLimiterAccountsPrepopulatedCollectorsWithoutEviction(t *testing.T) {
+	mgr, err := NewManager(limitedManagerConfig(&PrometheusExporterConfig{
+		ListenAddress:   "127.0.0.1:0",
+		MaxStoredSeries: 1,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	impl := mgr.(*managerImpl)
+
+	counters := NewCounterCollector("counter", nil)
+	_ = counters.tryAdd("counter_one_total", 1)
+	_ = counters.tryAdd("counter_two_total", 2)
+	labeled := NewLabeledCounterCollector("labeled", nil)
+	_ = labeled.tryInc("requests_total", "route", "/one")
+	_ = labeled.tryInc("requests_total", "route", "/two")
+	histograms := NewHistogramCollector("histogram", nil)
+	_ = histograms.tryRegisterHistogram("latency_one_seconds", []float64{1})
+	_ = histograms.tryRegisterHistogram("latency_two_seconds", []float64{1})
+
+	mgr.RegisterCollector(counters)
+	mgr.RegisterCollector(labeled)
+	mgr.RegisterCollector(histograms)
+	if got := impl.limiter.series.Load(); got != 6 {
+		t.Fatalf("accounted pre-populated series = %d, want 6", got)
+	}
+	if len(counters.Collect()) != 2 || len(labeled.Collect()) != 2 || len(histograms.histograms) != 2 {
+		t.Fatal("registration silently evicted pre-populated data")
+	}
+	if err := counters.tryAdd("counter_three_total", 3); !errors.Is(err, ErrSeriesLimit) {
+		t.Fatalf("counter admission error = %v, want ErrSeriesLimit", err)
+	}
+	if err := labeled.tryInc("requests_total", "route", "/three"); !errors.Is(err, ErrSeriesLimit) {
+		t.Fatalf("labeled admission error = %v, want ErrSeriesLimit", err)
+	}
+	if err := histograms.tryRegisterHistogram("latency_three_seconds", []float64{1}); !errors.Is(err, ErrSeriesLimit) {
+		t.Fatalf("histogram admission error = %v, want ErrSeriesLimit", err)
+	}
+	if err := counters.tryAdd("counter_one_total", 1); err != nil {
+		t.Fatalf("existing counter update after over-cap attachment: %v", err)
+	}
+}
+
+func TestDroppedSeriesErrorUsesDedicatedCounterAndLogGate(t *testing.T) {
+	Shutdown()
+	t.Cleanup(Shutdown)
+	core, logs := observer.New(zap.WarnLevel)
+	cfg := limitedManagerConfig(&PrometheusExporterConfig{
+		ListenAddress:   "127.0.0.1:0",
+		MaxStoredSeries: 1,
+	})
+	cfg.Logger = zap.New(core)
+	if err := Init(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := TryAddCounter("accepted_total", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := TryAddCounter("checked_rejected_total", 1); !errors.Is(err, ErrSeriesLimit) {
+		t.Fatalf("checked API error = %v, want ErrSeriesLimit", err)
+	}
+	IncrementCounter("void_rejected_one_total")
+	IncrementCounter("void_rejected_two_total")
+
+	impl := getGlobalManager().(*managerImpl)
+	if got := impl.internal.droppedSeries.Load(); got != 2 {
+		t.Fatalf("dropped series = %d, want 2", got)
+	}
+	if got := impl.internal.metricErrors[errorInvalidLabels].Load(); got != 0 {
+		t.Fatalf("invalid-label errors = %d, want 0", got)
+	}
+	if got := logs.FilterMessage("monitor series dropped").Len(); got != 1 {
+		t.Fatalf("dropped-series log count = %d, want 1", got)
+	}
+	if _, exists := getGlobalCounters().counters["void_rejected_one_total"]; exists {
+		t.Fatal("rejected metric name entered collector cardinality")
+	}
+}
+
+func newTestSeriesLimiter(maxSeries, maxBytes int64, maxLabels, maxLabelBytes int, common []validatedLabel) *seriesLimiter {
+	return &seriesLimiter{
+		namespace:     "unit",
+		subsystem:     "test",
+		commonLabels:  append([]validatedLabel(nil), common...),
+		maxSeries:     maxSeries,
+		maxBytes:      maxBytes,
+		maxLabels:     maxLabels,
+		maxLabelBytes: maxLabelBytes,
+		cleanup:       func() {},
+		now:           time.Now,
+	}
+}
+
+func assertLimiterEmpty(t *testing.T, limiter *seriesLimiter) {
+	t.Helper()
+	if got := limiter.series.Load(); got != 0 {
+		t.Fatalf("series = %d, want 0", got)
+	}
+	if got := limiter.bytes.Load(); got != 0 {
+		t.Fatalf("bytes = %d, want 0", got)
+	}
+}
+
+func runConcurrent(t *testing.T, operation func() error) {
+	t.Helper()
+	const workers = 32
+	start := make(chan struct{})
+	errorsCh := make(chan error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			errorsCh <- operation()
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errorsCh)
+	for err := range errorsCh {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func limitedManagerConfig(exporter *PrometheusExporterConfig) Config {
+	return Config{
+		Namespace:          "unit",
+		Subsystem:          "test",
+		ServiceName:        "svc",
+		InstanceIP:         "127.0.0.1",
+		PrometheusExporter: exporter,
+	}
+}

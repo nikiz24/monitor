@@ -103,6 +103,7 @@ type managerImpl struct {
 	config         Config
 	exporterConfig *PrometheusExporterConfig
 	commonLabels   []SnapshotLabel
+	limiter        *seriesLimiter
 	internal       *internalMetrics
 	collectors     []Collector
 	client         *promwrite.Client
@@ -199,6 +200,19 @@ func NewManager(config Config) (Manager, error) {
 		},
 		dnsCache: make(map[string]dnsCacheEntry),
 	}
+	if exporterConfig != nil {
+		mgr.limiter = &seriesLimiter{
+			namespace:     config.Namespace,
+			subsystem:     config.Subsystem,
+			commonLabels:  append([]validatedLabel(nil), commonLabels...),
+			maxSeries:     int64(exporterConfig.MaxStoredSeries),
+			maxBytes:      exporterConfig.MaxEstimatedStoreBytes,
+			maxLabels:     exporterConfig.MaxLabelsPerSeries,
+			maxLabelBytes: exporterConfig.MaxLabelBytesPerSeries,
+			cleanup:       mgr.cleanupExpiringCollectors,
+			now:           time.Now,
+		}
+	}
 	mgr.client = mgr.newRemoteWriteClient()
 	return mgr, nil
 }
@@ -223,6 +237,12 @@ func pickDuration(v time.Duration, def time.Duration) time.Duration {
 
 // RegisterCollector implements Manager interface
 func (m *managerImpl) RegisterCollector(collector Collector) {
+	if m.limiter != nil {
+		if limited, ok := collector.(seriesLimitedCollector); ok {
+			limited.setSeriesLimiter(m.limiter)
+		}
+	}
+
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 	m.collectors = append(m.collectors, collector)
@@ -230,6 +250,18 @@ func (m *managerImpl) RegisterCollector(collector Collector) {
 	if m.config.Logger != nil {
 		m.config.Logger.Debug("Registered metrics collector",
 			zap.String("collector", collector.Name()))
+	}
+}
+
+func (m *managerImpl) cleanupExpiringCollectors() {
+	m.mutex.RLock()
+	collectors := append([]Collector(nil), m.collectors...)
+	m.mutex.RUnlock()
+
+	for _, collector := range collectors {
+		if expiring, ok := collector.(expiringCollector); ok {
+			expiring.ForceCleanup()
+		}
 	}
 }
 
