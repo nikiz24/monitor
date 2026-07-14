@@ -7,11 +7,15 @@ import (
 	"time"
 )
 
-var ErrSeriesLimit = errors.New("monitor series limit reached")
+var (
+	ErrSeriesLimit              = errors.New("monitor series limit reached")
+	ErrCollectorLimiterConflict = errors.New("monitor collector already attached to a different series limiter")
+)
 
 type seriesReservation struct {
 	bytes  int64
 	active bool
+	owner  *seriesLimiter
 }
 
 type seriesLimiter struct {
@@ -31,11 +35,11 @@ type seriesLimiter struct {
 }
 
 type seriesLimitedCollector interface {
-	setSeriesLimiter(*seriesLimiter)
+	setSeriesLimiter(*seriesLimiter) error
 }
 
-type expiringCollector interface {
-	ForceCleanup()
+type admissionCleanupCollector interface {
+	cleanupExpiredForAdmission()
 }
 
 func (l *seriesLimiter) reserve(name string, businessPairs []string) (seriesReservation, error) {
@@ -65,7 +69,7 @@ func (l *seriesLimiter) reserve(name string, businessPairs []string) (seriesRese
 			l.series.Add(1)
 			l.bytes.Add(charge)
 			l.mu.Unlock()
-			return seriesReservation{bytes: charge, active: true}, nil
+			return seriesReservation{bytes: charge, active: true, owner: l}, nil
 		}
 		l.mu.Unlock()
 
@@ -83,20 +87,30 @@ func (l *seriesLimiter) forceAccount(name string, businessPairs []string) series
 	l.series.Add(1)
 	l.bytes.Add(charge)
 	l.mu.Unlock()
-	return seriesReservation{bytes: charge, active: true}
+	return seriesReservation{bytes: charge, active: true, owner: l}
 }
 
 func (l *seriesLimiter) release(reservation *seriesReservation) {
 	if reservation == nil {
 		return
 	}
+	if reservation.owner != nil && reservation.owner != l {
+		reservation.owner.release(reservation)
+		return
+	}
 	l.mu.Lock()
-	if reservation.active {
+	if reservation.active && reservation.owner == l {
 		reservation.active = false
 		l.series.Add(-1)
 		l.bytes.Add(-reservation.bytes)
 	}
 	l.mu.Unlock()
+}
+
+func releaseSeriesReservation(reservation *seriesReservation) {
+	if reservation != nil && reservation.owner != nil {
+		reservation.owner.release(reservation)
+	}
 }
 
 func (l *seriesLimiter) seriesCharge(name string, businessPairs []string) (int64, int, int64) {

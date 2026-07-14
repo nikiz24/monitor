@@ -237,19 +237,37 @@ func pickDuration(v time.Duration, def time.Duration) time.Duration {
 
 // RegisterCollector implements Manager interface
 func (m *managerImpl) RegisterCollector(collector Collector) {
+	if err := m.registerCollector(collector); err != nil {
+		m.reportCollectorRegistrationError(err)
+	}
+}
+
+func (m *managerImpl) registerCollector(collector Collector) error {
 	if m.limiter != nil {
 		if limited, ok := collector.(seriesLimitedCollector); ok {
-			limited.setSeriesLimiter(m.limiter)
+			if err := limited.setSeriesLimiter(m.limiter); err != nil {
+				return err
+			}
 		}
 	}
 
 	m.mutex.Lock()
-	defer m.mutex.Unlock()
 	m.collectors = append(m.collectors, collector)
+	m.mutex.Unlock()
 
 	if m.config.Logger != nil {
 		m.config.Logger.Debug("Registered metrics collector",
 			zap.String("collector", collector.Name()))
+	}
+	return nil
+}
+
+func (m *managerImpl) reportCollectorRegistrationError(err error) {
+	if m.config.ErrorHandler != nil {
+		m.config.ErrorHandler(err)
+	}
+	if m.config.Logger != nil {
+		m.config.Logger.Warn("monitor collector registration rejected", zap.Error(err))
 	}
 }
 
@@ -259,8 +277,8 @@ func (m *managerImpl) cleanupExpiringCollectors() {
 	m.mutex.RUnlock()
 
 	for _, collector := range collectors {
-		if expiring, ok := collector.(expiringCollector); ok {
-			expiring.ForceCleanup()
+		if expiring, ok := collector.(admissionCleanupCollector); ok {
+			expiring.cleanupExpiredForAdmission()
 		}
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 )
 
@@ -58,6 +59,19 @@ func TestSeriesLimiterExactChargeAndRelease(t *testing.T) {
 	}
 }
 
+func TestSeriesLimiterReleaseUsesReservationOwner(t *testing.T) {
+	owner := newTestSeriesLimiter(10, 1<<20, 10, 1<<10, nil)
+	other := newTestSeriesLimiter(10, 1<<20, 10, 1<<10, nil)
+	reservation, err := owner.reserve("requests_total", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	other.release(&reservation)
+	assertLimiterEmpty(t, owner)
+	assertLimiterEmpty(t, other)
+}
+
 func TestSeriesLimiterCommonLabelsCountAgainstPerSeriesLimits(t *testing.T) {
 	common := []validatedLabel{
 		{Name: "instance", Value: "node-a"},
@@ -65,22 +79,79 @@ func TestSeriesLimiterCommonLabelsCountAgainstPerSeriesLimits(t *testing.T) {
 	}
 
 	t.Run("count", func(t *testing.T) {
-		limiter := newTestSeriesLimiter(10, 1<<20, 2, 1<<10, common)
-		_, err := limiter.reserve("requests_total", []string{"route", "/v1"})
+		exact := newTestSeriesLimiter(10, 1<<20, 3, 1<<10, common)
+		reservation, err := exact.reserve("requests_total", []string{"route", "/v1"})
+		if err != nil {
+			t.Fatalf("exact label-count limit rejected: %v", err)
+		}
+		exact.release(&reservation)
+		assertLimiterEmpty(t, exact)
+
+		over := newTestSeriesLimiter(10, 1<<20, 2, 1<<10, common)
+		_, err = over.reserve("requests_total", []string{"route", "/v1"})
 		if !errors.Is(err, ErrSeriesLimit) {
 			t.Fatalf("reserve error = %v, want ErrSeriesLimit", err)
 		}
-		assertLimiterEmpty(t, limiter)
+		assertLimiterEmpty(t, over)
 	})
 
 	t.Run("bytes", func(t *testing.T) {
 		commonBytes := len("instance") + len("node-a") + len("region") + len("west")
-		limiter := newTestSeriesLimiter(10, 1<<20, 10, commonBytes-1, common)
-		_, err := limiter.reserve("requests_total", nil)
+		exact := newTestSeriesLimiter(10, 1<<20, 10, commonBytes, common)
+		reservation, err := exact.reserve("requests_total", nil)
+		if err != nil {
+			t.Fatalf("exact label-byte limit rejected: %v", err)
+		}
+		exact.release(&reservation)
+		assertLimiterEmpty(t, exact)
+
+		over := newTestSeriesLimiter(10, 1<<20, 10, commonBytes-1, common)
+		_, err = over.reserve("requests_total", nil)
 		if !errors.Is(err, ErrSeriesLimit) {
 			t.Fatalf("reserve error = %v, want ErrSeriesLimit", err)
 		}
+		assertLimiterEmpty(t, over)
+	})
+}
+
+func TestSeriesLimiterExactAndOneOverStoreLimits(t *testing.T) {
+	t.Run("series", func(t *testing.T) {
+		limiter := newTestSeriesLimiter(2, 1<<20, 10, 1<<10, nil)
+		first, err := limiter.reserve("first_total", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		second, err := limiter.reserve("second_total", nil)
+		if err != nil {
+			t.Fatalf("exact stored-series limit rejected: %v", err)
+		}
+		if _, err := limiter.reserve("third_total", nil); !errors.Is(err, ErrSeriesLimit) {
+			t.Fatalf("one-over stored-series error = %v, want ErrSeriesLimit", err)
+		}
+		if got := limiter.series.Load(); got != 2 {
+			t.Fatalf("series after one-over rejection = %d, want 2", got)
+		}
+		limiter.release(&first)
+		limiter.release(&second)
 		assertLimiterEmpty(t, limiter)
+	})
+
+	t.Run("bytes", func(t *testing.T) {
+		probe := newTestSeriesLimiter(10, 1<<20, 10, 1<<10, nil)
+		charge, _, _ := probe.seriesCharge("requests_total", nil)
+		exact := newTestSeriesLimiter(10, charge, 10, 1<<10, nil)
+		reservation, err := exact.reserve("requests_total", nil)
+		if err != nil {
+			t.Fatalf("exact store-byte limit rejected: %v", err)
+		}
+		exact.release(&reservation)
+		assertLimiterEmpty(t, exact)
+
+		over := newTestSeriesLimiter(10, charge-1, 10, 1<<10, nil)
+		if _, err := over.reserve("requests_total", nil); !errors.Is(err, ErrSeriesLimit) {
+			t.Fatalf("one-over store-byte error = %v, want ErrSeriesLimit", err)
+		}
+		assertLimiterEmpty(t, over)
 	})
 }
 
@@ -170,6 +241,67 @@ func TestSeriesLimiterPressureCleanupIsThrottled(t *testing.T) {
 	}
 }
 
+func TestManagerLimiterAdmissionCleanupDoesNotInvokeLoggerWhileAdmissionLocked(t *testing.T) {
+	core, _ := observer.New(zap.InfoLevel)
+	hookEntered := make(chan struct{}, 1)
+	var collector *LabeledCounterCollector
+	logger := zap.New(core, zap.Hooks(func(entry zapcore.Entry) error {
+		if entry.Message != "cleaned up metrics" {
+			return nil
+		}
+		hookEntered <- struct{}{}
+		return collector.tryInc("logger_reentry_total", "source", "hook")
+	}))
+
+	mgr, err := NewManager(limitedManagerConfig(&PrometheusExporterConfig{
+		ListenAddress:   "127.0.0.1:0",
+		MaxStoredSeries: 2,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	collector = NewLabeledCounterCollector("reentrant", logger)
+	collector.SetTTL(time.Minute)
+	mgr.RegisterCollector(collector)
+	if err := collector.tryInc("requests_total", "route", "/expired"); err != nil {
+		t.Fatal(err)
+	}
+	setLabeledLastUpdated(t, collector, "requests_total", []string{"route", "/expired"}, time.Unix(1, 0))
+
+	result := make(chan error, 1)
+	go func() {
+		result <- collector.tryInc("requests_total", "route", "/new")
+	}()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("admission returned error: %v", err)
+		}
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("admission deadlocked in cleanup logger reentry")
+	}
+	select {
+	case <-hookEntered:
+		t.Fatal("admission cleanup invoked the collector logger")
+	default:
+	}
+}
+
+func TestManagerLimiterAdmissionCleanupDoesNotInvokeCustomForceCleanup(t *testing.T) {
+	mgr, err := NewManager(limitedManagerConfig(&PrometheusExporterConfig{
+		ListenAddress: "127.0.0.1:0",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	collector := &forceCleanupOnlyCollector{}
+	mgr.RegisterCollector(collector)
+	mgr.(*managerImpl).limiter.runCleanup()
+	if got := collector.calls.Load(); got != 0 {
+		t.Fatalf("custom ForceCleanup calls = %d, want 0", got)
+	}
+}
+
 func TestCounterExistingSeriesContinuesAtLimit(t *testing.T) {
 	limiter := newTestSeriesLimiter(1, 1<<20, 10, 1<<10, nil)
 	collector := NewCounterCollector("counter", nil)
@@ -209,11 +341,11 @@ func TestLabeledCounterCleanupReleasesTTLAndLRUReservations(t *testing.T) {
 		limiter := newTestSeriesLimiter(10, 1<<20, 10, 1<<10, nil)
 		collector := NewLabeledCounterCollector("labeled", nil)
 		collector.setSeriesLimiter(limiter)
-		collector.SetTTL(time.Nanosecond)
+		collector.SetTTL(time.Minute)
 		if err := collector.tryInc("requests_total", "route", "/v1"); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(time.Millisecond)
+		setLabeledLastUpdated(t, collector, "requests_total", []string{"route", "/v1"}, time.Unix(1, 0))
 		collector.ForceCleanup()
 		assertLimiterEmpty(t, limiter)
 	})
@@ -227,10 +359,11 @@ func TestLabeledCounterCleanupReleasesTTLAndLRUReservations(t *testing.T) {
 		if err := collector.tryInc("requests_total", "route", "/old"); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(time.Nanosecond)
 		if err := collector.tryInc("requests_total", "route", "/new"); err != nil {
 			t.Fatal(err)
 		}
+		setLabeledLastUpdated(t, collector, "requests_total", []string{"route", "/old"}, time.Unix(1, 0))
+		setLabeledLastUpdated(t, collector, "requests_total", []string{"route", "/new"}, time.Unix(2, 0))
 		collector.ForceCleanup()
 		if got := limiter.series.Load(); got != 1 {
 			t.Fatalf("series after LRU cleanup = %d, want 1", got)
@@ -239,6 +372,37 @@ func TestLabeledCounterCleanupReleasesTTLAndLRUReservations(t *testing.T) {
 			t.Fatalf("stored series after LRU cleanup = %d, want 1", got)
 		}
 	})
+}
+
+func TestLabeledCounterCleanupLoggerCanReenter(t *testing.T) {
+	core, _ := observer.New(zap.InfoLevel)
+	var collector *LabeledCounterCollector
+	logger := zap.New(core, zap.Hooks(func(entry zapcore.Entry) error {
+		if entry.Message == "cleaned up metrics" {
+			return collector.tryInc("logger_reentry_total", "source", "hook")
+		}
+		return nil
+	}))
+	collector = NewLabeledCounterCollector("reentrant", logger)
+	collector.SetTTL(time.Minute)
+	if err := collector.tryInc("requests_total", "route", "/expired"); err != nil {
+		t.Fatal(err)
+	}
+	setLabeledLastUpdated(t, collector, "requests_total", []string{"route", "/expired"}, time.Unix(1, 0))
+
+	done := make(chan struct{})
+	go func() {
+		collector.ForceCleanup()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("ForceCleanup deadlocked in logger reentry")
+	}
+	if got := collector.Get("logger_reentry_total", "source", "hook"); got != 1 {
+		t.Fatalf("logger reentry value = %d, want 1", got)
+	}
 }
 
 func TestCounterLimitConcurrentFirstInsertionReservesOnce(t *testing.T) {
@@ -456,6 +620,137 @@ func TestManagerLimiterAccountsPrepopulatedCollectorsWithoutEviction(t *testing.
 	}
 }
 
+func TestManagerLimiterRejectsLabeledCollectorReattachmentAndPreservesOwner(t *testing.T) {
+	managerOne := newTestLimitedManager(t, nil)
+	managerTwo := newTestLimitedManager(t, nil)
+	first := managerOne.limiter
+	second := managerTwo.limiter
+	collector := NewLabeledCounterCollector("shared", nil)
+	if err := collector.tryInc("requests_total", "route", "/v1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := managerOne.registerCollector(collector); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := managerTwo.registerCollector(collector); !errors.Is(err, ErrCollectorLimiterConflict) {
+		t.Fatalf("reattachment error = %v, want ErrCollectorLimiterConflict", err)
+	}
+	if got := len(managerTwo.collectors); got != 0 {
+		t.Fatalf("manager two collectors = %d, want 0", got)
+	}
+	if got := first.series.Load(); got != 1 {
+		t.Fatalf("first limiter series = %d, want 1", got)
+	}
+	assertLimiterEmpty(t, second)
+
+	collector.Delete("requests_total", "route", "/v1")
+	assertLimiterEmpty(t, first)
+	assertLimiterEmpty(t, second)
+}
+
+func TestManagerLimiterRejectsCounterAndHistogramReattachment(t *testing.T) {
+	tests := []struct {
+		name      string
+		collector func(t *testing.T) Collector
+	}{
+		{
+			name: "counter",
+			collector: func(t *testing.T) Collector {
+				collector := NewCounterCollector("counter", nil)
+				if err := collector.tryAdd("requests_total", 1); err != nil {
+					t.Fatal(err)
+				}
+				return collector
+			},
+		},
+		{
+			name: "histogram",
+			collector: func(t *testing.T) Collector {
+				collector := NewHistogramCollector("histogram", nil)
+				if err := collector.tryRegisterHistogram("latency_seconds", []float64{1}); err != nil {
+					t.Fatal(err)
+				}
+				return collector
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			managerOne := newTestLimitedManager(t, nil)
+			managerTwo := newTestLimitedManager(t, nil)
+			collector := test.collector(t)
+			if err := managerOne.registerCollector(collector); err != nil {
+				t.Fatal(err)
+			}
+			if err := managerTwo.registerCollector(collector); !errors.Is(err, ErrCollectorLimiterConflict) {
+				t.Fatalf("reattachment error = %v, want ErrCollectorLimiterConflict", err)
+			}
+			if got := managerOne.limiter.series.Load(); got != 1 {
+				t.Fatalf("first limiter series = %d, want 1", got)
+			}
+			assertLimiterEmpty(t, managerTwo.limiter)
+			if got := len(managerTwo.collectors); got != 0 {
+				t.Fatalf("manager two collectors = %d, want 0", got)
+			}
+		})
+	}
+}
+
+func TestManagerLimiterRegistrationReportsConflictThroughCheckedAndVoidAPIs(t *testing.T) {
+	managerOne := newTestLimitedManager(t, nil)
+	reported := make(chan error, 1)
+	managerTwo := newTestLimitedManager(t, func(err error) { reported <- err })
+	collector := NewLabeledCounterCollector("shared", nil)
+	if err := collector.tryInc("requests_total", "route", "/v1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := managerOne.registerCollector(collector); err != nil {
+		t.Fatal(err)
+	}
+
+	Shutdown()
+	globalMu.Lock()
+	globalManager = managerTwo
+	globalMu.Unlock()
+	t.Cleanup(Shutdown)
+	if err := RegisterCollector(collector); !errors.Is(err, ErrCollectorLimiterConflict) {
+		t.Fatalf("global registration error = %v, want ErrCollectorLimiterConflict", err)
+	}
+	select {
+	case err := <-reported:
+		t.Fatalf("checked registration invoked ErrorHandler with %v", err)
+	default:
+	}
+
+	managerTwo.RegisterCollector(collector)
+	select {
+	case err := <-reported:
+		if !errors.Is(err, ErrCollectorLimiterConflict) {
+			t.Fatalf("reported error = %v, want ErrCollectorLimiterConflict", err)
+		}
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("void registration did not report limiter conflict")
+	}
+	if got := len(managerTwo.collectors); got != 0 {
+		t.Fatalf("manager two collectors = %d, want 0", got)
+	}
+}
+
+func TestManagerLimiterConcurrentSameLimiterAttachmentIsIdempotent(t *testing.T) {
+	limiter := newTestSeriesLimiter(100, 1<<20, 10, 1<<10, nil)
+	collector := NewLabeledCounterCollector("shared", nil)
+	if err := collector.tryInc("requests_total", "route", "/v1"); err != nil {
+		t.Fatal(err)
+	}
+	runConcurrent(t, func() error { return collector.setSeriesLimiter(limiter) })
+	if got := limiter.series.Load(); got != 1 {
+		t.Fatalf("series after repeated attachment = %d, want 1", got)
+	}
+	collector.Delete("requests_total", "route", "/v1")
+	assertLimiterEmpty(t, limiter)
+}
+
 func TestDroppedSeriesErrorUsesDedicatedCounterAndLogGate(t *testing.T) {
 	Shutdown()
 	t.Cleanup(Shutdown)
@@ -549,4 +844,38 @@ func limitedManagerConfig(exporter *PrometheusExporterConfig) Config {
 		InstanceIP:         "127.0.0.1",
 		PrometheusExporter: exporter,
 	}
+}
+
+func newTestLimitedManager(t *testing.T, errorHandler func(error)) *managerImpl {
+	t.Helper()
+	cfg := limitedManagerConfig(&PrometheusExporterConfig{
+		ListenAddress:   "127.0.0.1:0",
+		MaxStoredSeries: 100,
+	})
+	cfg.ErrorHandler = errorHandler
+	manager, err := NewManager(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return manager.(*managerImpl)
+}
+
+type forceCleanupOnlyCollector struct {
+	calls atomic.Int64
+}
+
+func (*forceCleanupOnlyCollector) Name() string      { return "custom_cleanup" }
+func (*forceCleanupOnlyCollector) Collect() []Metric { return nil }
+func (c *forceCleanupOnlyCollector) ForceCleanup()   { c.calls.Add(1) }
+
+func setLabeledLastUpdated(t *testing.T, collector *LabeledCounterCollector, metricName string, labels []string, updated time.Time) {
+	t.Helper()
+	hash := hashLabels(labels)
+	collector.mutex.RLock()
+	entry, exists := collector.getValueEntryLocked(metricName, hash, labels)
+	collector.mutex.RUnlock()
+	if !exists {
+		t.Fatalf("series %q %v not found", metricName, labels)
+	}
+	entry.lastUpdated.Store(updated.UnixNano())
 }

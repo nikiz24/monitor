@@ -221,6 +221,9 @@ func RegisterCollector(collector Collector) error {
 		return fmt.Errorf("global monitor is not initialized")
 	}
 
+	if impl, ok := manager.(*managerImpl); ok {
+		return impl.registerCollector(collector)
+	}
 	manager.RegisterCollector(collector)
 	return nil
 }
