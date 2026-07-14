@@ -107,8 +107,28 @@ func sampleLabels(s *snapshot, sample snapshotSample) []snapshotLabel {
 	return s.Labels[start : start+int(sample.LabelCount)]
 }
 
+func testClassicHistogram(finiteBucketCount int, terminalInfinity bool) *dto.Histogram {
+	sampleCount := uint64(finiteBucketCount)
+	if terminalInfinity {
+		sampleCount++
+	}
+	sum := float64(sampleCount)
+	buckets := make([]*dto.Bucket, 0, finiteBucketCount+1)
+	for i := 0; i < finiteBucketCount; i++ {
+		cumulativeCount := uint64(i + 1)
+		upperBound := float64(i + 1)
+		buckets = append(buckets, &dto.Bucket{CumulativeCount: &cumulativeCount, UpperBound: &upperBound})
+	}
+	if terminalInfinity {
+		infinity := math.Inf(1)
+		buckets = append(buckets, &dto.Bucket{CumulativeCount: &sampleCount, UpperBound: &infinity})
+	}
+	return &dto.Histogram{SampleCount: &sampleCount, SampleSum: &sum, Bucket: buckets}
+}
+
 func TestSnapshotBuilderSortsCanonicalLayout(t *testing.T) {
 	common := []SnapshotLabel{{Name: "zone", Value: "west"}, {Name: "instance", Value: "127.0.0.1"}}
+	originalCommon := append([]SnapshotLabel(nil), common...)
 	b, err := newSnapshotBuilder(snapshotBuildConfig{
 		capturedAt:   time.Unix(1234, 567),
 		namespace:    "ns",
@@ -117,6 +137,16 @@ func TestSnapshotBuilderSortsCanonicalLayout(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(common, originalCommon) {
+		t.Fatalf("constructor mutated common labels: got %#v want %#v", common, originalCommon)
+	}
+	for _, stored := range b.commonLabels {
+		for _, input := range common {
+			if stored.Name == input.Name && (unsafe.StringData(stored.Name) == unsafe.StringData(input.Name) || unsafe.StringData(stored.Value) == unsafe.StringData(input.Value)) {
+				t.Fatalf("stored common label %q retained caller string backing", stored.Name)
+			}
+		}
 	}
 	common[0].Value = "mutated"
 
@@ -325,6 +355,55 @@ func TestSnapshotBuilderRejectsInvalidCommonLabels(t *testing.T) {
 		if err == nil {
 			t.Fatalf("common labels %#v accepted", labels)
 		}
+	}
+}
+
+func TestSnapshotBuilderRejectsCommonLabelsBeforeCopying(t *testing.T) {
+	labels := make([]SnapshotLabel, 1024)
+	for i := range labels {
+		labels[i] = SnapshotLabel{Name: "label_" + strconv.Itoa(i), Value: "value"}
+	}
+	config := snapshotBuildConfig{
+		namespace:    "app",
+		subsystem:    "test",
+		commonLabels: labels,
+		maxBytes:     snapshotBaseEstimate,
+	}
+
+	var builder *snapshotBuilder
+	var err error
+	allocs := testing.AllocsPerRun(5, func() {
+		builder, err = newSnapshotBuilder(config)
+	})
+	if builder != nil || !errors.Is(err, ErrSnapshotLimit) {
+		t.Fatalf("builder=%v error=%v, want nil ErrSnapshotLimit", builder, err)
+	}
+	if allocs > 8 {
+		t.Fatalf("oversized common-label rejection allocated %.0f objects, want at most 8 without per-label clones", allocs)
+	}
+	t.Logf("oversized 1024-label rejection allocations: %.0f", allocs)
+
+	for _, tt := range []struct {
+		name          string
+		labels        []SnapshotLabel
+		maxLabels     int
+		maxLabelBytes int
+	}{
+		{name: "count", labels: []SnapshotLabel{{Name: "a", Value: "b"}, {Name: "c", Value: "d"}}, maxLabels: 1},
+		{name: "bytes", labels: []SnapshotLabel{{Name: "a", Value: "bc"}}, maxLabelBytes: 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			builder, err := newSnapshotBuilder(snapshotBuildConfig{
+				namespace:     "app",
+				subsystem:     "test",
+				commonLabels:  tt.labels,
+				maxLabels:     tt.maxLabels,
+				maxLabelBytes: tt.maxLabelBytes,
+			})
+			if builder != nil || !errors.Is(err, ErrSnapshotLimit) {
+				t.Fatalf("builder=%v error=%v, want nil ErrSnapshotLimit", builder, err)
+			}
+		})
 	}
 }
 
@@ -579,6 +658,137 @@ func TestSnapshotBuilderRejectsMalformedStructuredHistogram(t *testing.T) {
 	h := &dto.Histogram{SampleCount: &count, SampleSum: &sum, Bucket: []*dto.Bucket{{CumulativeCount: &cumulative, UpperBound: &bound}}}
 	if err := b.AppendHistogram("latency", h, nil); !errors.Is(err, ErrMalformedHistogram) {
 		t.Fatalf("bucket above count error = %v", err)
+	}
+}
+
+func TestSnapshotBuilderRejectsHugeHistogramBeforeCopying(t *testing.T) {
+	rejectionAllocs := func(histogram *dto.Histogram) float64 {
+		b := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) {
+			config.commonLabels = nil
+			config.maxBytes = snapshotBaseEstimate
+		})
+		var err error
+		allocs := testing.AllocsPerRun(3, func() {
+			err = b.AppendHistogram("latency", histogram, nil)
+		})
+		if !errors.Is(err, ErrSnapshotLimit) {
+			t.Fatalf("error = %v, want ErrSnapshotLimit", err)
+		}
+		if b.estimatedBytes != snapshotBaseEstimate || len(b.families) != 0 || len(b.samples) != 0 || len(b.labels) != 0 || len(b.series) != 0 {
+			t.Fatalf("rejected histogram changed builder: estimate=%d families=%d samples=%d labels=%d series=%d", b.estimatedBytes, len(b.families), len(b.samples), len(b.labels), len(b.series))
+		}
+		return allocs
+	}
+
+	smallAllocs := rejectionAllocs(testClassicHistogram(1, false))
+	hugeAllocs := rejectionAllocs(testClassicHistogram(4096, false))
+	if hugeAllocs > smallAllocs+8 || hugeAllocs > 16 {
+		t.Fatalf("tiny-budget rejection allocations grew with buckets: small=%.0f huge=%.0f", smallAllocs, hugeAllocs)
+	}
+	t.Logf("tiny-budget rejection allocations: 1 bucket=%.0f, 4096 buckets=%.0f", smallAllocs, hugeAllocs)
+}
+
+func TestSnapshotBuilderRejectsHugeHistogramAtomicallyBeforeCopying(t *testing.T) {
+	hugeHistogram := testClassicHistogram(2048, false)
+	tests := []struct {
+		name   string
+		setup  func(*snapshotBuilder)
+		metric string
+		labels []SnapshotLabel
+		want   error
+	}{
+		{name: "invalid name", metric: "bad-name", want: ErrInvalidMetricName},
+		{
+			name: "duplicate",
+			setup: func(b *snapshotBuilder) {
+				if err := b.AppendHistogram("latency", testClassicHistogram(1, false), nil); err != nil {
+					t.Fatal(err)
+				}
+			},
+			metric: "latency",
+			want:   ErrDuplicateSeries,
+		},
+		{name: "common label conflict", metric: "latency", labels: []SnapshotLabel{{Name: "zone", Value: "east"}}, want: ErrLabelConflict},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestSnapshotBuilder(t)
+			if tt.setup != nil {
+				tt.setup(b)
+			}
+			originalEstimate := b.estimatedBytes
+			originalFamilies := len(b.families)
+			originalSamples := len(b.samples)
+			originalLabels := b.labels
+			originalLabelPointer := unsafe.SliceData(b.labels)
+			originalSeries := len(b.series)
+			originalCollisions := len(b.collisionSeries)
+
+			var err error
+			allocs := testing.AllocsPerRun(3, func() {
+				err = b.AppendHistogram(tt.metric, hugeHistogram, tt.labels)
+			})
+			if !errors.Is(err, tt.want) {
+				t.Fatalf("error = %v, want %v", err, tt.want)
+			}
+			if allocs > 16 {
+				t.Fatalf("rejected huge histogram allocated %.0f objects, want at most 16 without a DTO copy", allocs)
+			}
+			t.Logf("2048-bucket rejection allocations: %.0f", allocs)
+			if b.estimatedBytes != originalEstimate || len(b.families) != originalFamilies || len(b.samples) != originalSamples ||
+				len(b.labels) != len(originalLabels) || cap(b.labels) != cap(originalLabels) || unsafe.SliceData(b.labels) != originalLabelPointer ||
+				len(b.series) != originalSeries || len(b.collisionSeries) != originalCollisions {
+				t.Fatalf("rejection changed builder: estimate=%d families=%d samples=%d labels=%d/%d series=%d collisions=%d", b.estimatedBytes, len(b.families), len(b.samples), len(b.labels), cap(b.labels), len(b.series), len(b.collisionSeries))
+			}
+		})
+	}
+}
+
+func TestSnapshotHistogramEstimateBoundariesAndOverflow(t *testing.T) {
+	histogram := testClassicHistogram(2, true)
+	normalizedBuckets, dtoBytes, err := validateAndEstimateSnapshotHistogram(histogram)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if normalizedBuckets != 2 {
+		t.Fatalf("normalized buckets = %d, want 2 without terminal +Inf", normalizedBuckets)
+	}
+	minimumDTOBytes := int64(unsafe.Sizeof(dto.Histogram{})) + 2*8 +
+		int64(normalizedBuckets)*(int64(unsafe.Sizeof((*dto.Bucket)(nil)))+int64(unsafe.Sizeof(dto.Bucket{}))+2*8)
+	if dtoBytes < minimumDTOBytes {
+		t.Fatalf("histogram estimate = %d, below supported object minimum %d", dtoBytes, minimumDTOBytes)
+	}
+	if _, ok := estimateSnapshotHistogramBytes(math.MaxInt64); ok {
+		t.Fatal("max-int64 bucket estimate succeeded, want checked overflow")
+	}
+
+	qualifiedName := "app_test_latency"
+	charge := snapshotFamilyEstimate + int64(len(qualifiedName)) + snapshotSampleEstimate + dtoBytes
+	below := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) {
+		config.commonLabels = nil
+		config.maxBytes = snapshotBaseEstimate + charge - 1
+	})
+	if err := below.AppendHistogram("latency", histogram, nil); !errors.Is(err, ErrSnapshotLimit) {
+		t.Fatalf("one-below error = %v, want ErrSnapshotLimit", err)
+	}
+	if below.estimatedBytes != snapshotBaseEstimate || len(below.families) != 0 || len(below.samples) != 0 || len(below.labels) != 0 || len(below.series) != 0 {
+		t.Fatalf("one-below append changed builder: estimate=%d families=%d samples=%d labels=%d series=%d", below.estimatedBytes, len(below.families), len(below.samples), len(below.labels), len(below.series))
+	}
+
+	exact := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) {
+		config.commonLabels = nil
+		config.maxBytes = snapshotBaseEstimate + charge
+	})
+	if err := exact.AppendHistogram("latency", histogram, nil); err != nil {
+		t.Fatalf("exact-boundary histogram rejected: %v", err)
+	}
+	snapshot, err := exact.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.EstimatedBytes != snapshotBaseEstimate+charge {
+		t.Fatalf("estimate = %d, want exact boundary %d", snapshot.EstimatedBytes, snapshotBaseEstimate+charge)
 	}
 }
 

@@ -12,7 +12,6 @@ import (
 	"unicode/utf8"
 
 	dto "github.com/prometheus/client_model/go"
-	"google.golang.org/protobuf/proto"
 )
 
 var (
@@ -132,47 +131,77 @@ const (
 	snapshotFamilyEstimate = int64(48)
 	snapshotSampleEstimate = int64(40)
 	snapshotLabelEstimate  = int64(32)
-	snapshotDTOEstimate    = int64(32)
+	// snapshotHistogramEstimate covers the generated dto.Histogram value,
+	// SampleCount/SampleSum pointees, and allocation padding.
+	snapshotHistogramEstimate = int64(384)
+	// snapshotHistogramBucketEstimate covers one generated dto.Bucket value,
+	// its CumulativeCount/UpperBound pointees, and allocation padding.
+	snapshotHistogramBucketEstimate = int64(128)
+	// Each normalized bucket also occupies one pointer in the Bucket slice backing.
+	snapshotHistogramBucketPointerEstimate = int64(8)
 )
 
 func newSnapshotBuilder(config snapshotBuildConfig) (*snapshotBuilder, error) {
 	if len(config.commonLabels) > math.MaxUint16 {
 		return nil, ErrSnapshotLimit
 	}
+	if config.maxLabels > 0 && len(config.commonLabels) > config.maxLabels {
+		return nil, ErrSnapshotLimit
+	}
 	estimate := snapshotBaseEstimate
 	commonLabelBytes := int64(0)
-	common := make([]snapshotLabel, len(config.commonLabels))
-	for i, label := range config.commonLabels {
+	overLimit := config.maxBytes > 0 && estimate > config.maxBytes
+	for _, label := range config.commonLabels {
 		if !validPrometheusName(label.Name, false) {
 			return nil, fmt.Errorf("%w: invalid common label name %q", ErrInvalidLabels, label.Name)
 		}
 		if !utf8.ValidString(label.Value) {
 			return nil, fmt.Errorf("%w: common label %q has an invalid UTF-8 value", ErrInvalidLabels, label.Name)
 		}
-		common[i] = snapshotLabel{Name: strings.Clone(label.Name), Value: strings.Clone(label.Value)}
-		var ok bool
-		commonLabelBytes, ok = addEstimate(commonLabelBytes, int64(len(label.Name))+int64(len(label.Value)))
+		dataBytes, ok := addEstimate(int64(len(label.Name)), int64(len(label.Value)))
 		if !ok {
-			return nil, ErrSnapshotLimit
+			overLimit = true
+			continue
 		}
-		added, ok := addEstimate(estimate, labelEstimate(label))
+		commonLabelBytes, ok = addEstimate(commonLabelBytes, dataBytes)
 		if !ok {
-			return nil, ErrSnapshotLimit
+			overLimit = true
+			continue
 		}
-		estimate = added
+		labelBytes, ok := addEstimate(snapshotLabelEstimate, dataBytes)
+		if !ok {
+			overLimit = true
+			continue
+		}
+		estimate, ok = addEstimate(estimate, labelBytes)
+		if !ok {
+			overLimit = true
+			continue
+		}
+		if config.maxLabelBytes > 0 && commonLabelBytes > int64(config.maxLabelBytes) ||
+			config.maxBytes > 0 && estimate > config.maxBytes {
+			overLimit = true
+		}
 	}
-	sortSnapshotLabels(common)
-	if duplicate, ok := duplicateSnapshotLabelName(common); ok {
-		return nil, fmt.Errorf("%w: duplicate common label %q", ErrLabelConflict, duplicate)
-	}
-	if config.maxBytes > 0 && estimate > config.maxBytes {
+	if overLimit {
 		return nil, ErrSnapshotLimit
 	}
 
-	commonNames := make(map[string]struct{}, len(config.commonLabels))
-	for _, label := range common {
-		commonNames[label.Name] = struct{}{}
+	seenCommonNames := make(map[string]struct{}, len(config.commonLabels))
+	for _, label := range config.commonLabels {
+		if _, exists := seenCommonNames[label.Name]; exists {
+			return nil, fmt.Errorf("%w: duplicate common label %q", ErrLabelConflict, label.Name)
+		}
+		seenCommonNames[label.Name] = struct{}{}
 	}
+
+	common := make([]snapshotLabel, len(config.commonLabels))
+	commonNames := make(map[string]struct{}, len(config.commonLabels))
+	for i, label := range config.commonLabels {
+		common[i] = snapshotLabel{Name: strings.Clone(label.Name), Value: strings.Clone(label.Value)}
+		commonNames[common[i].Name] = struct{}{}
+	}
+	sortSnapshotLabels(common)
 
 	builder := &snapshotBuilder{
 		capturedAt:       config.capturedAt,
@@ -199,26 +228,18 @@ func (b *snapshotBuilder) AppendScalar(name string, metricType MetricType, value
 	if err := b.validateScalarType(metricType); err != nil {
 		return err
 	}
-	return b.appendWithDTO(name, metricType, value, nil, 0, labels)
+	return b.appendWithDTO(name, metricType, value, nil, 0, 0, labels)
 }
 
 func (b *snapshotBuilder) AppendHistogram(name string, histogram *dto.Histogram, labels []SnapshotLabel) error {
 	if b.finished {
 		return ErrSnapshotFinished
 	}
-	if err := validateSnapshotHistogram(histogram); err != nil {
+	normalizedBucketCount, dtoBytes, err := validateAndEstimateSnapshotHistogram(histogram)
+	if err != nil {
 		return err
 	}
-	clonedHistogram := proto.Clone(histogram).(*dto.Histogram)
-	if buckets := clonedHistogram.Bucket; len(buckets) > 0 && math.IsInf(buckets[len(buckets)-1].GetUpperBound(), 1) {
-		buckets[len(buckets)-1] = nil
-		clonedHistogram.Bucket = buckets[:len(buckets)-1]
-	}
-	dtoBytes, ok := estimateHistogramBytes(clonedHistogram)
-	if !ok {
-		return ErrSnapshotLimit
-	}
-	return b.appendWithDTO(name, Histogram, 0, clonedHistogram, dtoBytes, labels)
+	return b.appendWithDTO(name, Histogram, 0, histogram, normalizedBucketCount, dtoBytes, labels)
 }
 
 func (b *snapshotBuilder) appendScalarPairs(name string, metricType MetricType, value float64, labelPairs []string) error {
@@ -297,7 +318,7 @@ func (b *snapshotBuilder) validateScalarType(metricType MetricType) error {
 	}
 }
 
-func (b *snapshotBuilder) appendWithDTO(name string, metricType MetricType, value float64, histogram *dto.Histogram, dtoBytes int64, labels []SnapshotLabel) error {
+func (b *snapshotBuilder) appendWithDTO(name string, metricType MetricType, value float64, histogram *dto.Histogram, normalizedBucketCount int, dtoBytes int64, labels []SnapshotLabel) error {
 	if b.finished {
 		return ErrSnapshotFinished
 	}
@@ -346,6 +367,9 @@ func (b *snapshotBuilder) appendWithDTO(name string, metricType MetricType, valu
 		return fmt.Errorf("%w: %q", ErrDuplicateSeries, family.name)
 	}
 
+	if histogram != nil {
+		histogram = copySnapshotHistogram(histogram, normalizedBucketCount)
+	}
 	b.commitAppend(family, value, histogram, charge, uint32(labelStart), uint16(len(prepared)), hash)
 	return nil
 }
@@ -557,7 +581,7 @@ func fullyQualifiedMetricName(namespace, subsystem, name string) string {
 	return namespace + "_" + subsystem + "_" + name
 }
 
-func validateSnapshotHistogram(histogram *dto.Histogram) error {
+func validateAndEstimateSnapshotHistogram(histogram *dto.Histogram) (int, int64, error) {
 	// Created timestamps are rejected with native fields because canonical
 	// classic histogram output has no path that preserves them.
 	if histogram == nil || histogram.SampleCount == nil || histogram.SampleSum == nil || histogram.SampleCountFloat != nil ||
@@ -566,41 +590,65 @@ func validateSnapshotHistogram(histogram *dto.Histogram) error {
 		len(histogram.NegativeDelta) != 0 || len(histogram.NegativeCount) != 0 || len(histogram.PositiveSpan) != 0 ||
 		len(histogram.PositiveDelta) != 0 || len(histogram.PositiveCount) != 0 || len(histogram.Exemplars) != 0 ||
 		len(histogram.ProtoReflect().GetUnknown()) != 0 {
-		return ErrMalformedHistogram
+		return 0, 0, ErrMalformedHistogram
 	}
 	var previousBound float64
 	var previousCount uint64
+	normalizedBucketCount := len(histogram.Bucket)
 	for i, bucket := range histogram.Bucket {
 		if bucket == nil || bucket.CumulativeCount == nil || bucket.UpperBound == nil || bucket.CumulativeCountFloat != nil ||
 			bucket.Exemplar != nil || len(bucket.ProtoReflect().GetUnknown()) != 0 {
-			return ErrMalformedHistogram
+			return 0, 0, ErrMalformedHistogram
 		}
 		bound := bucket.GetUpperBound()
 		count := bucket.GetCumulativeCount()
 		if math.IsInf(bound, 1) {
 			if i != len(histogram.Bucket)-1 || count != histogram.GetSampleCount() {
-				return ErrMalformedHistogram
+				return 0, 0, ErrMalformedHistogram
 			}
+			normalizedBucketCount--
 		} else if math.IsNaN(bound) || math.IsInf(bound, -1) || i > 0 && bound <= previousBound {
-			return ErrMalformedHistogram
+			return 0, 0, ErrMalformedHistogram
 		}
 		if count < previousCount || count > histogram.GetSampleCount() {
-			return ErrMalformedHistogram
+			return 0, 0, ErrMalformedHistogram
 		}
 		previousBound = bound
 		previousCount = count
 	}
-	return nil
+	estimate, ok := estimateSnapshotHistogramBytes(int64(normalizedBucketCount))
+	if !ok {
+		return 0, 0, ErrSnapshotLimit
+	}
+	return normalizedBucketCount, estimate, nil
 }
 
-func estimateHistogramBytes(histogram *dto.Histogram) (int64, bool) {
-	estimate := snapshotDTOEstimate + 512 + int64(proto.Size(histogram))
-	components := int64(len(histogram.Bucket))*192 +
-		int64(len(histogram.NegativeSpan)+len(histogram.PositiveSpan))*96 +
-		int64(len(histogram.NegativeDelta)+len(histogram.PositiveDelta))*8 +
-		int64(len(histogram.NegativeCount)+len(histogram.PositiveCount))*8 +
-		int64(len(histogram.Exemplars))*256
-	return addEstimate(estimate, components)
+func estimateSnapshotHistogramBytes(bucketCount int64) (int64, bool) {
+	perBucket, ok := addEstimate(snapshotHistogramBucketEstimate, snapshotHistogramBucketPointerEstimate)
+	if !ok {
+		return 0, false
+	}
+	bucketBytes, ok := multiplyEstimate(bucketCount, perBucket)
+	if !ok {
+		return 0, false
+	}
+	return addEstimate(snapshotHistogramEstimate, bucketBytes)
+}
+
+func copySnapshotHistogram(histogram *dto.Histogram, bucketCount int) *dto.Histogram {
+	sampleCount := histogram.GetSampleCount()
+	sampleSum := histogram.GetSampleSum()
+	copy := &dto.Histogram{
+		SampleCount: &sampleCount,
+		SampleSum:   &sampleSum,
+		Bucket:      make([]*dto.Bucket, bucketCount),
+	}
+	for i := 0; i < bucketCount; i++ {
+		cumulativeCount := histogram.Bucket[i].GetCumulativeCount()
+		upperBound := histogram.Bucket[i].GetUpperBound()
+		copy.Bucket[i] = &dto.Bucket{CumulativeCount: &cumulativeCount, UpperBound: &upperBound}
+	}
+	return copy
 }
 
 func adaptLegacyMetrics(ctx context.Context, builder *snapshotBuilder, metrics []Metric) error {
@@ -881,13 +929,16 @@ func snapshotLabelsEqual(left, right []snapshotLabel) bool {
 	return compareSnapshotLabels(left, right) == 0
 }
 
-func labelEstimate(label snapshotLabel) int64 {
-	return snapshotLabelEstimate + int64(len(label.Name)) + int64(len(label.Value))
-}
-
 func addEstimate(current, added int64) (int64, bool) {
 	if added < 0 || current > math.MaxInt64-added {
 		return 0, false
 	}
 	return current + added, true
+}
+
+func multiplyEstimate(value, multiplier int64) (int64, bool) {
+	if value < 0 || multiplier < 0 || value != 0 && multiplier > math.MaxInt64/value {
+		return 0, false
+	}
+	return value * multiplier, true
 }
