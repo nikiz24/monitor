@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -344,6 +345,113 @@ func TestRemoteWriteNetworkErrorStillRefreshesAndRetries(t *testing.T) {
 	}
 }
 
+func TestRemoteWriteManagerCancellationStopsDNSRefresh(t *testing.T) {
+	manager := newPushOnlyRemoteWriteManager(t, "http://resolver.test/api/v1/write", nil)
+	resolverStarted := make(chan struct{})
+	resolverCanceled := make(chan struct{})
+	manager.lookupIP = func(ctx context.Context, _, _ string) ([]net.IP, error) {
+		close(resolverStarted)
+		<-ctx.Done()
+		close(resolverCanceled)
+		return nil, ctx.Err()
+	}
+	var transportCalls atomic.Int64
+	initialClient := promwrite.NewClient("http://resolver.test/api/v1/write", promwrite.HttpClient(&http.Client{
+		Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			transportCalls.Add(1)
+			return nil, errors.New("connection reset")
+		}),
+	}))
+	manager.setClient(initialClient)
+
+	result := make(chan error, 1)
+	manager.wg.Add(1)
+	go func() {
+		defer manager.wg.Done()
+		result <- manager.sendRemoteWriteBatch(manager.ctx, oneRemoteWriteSeries())
+	}()
+	select {
+	case <-resolverStarted:
+	case <-time.After(time.Second):
+		t.Fatal("DNS refresh did not enter the blocking resolver")
+	}
+	stopDone := make(chan struct{})
+	go func() {
+		manager.Stop()
+		close(stopDone)
+	}()
+	select {
+	case <-resolverCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("blocking resolver did not observe manager cancellation")
+	}
+	select {
+	case <-stopDone:
+	case <-time.After(time.Second):
+		t.Fatal("manager Stop remained blocked in DNS refresh")
+	}
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("sendRemoteWriteBatch error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("sendRemoteWriteBatch did not return after manager cancellation")
+	}
+	if got := transportCalls.Load(); got != 1 {
+		t.Fatalf("transport calls = %d, want no retry after canceled DNS refresh", got)
+	}
+	if got := manager.getClient(); got != initialClient {
+		t.Fatalf("client changed during canceled DNS refresh: got %p, want %p", got, initialClient)
+	}
+}
+
+func TestRemoteWriteCancellationDuringRetryWinsOverTransportError(t *testing.T) {
+	manager := newPushOnlyRemoteWriteManager(t, "", nil)
+	manager.targetHost = "resolver.test"
+	manager.lookupIP = func(context.Context, string, string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("127.0.0.1")}, nil
+	}
+	retryStarted := make(chan struct{})
+	releaseRetry := make(chan struct{})
+	retryErr := errors.New("retry connection reset")
+	var transportCalls atomic.Int64
+	initialClient := promwrite.NewClient("http://resolver.test/api/v1/write", promwrite.HttpClient(&http.Client{
+		Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			if transportCalls.Add(1) == 1 {
+				return nil, errors.New("initial connection reset")
+			}
+			close(retryStarted)
+			<-releaseRetry
+			return nil, retryErr
+		}),
+	}))
+	manager.setClient(initialClient)
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() {
+		result <- manager.sendRemoteWriteBatch(ctx, oneRemoteWriteSeries())
+	}()
+	select {
+	case <-retryStarted:
+	case <-time.After(time.Second):
+		t.Fatal("Remote Write retry did not start")
+	}
+	cancel()
+	close(releaseRetry)
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("sendRemoteWriteBatch error = %v, want context.Canceled instead of %v", err, retryErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Remote Write retry did not return after cancellation")
+	}
+	if got := transportCalls.Load(); got != 2 {
+		t.Fatalf("transport calls = %d, want initial write plus one retry", got)
+	}
+}
+
 func TestRemoteWriteSnapshotUsesOneCapturedAt(t *testing.T) {
 	snapshot := buildRemoteWriteParitySnapshot(t)
 	var series []promwrite.TimeSeries
@@ -497,6 +605,7 @@ func TestRemoteWriteStopsInFlightRequestOnManagerCancellation(t *testing.T) {
 
 func TestRangeRemoteSeriesStopsWithoutMaterializingRemainingSeries(t *testing.T) {
 	snapshot := buildScalarSnapshot(t, 100_000)
+	snapshot.Samples[len(snapshot.Samples)-1].Histogram = &dto.Histogram{}
 	wantErr := errors.New("batch full")
 	yielded := 0
 	err := rangeRemoteSeries(snapshot, func(promwrite.TimeSeries) error {

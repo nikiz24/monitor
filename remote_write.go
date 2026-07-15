@@ -90,22 +90,37 @@ func (m *managerImpl) sendRemoteWriteBatch(ctx context.Context, series []promwri
 	}
 	request := &promwrite.WriteRequest{TimeSeries: series}
 	if _, err := client.Write(ctx, request); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return fmt.Errorf("writing time series failed: %w", ctxErr)
+		if contextErr := remoteWriteContextError(ctx, err); contextErr != nil {
+			return fmt.Errorf("writing time series failed: %w", contextErr)
 		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return fmt.Errorf("writing time series failed: %w", err)
+		refreshed := m.refreshDNSContext(ctx, true)
+		if contextErr := remoteWriteContextError(ctx, err); contextErr != nil {
+			return fmt.Errorf("writing time series failed: %w", contextErr)
 		}
-		if !m.refreshDNS(true) {
+		if !refreshed {
 			return fmt.Errorf("writing time series failed: %w", err)
 		}
 		client = m.getClient()
 		if client == nil {
 			return fmt.Errorf("writing time series failed after dns refresh: no remote write client configured")
 		}
-		if _, retryErr := client.Write(ctx, request); retryErr != nil {
+		_, retryErr := client.Write(ctx, request)
+		if contextErr := remoteWriteContextError(ctx, retryErr); contextErr != nil {
+			return fmt.Errorf("writing time series failed after dns refresh: %w", contextErr)
+		}
+		if retryErr != nil {
 			return fmt.Errorf("writing time series failed after dns refresh: %w", retryErr)
 		}
+	}
+	return nil
+}
+
+func remoteWriteContextError(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
 	}
 	return nil
 }

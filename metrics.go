@@ -136,6 +136,7 @@ type managerImpl struct {
 	lastResolve time.Time
 	dnsCfg      dnsConfig
 	dnsCache    map[string]dnsCacheEntry
+	lookupIP    func(context.Context, string, string) ([]net.IP, error)
 	dnsMu       sync.Mutex
 }
 
@@ -216,6 +217,7 @@ func NewManager(config Config) (Manager, error) {
 			dohEndpoints:    append([]string(nil), config.DNSDoHEndpoints...),
 		},
 		dnsCache:          make(map[string]dnsCacheEntry),
+		lookupIP:          net.DefaultResolver.LookupIP,
 		registrationToken: &collectorRegistrationToken{limited: exporterConfig != nil},
 	}
 	if exporterConfig != nil {
@@ -540,12 +542,16 @@ func (m *managerImpl) RefreshDNS(force bool) bool {
 	return m.refreshDNS(force)
 }
 
-// refreshDNS resolves the target host and recreates the client if IP set changed
 func (m *managerImpl) refreshDNS(force bool) bool {
+	return m.refreshDNSContext(m.ctx, force)
+}
+
+// refreshDNSContext resolves the target host and recreates the client if IP set changed.
+func (m *managerImpl) refreshDNSContext(ctx context.Context, force bool) bool {
 	m.dnsMu.Lock()
 	defer m.dnsMu.Unlock()
 
-	if m.targetHost == "" {
+	if ctx.Err() != nil || m.targetHost == "" {
 		return false
 	}
 
@@ -577,13 +583,22 @@ func (m *managerImpl) refreshDNS(force bool) bool {
 		err    error
 	)
 	if m.dnsCfg.enabled {
-		newSet, err = m.resolveFastest(m.targetHost)
+		resolveCtx, cancel := context.WithTimeout(ctx, m.dnsCfg.timeout)
+		newSet, err = m.resolveFastestWithContext(resolveCtx, m.targetHost)
+		cancel()
 	} else {
-		sysIPs, e := net.LookupIP(m.targetHost)
+		lookupIP := m.lookupIP
+		if lookupIP == nil {
+			lookupIP = net.DefaultResolver.LookupIP
+		}
+		sysIPs, e := lookupIP(ctx, "ip", m.targetHost)
 		err = e
 		for _, ip := range sysIPs {
 			newSet = append(newSet, ip.String())
 		}
+	}
+	if ctx.Err() != nil {
+		return false
 	}
 
 	if err != nil || len(newSet) == 0 {
