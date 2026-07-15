@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"time"
 
 	"github.com/eryajf/promwrite"
 )
@@ -157,6 +158,9 @@ func rangeRemoteSeries(snapshot *snapshot, yield func(promwrite.TimeSeries) erro
 	if yield == nil {
 		return fmt.Errorf("nil remote write series callback")
 	}
+	if snapshot.legacyRemoteWrite && len(snapshot.legacyTimestamps) != len(snapshot.Samples) {
+		return fmt.Errorf("malformed legacy snapshot: %d timestamps for %d samples", len(snapshot.legacyTimestamps), len(snapshot.Samples))
+	}
 	for _, family := range snapshot.Families {
 		start := uint64(family.SampleStart)
 		end := start + uint64(family.SampleCount)
@@ -165,10 +169,14 @@ func rangeRemoteSeries(snapshot *snapshot, yield func(promwrite.TimeSeries) erro
 		}
 		for index := int(start); index < int(end); index++ {
 			sample := snapshot.Samples[index]
+			sampleTime := snapshot.CapturedAt
+			if snapshot.legacyRemoteWrite {
+				sampleTime = time.UnixMilli(snapshot.legacyTimestamps[index])
+			}
 			emit := func(name string, value float64, extra *SnapshotLabel) error {
 				return yield(promwrite.TimeSeries{
 					Labels: remoteLabels(snapshot, sample, name, extra),
-					Sample: promwrite.Sample{Time: snapshot.CapturedAt, Value: value},
+					Sample: promwrite.Sample{Time: sampleTime, Value: value},
 				})
 			}
 			switch family.MetricType {
@@ -184,9 +192,13 @@ func rangeRemoteSeries(snapshot *snapshot, yield func(promwrite.TimeSeries) erro
 					return fmt.Errorf("%w: nil histogram for %q sample %d", ErrMalformedHistogram, family.Name, index)
 				}
 				for _, bucket := range sample.Histogram.Bucket {
+					bound := strconv.FormatFloat(bucket.GetUpperBound(), 'g', -1, 64)
+					if snapshot.legacyRemoteWrite {
+						bound = formatLegacyBucketLabel(bucket.GetUpperBound())
+					}
 					upperBound := SnapshotLabel{
 						Name:  "le",
-						Value: strconv.FormatFloat(bucket.GetUpperBound(), 'g', -1, 64),
+						Value: bound,
 					}
 					if err := emit(family.Name+"_bucket", float64(bucket.GetCumulativeCount()), &upperBound); err != nil {
 						return err

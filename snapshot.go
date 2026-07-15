@@ -56,6 +56,9 @@ type snapshot struct {
 	// own deterministically sorted label run through LabelStart/LabelCount.
 	Labels         []snapshotLabel
 	EstimatedBytes int64
+	// legacyTimestamps is allocated only for push-only compatibility snapshots.
+	legacyRemoteWrite bool
+	legacyTimestamps  []int64
 	// labelArena owns the immutable bytes referenced by CommonLabels and Labels.
 	labelArena  string
 	textPayload []byte
@@ -77,13 +80,14 @@ func snapshotCanonicalBytes(value *snapshot) int64 {
 }
 
 type snapshotBuildConfig struct {
-	capturedAt    time.Time
-	namespace     string
-	subsystem     string
-	commonLabels  []SnapshotLabel
-	maxBytes      int64
-	maxLabels     int
-	maxLabelBytes int
+	capturedAt        time.Time
+	namespace         string
+	subsystem         string
+	commonLabels      []SnapshotLabel
+	maxBytes          int64
+	maxLabels         int
+	maxLabelBytes     int
+	legacyRemoteWrite bool
 }
 
 // SnapshotAppender is valid only for the synchronous duration of a
@@ -140,6 +144,11 @@ type businessSnapshotAppender struct {
 	builder *snapshotBuilder
 }
 
+type legacyTimestampSnapshotAppender interface {
+	appendLegacyScalar(name string, metricType MetricType, value float64, labels []SnapshotLabel, timestamp time.Time) error
+	appendLegacyHistogram(name string, histogram *dto.Histogram, labels []SnapshotLabel, timestamp time.Time) error
+}
+
 func (a businessSnapshotAppender) AppendScalar(name string, metricType MetricType, value float64, labels []SnapshotLabel) error {
 	if err := validateBusinessMetricFamily(name); err != nil {
 		return err
@@ -163,6 +172,20 @@ func (a businessSnapshotAppender) appendScalarPairs(name string, metricType Metr
 
 func (a businessSnapshotAppender) reserveSnapshotCapacity(hint snapshotCapacityHint) error {
 	return a.builder.reserveSnapshotCapacity(hint)
+}
+
+func (a businessSnapshotAppender) appendLegacyScalar(name string, metricType MetricType, value float64, labels []SnapshotLabel, timestamp time.Time) error {
+	if err := validateBusinessMetricFamily(name); err != nil {
+		return err
+	}
+	return a.builder.appendScalarAt(name, metricType, value, labels, timestamp.UnixMilli())
+}
+
+func (a businessSnapshotAppender) appendLegacyHistogram(name string, histogram *dto.Histogram, labels []SnapshotLabel, timestamp time.Time) error {
+	if err := validateBusinessMetricFamily(name); err != nil {
+		return err
+	}
+	return a.builder.appendHistogramAt(name, histogram, labels, timestamp.UnixMilli())
 }
 
 func validateBusinessMetricFamily(name string) error {
@@ -204,6 +227,31 @@ type preparedFamily struct {
 	isNew      bool
 }
 
+type legacySampleSorter struct {
+	samples    []builderSample
+	timestamps []int64
+	families   []builderFamily
+	sortKeys   []byte
+}
+
+func (s legacySampleSorter) Len() int { return len(s.samples) }
+
+func (s legacySampleSorter) Less(left, right int) bool {
+	leftSample, rightSample := s.samples[left], s.samples[right]
+	leftFamily, rightFamily := s.families[leftSample.familyID], s.families[rightSample.familyID]
+	if order := compareSnapshotStrings(leftFamily.name, rightFamily.name); order != 0 {
+		return order < 0
+	}
+	leftKey := s.sortKeys[int(leftSample.sortKeyStart) : int(leftSample.sortKeyStart)+int(leftSample.sortKeyLength)]
+	rightKey := s.sortKeys[int(rightSample.sortKeyStart) : int(rightSample.sortKeyStart)+int(rightSample.sortKeyLength)]
+	return bytes.Compare(leftKey, rightKey) < 0
+}
+
+func (s legacySampleSorter) Swap(left, right int) {
+	s.samples[left], s.samples[right] = s.samples[right], s.samples[left]
+	s.timestamps[left], s.timestamps[right] = s.timestamps[right], s.timestamps[left]
+}
+
 type snapshotBuilder struct {
 	capturedAt              time.Time
 	namespace               string
@@ -229,6 +277,8 @@ type snapshotBuilder struct {
 	maxLabels               int
 	maxLabelBytes           int
 	finished                bool
+	legacyRemoteWrite       bool
+	legacyTimestamps        []int64
 }
 
 const (
@@ -254,6 +304,7 @@ const (
 	snapshotHistogramBucketEstimate = int64(128)
 	// Each normalized bucket also occupies one pointer in the Bucket slice backing.
 	snapshotHistogramBucketPointerEstimate = int64(8)
+	snapshotLegacyTimestampEstimate        = int64(8)
 )
 
 func newSnapshotBuilder(config snapshotBuildConfig) (*snapshotBuilder, error) {
@@ -365,6 +416,7 @@ func newSnapshotBuilder(config snapshotBuildConfig) (*snapshotBuilder, error) {
 		maxBytes:           config.maxBytes,
 		maxLabels:          config.maxLabels,
 		maxLabelBytes:      config.maxLabelBytes,
+		legacyRemoteWrite:  config.legacyRemoteWrite,
 	}
 	return builder, nil
 }
@@ -416,6 +468,16 @@ func (b *snapshotBuilder) validateCapacityHint(hint snapshotCapacityHint) (int64
 	sampleBytes, ok := multiplyEstimate(int64(hint.sampleCount), snapshotSampleEstimate)
 	if !ok {
 		return 0, ErrSnapshotLimit
+	}
+	if b.legacyRemoteWrite {
+		timestampBytes, ok := multiplyEstimate(int64(hint.sampleCount), snapshotLegacyTimestampEstimate)
+		if !ok {
+			return 0, ErrSnapshotLimit
+		}
+		sampleBytes, ok = addEstimate(sampleBytes, timestampBytes)
+		if !ok {
+			return 0, ErrSnapshotLimit
+		}
 	}
 	labelBytes, ok := multiplyEstimate(int64(hint.labelCount), snapshotLabelEstimate)
 	if !ok {
@@ -474,6 +536,11 @@ func (b *snapshotBuilder) ensureSnapshotCapacity(hint snapshotCapacityHint, logi
 		reserved := make([]builderSample, len(b.samples), plan.sampleCapacity)
 		copy(reserved, b.samples)
 		b.samples = reserved
+	}
+	if b.legacyRemoteWrite && plan.sampleCapacity != cap(b.legacyTimestamps) {
+		reserved := make([]int64, len(b.legacyTimestamps), plan.sampleCapacity)
+		copy(reserved, b.legacyTimestamps)
+		b.legacyTimestamps = reserved
 	}
 	if plan.labelCapacity != cap(b.labels) {
 		reserved := make([]snapshotLabel, len(b.labels), plan.labelCapacity)
@@ -609,6 +676,13 @@ func (b *snapshotBuilder) applyCollisionCapacityPlan(plan collisionCapacityPlan)
 
 func (b *snapshotBuilder) newCapacityBackingBytes(plan snapshotCapacityPlan) (int64, error) {
 	bytes := int64(0)
+	if b.legacyRemoteWrite && plan.sampleCapacity != cap(b.legacyTimestamps) {
+		added, ok := plannedAllocationBytes(plan.sampleCapacity, snapshotLegacyTimestampEstimate)
+		if !ok {
+			return 0, ErrSnapshotLimit
+		}
+		bytes = added
+	}
 	for _, item := range []struct {
 		changed bool
 		count   int
@@ -644,6 +718,7 @@ func (b *snapshotBuilder) currentOwnedBackingBytes() (int64, error) {
 		{cap(b.commonLabels), int64(unsafe.Sizeof(snapshotLabel{}))},
 		{len(b.commonLabels), snapshotFamilyIndexCapacityEstimate},
 		{cap(b.samples), int64(unsafe.Sizeof(builderSample{}))},
+		{cap(b.legacyTimestamps), snapshotLegacyTimestampEstimate},
 		{cap(b.labels), int64(unsafe.Sizeof(snapshotLabel{}))},
 		{cap(b.families), int64(unsafe.Sizeof(builderFamily{}))},
 		{b.seriesCapacity, snapshotSeriesIndexCapacityEstimate},
@@ -709,13 +784,21 @@ func amortizedCapacity(current, required int) (int, bool) {
 }
 
 func (b *snapshotBuilder) AppendScalar(name string, metricType MetricType, value float64, labels []SnapshotLabel) error {
+	return b.appendScalarAt(name, metricType, value, labels, b.defaultSampleTimestampMillis())
+}
+
+func (b *snapshotBuilder) appendScalarAt(name string, metricType MetricType, value float64, labels []SnapshotLabel, timestampMillis int64) error {
 	if err := b.validateScalarType(metricType); err != nil {
 		return err
 	}
-	return b.appendWithDTO(name, metricType, value, nil, 0, 0, labels)
+	return b.appendWithDTO(name, metricType, value, nil, 0, 0, labels, timestampMillis)
 }
 
 func (b *snapshotBuilder) AppendHistogram(name string, histogram *dto.Histogram, labels []SnapshotLabel) error {
+	return b.appendHistogramAt(name, histogram, labels, b.defaultSampleTimestampMillis())
+}
+
+func (b *snapshotBuilder) appendHistogramAt(name string, histogram *dto.Histogram, labels []SnapshotLabel, timestampMillis int64) error {
 	if b.finished {
 		return ErrSnapshotFinished
 	}
@@ -723,7 +806,14 @@ func (b *snapshotBuilder) AppendHistogram(name string, histogram *dto.Histogram,
 	if err != nil {
 		return err
 	}
-	return b.appendWithDTO(name, Histogram, 0, histogram, normalizedBucketCount, dtoBytes, labels)
+	return b.appendWithDTO(name, Histogram, 0, histogram, normalizedBucketCount, dtoBytes, labels, timestampMillis)
+}
+
+func (b *snapshotBuilder) defaultSampleTimestampMillis() int64 {
+	if !b.legacyRemoteWrite {
+		return 0
+	}
+	return b.capturedAt.UnixMilli()
 }
 
 func (b *snapshotBuilder) appendScalarPairs(name string, metricType MetricType, value float64, labelPairs []string) error {
@@ -813,7 +903,7 @@ func (b *snapshotBuilder) appendScalarPairs(name string, metricType MetricType, 
 	}
 	labelStart := len(b.labels)
 	b.labels = append(b.labels, prepared...)
-	b.commitAppend(family, value, nil, charge, ownedBytes, uint32(labelStart), uint16(len(prepared)), hash)
+	b.commitAppend(family, value, nil, charge, ownedBytes, uint32(labelStart), uint16(len(prepared)), hash, b.defaultSampleTimestampMillis())
 	return nil
 }
 
@@ -833,7 +923,7 @@ func (b *snapshotBuilder) validateScalarType(metricType MetricType) error {
 	}
 }
 
-func (b *snapshotBuilder) appendWithDTO(name string, metricType MetricType, value float64, histogram *dto.Histogram, normalizedBucketCount int, dtoBytes int64, labels []SnapshotLabel) error {
+func (b *snapshotBuilder) appendWithDTO(name string, metricType MetricType, value float64, histogram *dto.Histogram, normalizedBucketCount int, dtoBytes int64, labels []SnapshotLabel, timestampMillis int64) error {
 	if b.finished {
 		return ErrSnapshotFinished
 	}
@@ -914,7 +1004,7 @@ func (b *snapshotBuilder) appendWithDTO(name string, metricType MetricType, valu
 	if histogram != nil {
 		histogram = copySnapshotHistogram(histogram, normalizedBucketCount)
 	}
-	b.commitAppend(family, value, histogram, charge, ownedBytes, uint32(labelStart), uint16(len(prepared)), hash)
+	b.commitAppend(family, value, histogram, charge, ownedBytes, uint32(labelStart), uint16(len(prepared)), hash, timestampMillis)
 	return nil
 }
 
@@ -987,6 +1077,12 @@ func (b *snapshotBuilder) prepareCharge(family preparedFamily, labelCount int, l
 	if !ok {
 		return 0, ErrSnapshotLimit
 	}
+	if b.legacyRemoteWrite {
+		charge, ok = addEstimate(charge, snapshotLegacyTimestampEstimate)
+		if !ok {
+			return 0, ErrSnapshotLimit
+		}
+	}
 	charge, ok = addEstimate(charge, labelBytes)
 	if !ok {
 		return 0, ErrSnapshotLimit
@@ -1003,7 +1099,7 @@ func (b *snapshotBuilder) prepareCharge(family preparedFamily, labelCount int, l
 	return charge, nil
 }
 
-func (b *snapshotBuilder) commitAppend(family preparedFamily, value float64, histogram *dto.Histogram, charge, ownedBytes int64, labelStart uint32, labelCount uint16, hash uint64) {
+func (b *snapshotBuilder) commitAppend(family preparedFamily, value float64, histogram *dto.Histogram, charge, ownedBytes int64, labelStart uint32, labelCount uint16, hash uint64, timestampMillis int64) {
 	if family.isNew {
 		b.families = append(b.families, builderFamily{name: family.name, metricType: family.metricType})
 		b.familyIDs[family.name[b.familyPrefixLen:]] = family.id
@@ -1017,6 +1113,9 @@ func (b *snapshotBuilder) commitAppend(family preparedFamily, value float64, his
 		LabelCount: labelCount,
 		Histogram:  histogram,
 	})
+	if b.legacyRemoteWrite {
+		b.legacyTimestamps = append(b.legacyTimestamps, timestampMillis)
+	}
 	b.estimatedBytes += charge
 	b.ownedVariableBytes += ownedBytes
 }
@@ -1170,16 +1269,23 @@ func (b *snapshotBuilder) Finish() (*snapshot, error) {
 		pending.sortKeyStart = uint32(start)
 		pending.sortKeyLength = uint32(len(sortKeyArena) - start)
 	}
-	slices.SortFunc(b.samples, func(left, right builderSample) int {
-		leftFamily := b.families[left.familyID]
-		rightFamily := b.families[right.familyID]
-		if order := compareSnapshotStrings(leftFamily.name, rightFamily.name); order != 0 {
-			return order
+	if b.legacyRemoteWrite {
+		if len(b.legacyTimestamps) != len(b.samples) {
+			return nil, ErrSnapshotLimit
 		}
-		leftKey := sortKeyArena[int(left.sortKeyStart) : int(left.sortKeyStart)+int(left.sortKeyLength)]
-		rightKey := sortKeyArena[int(right.sortKeyStart) : int(right.sortKeyStart)+int(right.sortKeyLength)]
-		return bytes.Compare(leftKey, rightKey)
-	})
+		sort.Sort(legacySampleSorter{samples: b.samples, timestamps: b.legacyTimestamps, families: b.families, sortKeys: sortKeyArena})
+	} else {
+		slices.SortFunc(b.samples, func(left, right builderSample) int {
+			leftFamily := b.families[left.familyID]
+			rightFamily := b.families[right.familyID]
+			if order := compareSnapshotStrings(leftFamily.name, rightFamily.name); order != 0 {
+				return order
+			}
+			leftKey := sortKeyArena[int(left.sortKeyStart) : int(left.sortKeyStart)+int(left.sortKeyLength)]
+			rightKey := sortKeyArena[int(right.sortKeyStart) : int(right.sortKeyStart)+int(right.sortKeyLength)]
+			return bytes.Compare(leftKey, rightKey)
+		})
+	}
 
 	families := make([]snapshotFamily, 0, len(b.families))
 	for i := range b.samples {
@@ -1200,18 +1306,21 @@ func (b *snapshotBuilder) Finish() (*snapshot, error) {
 	labelArena := compactSnapshotLabelBytes(b.commonLabels, b.labels, int(labelDataBytes))
 
 	result := &snapshot{
-		CapturedAt:     b.capturedAt,
-		CommonLabels:   b.commonLabels,
-		Families:       families,
-		Samples:        b.samples,
-		Labels:         b.labels,
-		EstimatedBytes: b.estimatedBytes,
-		labelArena:     labelArena,
+		CapturedAt:        b.capturedAt,
+		CommonLabels:      b.commonLabels,
+		Families:          families,
+		Samples:           b.samples,
+		Labels:            b.labels,
+		EstimatedBytes:    b.estimatedBytes,
+		legacyRemoteWrite: b.legacyRemoteWrite,
+		legacyTimestamps:  b.legacyTimestamps,
+		labelArena:        labelArena,
 	}
 	b.commonLabels = nil
 	b.families = nil
 	b.familyIDs = nil
 	b.samples = nil
+	b.legacyTimestamps = nil
 	b.labels = nil
 	b.series = nil
 	b.seriesCapacity = 0
@@ -1380,6 +1489,7 @@ func copySnapshotHistogram(histogram *dto.Histogram, bucketCount int) *dto.Histo
 func adaptLegacyMetrics(ctx context.Context, app SnapshotAppender, metrics []Metric) error {
 	groups := make(map[string]*legacyHistogramGroup)
 	orderedGroups := make([]*legacyHistogramGroup, 0)
+	timestampAppender, preserveTimestamps := app.(legacyTimestampSnapshotAppender)
 	for _, metric := range metrics {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1387,7 +1497,13 @@ func adaptLegacyMetrics(ctx context.Context, app SnapshotAppender, metrics []Met
 		switch metric.MetricType {
 		case Counter, Gauge:
 			labels := snapshotLabelsFromMap(metric.Labels)
-			if err := app.AppendScalar(metric.Name, metric.MetricType, metric.Value, labels); err != nil {
+			var err error
+			if preserveTimestamps {
+				err = timestampAppender.appendLegacyScalar(metric.Name, metric.MetricType, metric.Value, labels, metric.Timestamp)
+			} else {
+				err = app.AppendScalar(metric.Name, metric.MetricType, metric.Value, labels)
+			}
+			if err != nil {
 				return err
 			}
 		case Summary:
@@ -1420,7 +1536,12 @@ func adaptLegacyMetrics(ctx context.Context, app SnapshotAppender, metrics []Met
 		if err != nil {
 			return err
 		}
-		if err := app.AppendHistogram(group.baseName, histogram, group.labels); err != nil {
+		if preserveTimestamps {
+			err = timestampAppender.appendLegacyHistogram(group.baseName, histogram, group.labels, group.timestamp)
+		} else {
+			err = app.AppendHistogram(group.baseName, histogram, group.labels)
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -1433,13 +1554,15 @@ type legacyHistogramBucket struct {
 }
 
 type legacyHistogramGroup struct {
-	baseName string
-	labels   []snapshotLabel
-	sum      *float64
-	count    *uint64
-	buckets  []legacyHistogramBucket
-	infCount *uint64
-	newGroup bool
+	baseName     string
+	labels       []snapshotLabel
+	sum          *float64
+	count        *uint64
+	buckets      []legacyHistogramBucket
+	infCount     *uint64
+	newGroup     bool
+	timestamp    time.Time
+	timestampSet bool
 }
 
 func addLegacyHistogramMetric(groups map[string]*legacyHistogramGroup, metric Metric) (*legacyHistogramGroup, error) {
@@ -1457,6 +1580,12 @@ func addLegacyHistogramMetric(groups map[string]*legacyHistogramGroup, metric Me
 	if group == nil {
 		group = &legacyHistogramGroup{baseName: baseName, labels: labels, newGroup: true}
 		groups[key] = group
+	}
+	if !group.timestampSet {
+		group.timestamp = metric.Timestamp
+		group.timestampSet = true
+	} else if !group.timestamp.Equal(metric.Timestamp) {
+		return nil, fmt.Errorf("%w: inconsistent timestamps for histogram %q", ErrMalformedHistogram, baseName)
 	}
 
 	switch component {

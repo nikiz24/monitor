@@ -232,6 +232,55 @@ func TestSnapshotBuilderSortsCanonicalLayout(t *testing.T) {
 	}
 }
 
+func TestLegacySnapshotTimestampStorageIsOptionalAlignedAndCollectable(t *testing.T) {
+	canonical := newTestSnapshotBuilder(t)
+	if err := canonical.AppendScalar("value", Gauge, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	canonicalSnapshot, err := canonical.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if canonicalSnapshot.legacyRemoteWrite || canonicalSnapshot.legacyTimestamps != nil {
+		t.Fatalf("canonical snapshot retained legacy timestamps: %#v", canonicalSnapshot.legacyTimestamps)
+	}
+
+	legacy, err := newSnapshotBuilder(snapshotBuildConfig{
+		capturedAt:        time.Unix(1_700_000_000, 0),
+		namespace:         "app",
+		subsystem:         "test",
+		legacyRemoteWrite: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := time.Unix(1_700_000_001, 123_000_000)
+	second := time.Unix(1_700_000_002, 456_000_000)
+	if err := legacy.appendScalarAt("z_value", Gauge, 2, nil, second.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.appendScalarAt("a_value", Gauge, 1, nil, first.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	legacySnapshot, err := legacy.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := legacySnapshot.legacyTimestamps, []int64{first.UnixMilli(), second.UnixMilli()}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("sorted legacy timestamps = %v, want %v", got, want)
+	}
+	if got := []string{legacySnapshot.Families[0].Name, legacySnapshot.Families[1].Name}; !reflect.DeepEqual(got, []string{"app_test_a_value", "app_test_z_value"}) {
+		t.Fatalf("sorted legacy families = %v", got)
+	}
+	weakTimestamps := weak.Make(unsafe.SliceData(legacySnapshot.legacyTimestamps))
+	legacySnapshot = nil
+	runtime.GC()
+	runtime.GC()
+	if weakTimestamps.Value() != nil {
+		t.Fatal("legacy timestamp backing remains reachable after snapshot release")
+	}
+}
+
 func TestSnapshotLabelTupleEncodingPreservesLexicalOrder(t *testing.T) {
 	tuples := [][]snapshotLabel{
 		nil,

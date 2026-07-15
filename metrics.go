@@ -476,6 +476,18 @@ func (m *managerImpl) buildSnapshot(ctx context.Context) (built *snapshot, err e
 }
 
 func (m *managerImpl) buildSnapshotUnrecorded(ctx context.Context) (*snapshot, error) {
+	return m.buildSnapshotWithProfile(ctx, false)
+}
+
+func (m *managerImpl) buildLegacyRemoteWriteSnapshot(ctx context.Context) (built *snapshot, err error) {
+	started := time.Now()
+	defer func() {
+		m.internal.recordSnapshotBuild(built, err, time.Since(started))
+	}()
+	return m.buildSnapshotWithProfile(ctx, true)
+}
+
+func (m *managerImpl) buildSnapshotWithProfile(ctx context.Context, legacyRemoteWrite bool) (*snapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -493,19 +505,22 @@ func (m *managerImpl) buildSnapshotUnrecorded(ctx context.Context) (*snapshot, e
 		maxLabelBytes = m.exporterConfig.MaxLabelBytesPerSeries
 	}
 	builder, err := newSnapshotBuilder(snapshotBuildConfig{
-		capturedAt:    time.Now(),
-		namespace:     m.config.Namespace,
-		subsystem:     m.config.Subsystem,
-		commonLabels:  m.commonLabels,
-		maxBytes:      maxBytes,
-		maxLabels:     maxLabels,
-		maxLabelBytes: maxLabelBytes,
+		capturedAt:        time.Now(),
+		namespace:         m.config.Namespace,
+		subsystem:         m.config.Subsystem,
+		commonLabels:      m.commonLabels,
+		maxBytes:          maxBytes,
+		maxLabels:         maxLabels,
+		maxLabelBytes:     maxLabelBytes,
+		legacyRemoteWrite: legacyRemoteWrite,
 	})
 	if err != nil {
 		return nil, err
 	}
-	if err := m.internal.CollectTo(internalSnapshotAppender{builder: builder}); err != nil {
-		return nil, fmt.Errorf("collector %q: %w", m.internal.Name(), err)
+	if !legacyRemoteWrite {
+		if err := m.internal.CollectTo(internalSnapshotAppender{builder: builder}); err != nil {
+			return nil, fmt.Errorf("collector %q: %w", m.internal.Name(), err)
+		}
 	}
 	businessAppender := businessSnapshotAppender{builder: builder}
 
@@ -548,7 +563,7 @@ func (m *managerImpl) writeMetrics() error {
 			current = publishErr.snapshot
 		}
 	} else {
-		built, err := m.buildSnapshot(m.ctx)
+		built, err := m.buildLegacyRemoteWriteSnapshot(m.ctx)
 		if err != nil {
 			return err
 		}

@@ -81,7 +81,7 @@ func TestPushOnlyKeepsSingleRequestAndNoSnapshotCache(t *testing.T) {
 	if len(requests) != 1 {
 		t.Fatalf("push-only requests = %d, want 1", len(requests))
 	}
-	if got, want := len(requests[0].Timeseries), internalMetricSeriesCount+20_001; got != want {
+	if got, want := len(requests[0].Timeseries), 20_001; got != want {
 		t.Fatalf("push-only request series = %d, want %d", got, want)
 	}
 	business := 0
@@ -93,6 +93,140 @@ func TestPushOnlyKeepsSingleRequestAndNoSnapshotCache(t *testing.T) {
 	if business != 20_001 {
 		t.Fatalf("push-only business series = %d, want 20001", business)
 	}
+}
+
+func TestPushOnlyRemoteWriteMatchesLegacyGolden(t *testing.T) {
+	recorder := newRemoteWriteRecorder(t, nil)
+	defer recorder.Close()
+	config := Config{
+		Namespace:      "legacy",
+		Subsystem:      "push",
+		ServiceName:    "svc",
+		InstanceIP:     "127.0.0.1",
+		RemoteWriteURL: recorder.URL(),
+		CustomLabels:   map[string]string{"region": "west"},
+	}
+	manager := newRemoteWriteManagerWithConfig(t, config, nil)
+
+	counter := NewCounterCollector("counter", nil)
+	counter.Add("requests_total", 3)
+	labeled := NewLabeledCounterCollector("labeled", nil)
+	labeled.SetTTL(0)
+	labeled.Set("temperature", 21.5, "zone", "lab", "status", "ready")
+	histogram := NewHistogramCollector("histogram", nil)
+	histogram.Observe("latency", 0.5)
+	firstTimestamp := time.Unix(1_700_000_001, 123_000_000)
+	secondTimestamp := time.Unix(1_700_000_002, 456_000_000)
+	legacy := snapshotLegacyCollector{name: "legacy", metrics: []Metric{
+		{Name: "fixed_counter", Value: 7, Labels: map[string]string{"z": "last", "a": "first"}, MetricType: Counter, Timestamp: firstTimestamp},
+		{Name: "fixed_gauge", Value: -2.5, Labels: map[string]string{"kind": "custom"}, MetricType: Gauge, Timestamp: secondTimestamp},
+	}}
+	collectors := []Collector{counter, labeled, histogram, legacy}
+	var baseMetrics []Metric
+	for _, collector := range collectors {
+		baseMetrics = append(baseMetrics, collector.Collect()...)
+		if err := manager.RegisterCollectorChecked(collector); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantIdentity := legacyGoldenIdentity(t, config, baseMetrics)
+
+	if err := manager.writeMetrics(); err != nil {
+		t.Fatalf("writeMetrics returned error: %v", err)
+	}
+	requests := recorder.Requests()
+	if len(requests) != 1 {
+		t.Fatalf("push-only requests = %d, want 1", len(requests))
+	}
+	actual := requests[0].Timeseries
+	t.Run("no self metrics", func(t *testing.T) {
+		if got, want := len(actual), len(wantIdentity); got != want {
+			t.Fatalf("push-only series = %d, want legacy %d", got, want)
+		}
+		for _, series := range actual {
+			if name := protoLabels(series.Labels)["__name__"]; strings.Contains(name, "_monitor_") {
+				t.Fatalf("push-only output contains self metric %q", name)
+			}
+		}
+	})
+	t.Run("legacy identity", func(t *testing.T) {
+		business := make([]prompb.TimeSeries, 0, len(actual))
+		for _, series := range actual {
+			if !strings.Contains(protoLabels(series.Labels)["__name__"], "_monitor_") {
+				business = append(business, series)
+			}
+		}
+		if got := protoGoldenIdentity(business); !reflect.DeepEqual(got, wantIdentity) {
+			t.Fatalf("push-only identity differs from legacy base\ngot:  %#v\nwant: %#v", got, wantIdentity)
+		}
+	})
+	t.Run("sorted labels", func(t *testing.T) {
+		for _, series := range actual {
+			assertProtoLabelsSorted(t, series.Labels)
+		}
+	})
+	t.Run("custom timestamps", func(t *testing.T) {
+		want := map[string]int64{
+			"legacy_push_fixed_counter": firstTimestamp.UnixMilli(),
+			"legacy_push_fixed_gauge":   secondTimestamp.UnixMilli(),
+		}
+		for _, series := range actual {
+			name := protoLabels(series.Labels)["__name__"]
+			wantMillis, exists := want[name]
+			if !exists {
+				continue
+			}
+			if len(series.Samples) != 1 || series.Samples[0].Timestamp != wantMillis {
+				t.Fatalf("%s samples = %#v, want timestamp %d", name, series.Samples, wantMillis)
+			}
+			delete(want, name)
+		}
+		if len(want) != 0 {
+			t.Fatalf("missing fixed-timestamp series: %v", want)
+		}
+	})
+}
+
+func TestPushOnlyLegacyHistogramTimestampConsistency(t *testing.T) {
+	timestamp := time.Unix(1_700_000_010, 789_000_000)
+	metrics := []Metric{
+		{Name: "latency_sum", Value: 0.5, MetricType: Histogram, Timestamp: timestamp},
+		{Name: "latency_count", Value: 1, MetricType: Histogram, Timestamp: timestamp},
+		{Name: "latency_bucket", Value: 1, Labels: map[string]string{"le": "0.5"}, MetricType: Histogram, Timestamp: timestamp},
+		{Name: "latency_bucket", Value: 1, Labels: map[string]string{"le": "+Inf"}, MetricType: Histogram, Timestamp: timestamp},
+	}
+
+	t.Run("consistent", func(t *testing.T) {
+		recorder := newRemoteWriteRecorder(t, nil)
+		defer recorder.Close()
+		manager := newPushOnlyRemoteWriteManager(t, recorder.URL(), snapshotLegacyCollector{name: "legacy-histogram", metrics: metrics})
+		if err := manager.writeMetrics(); err != nil {
+			t.Fatal(err)
+		}
+		series := flattenRemoteWriteRequests(recorder.Requests())
+		if got, want := len(series), 4; got != want {
+			t.Fatalf("histogram series = %d, want %d", got, want)
+		}
+		for _, item := range series {
+			if len(item.Samples) != 1 || item.Samples[0].Timestamp != timestamp.UnixMilli() {
+				t.Fatalf("histogram samples = %#v, want timestamp %d", item.Samples, timestamp.UnixMilli())
+			}
+		}
+	})
+
+	t.Run("inconsistent", func(t *testing.T) {
+		recorder := newRemoteWriteRecorder(t, nil)
+		defer recorder.Close()
+		inconsistent := append([]Metric(nil), metrics...)
+		inconsistent[3].Timestamp = timestamp.Add(time.Second)
+		manager := newPushOnlyRemoteWriteManager(t, recorder.URL(), snapshotLegacyCollector{name: "legacy-histogram", metrics: inconsistent})
+		if err := manager.writeMetrics(); !errors.Is(err, ErrMalformedHistogram) {
+			t.Fatalf("writeMetrics error = %v, want ErrMalformedHistogram", err)
+		}
+		if got := len(recorder.Requests()); got != 0 {
+			t.Fatalf("requests after inconsistent histogram timestamps = %d, want 0", got)
+		}
+	})
 }
 
 func TestRemoteWriteAndPullUseIdenticalSDKLabels(t *testing.T) {
@@ -1036,6 +1170,54 @@ func normalizedSeriesKey(name string, labels map[string]string) string {
 		key.WriteString(labels[label])
 	}
 	return key.String()
+}
+
+type remoteGoldenIdentity struct {
+	key   string
+	value float64
+}
+
+func legacyGoldenIdentity(t *testing.T, config Config, metrics []Metric) []remoteGoldenIdentity {
+	t.Helper()
+	common, err := exportedCommonLabels(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := make([]remoteGoldenIdentity, 0, len(metrics))
+	for _, metric := range metrics {
+		labels := make(map[string]string, len(common)+len(metric.Labels))
+		for _, label := range common {
+			labels[label.Name] = label.Value
+		}
+		maps.Copy(labels, metric.Labels)
+		result = append(result, remoteGoldenIdentity{
+			key:   normalizedSeriesKey(config.Namespace+"_"+config.Subsystem+"_"+metric.Name, labels),
+			value: metric.Value,
+		})
+	}
+	sortGoldenIdentity(result)
+	return result
+}
+
+func protoGoldenIdentity(series []prompb.TimeSeries) []remoteGoldenIdentity {
+	result := make([]remoteGoldenIdentity, 0, len(series))
+	for _, item := range series {
+		labels := protoLabels(item.Labels)
+		name := labels["__name__"]
+		delete(labels, "__name__")
+		result = append(result, remoteGoldenIdentity{key: normalizedSeriesKey(name, labels), value: item.Samples[0].Value})
+	}
+	sortGoldenIdentity(result)
+	return result
+}
+
+func sortGoldenIdentity(values []remoteGoldenIdentity) {
+	sort.Slice(values, func(i, j int) bool {
+		if values[i].key != values[j].key {
+			return values[i].key < values[j].key
+		}
+		return values[i].value < values[j].value
+	})
 }
 
 func normalizeProtoRemoteSeries(series []prompb.TimeSeries) map[string]float64 {
