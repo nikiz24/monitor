@@ -15,6 +15,8 @@ type SystemMetricsCollector struct {
 	BaseCollector
 }
 
+type systemSampleAppender func(name string, value float64, metricType MetricType) error
+
 // NewSystemMetricsCollector creates a new system metrics collector
 func NewSystemMetricsCollector(logger *zap.Logger) *SystemMetricsCollector {
 	return &SystemMetricsCollector{
@@ -26,107 +28,61 @@ func NewSystemMetricsCollector(logger *zap.Logger) *SystemMetricsCollector {
 func (s *SystemMetricsCollector) Collect() []Metric {
 	now := time.Now()
 	var metrics []Metric
+	_ = s.collectTo(func(name string, value float64, metricType MetricType) error {
+		metrics = append(metrics, Metric{
+			Name:       name,
+			Value:      value,
+			Labels:     map[string]string{},
+			MetricType: metricType,
+			Timestamp:  now,
+		})
+		return nil
+	})
+	return metrics
+}
 
-	// Memory stats
+func (s *SystemMetricsCollector) collectTo(appendSample systemSampleAppender) error {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
-
-	metrics = append(metrics, []Metric{
-		{
-			Name:       "memory_alloc_bytes",
-			Value:      float64(ms.Alloc),
-			Labels:     map[string]string{},
-			MetricType: Gauge,
-			Timestamp:  now,
-		},
-		{
-			Name:       "memory_sys_bytes",
-			Value:      float64(ms.Sys),
-			Labels:     map[string]string{},
-			MetricType: Gauge,
-			Timestamp:  now,
-		},
-		{
-			Name:       "memory_heap_alloc_bytes",
-			Value:      float64(ms.HeapAlloc),
-			Labels:     map[string]string{},
-			MetricType: Gauge,
-			Timestamp:  now,
-		},
-		{
-			Name:       "memory_heap_inuse_bytes",
-			Value:      float64(ms.HeapInuse),
-			Labels:     map[string]string{},
-			MetricType: Gauge,
-			Timestamp:  now,
-		},
-		{
-			Name:       "memory_heap_sys_bytes",
-			Value:      float64(ms.HeapSys),
-			Labels:     map[string]string{},
-			MetricType: Gauge,
-			Timestamp:  now,
-		},
-		{
-			Name:       "memory_stack_inuse_bytes",
-			Value:      float64(ms.StackInuse),
-			Labels:     map[string]string{},
-			MetricType: Gauge,
-			Timestamp:  now,
-		},
-		{
-			Name:       "memory_stack_sys_bytes",
-			Value:      float64(ms.StackSys),
-			Labels:     map[string]string{},
-			MetricType: Gauge,
-			Timestamp:  now,
-		},
-		{
-			Name:       "goroutines_num",
-			Value:      float64(runtime.NumGoroutine()),
-			Labels:     map[string]string{},
-			MetricType: Gauge,
-			Timestamp:  now,
-		},
-		{
-			Name:       "gc_runs_total",
-			Value:      float64(ms.NumGC),
-			Labels:     map[string]string{},
-			MetricType: Counter,
-			Timestamp:  now,
-		},
-		{
-			Name:       "gc_pause_total_ns",
-			Value:      float64(ms.PauseTotalNs),
-			Labels:     map[string]string{},
-			MetricType: Counter,
-			Timestamp:  now,
-		},
-	}...)
-
-	// Add RSS memory usage
+	samples := []struct {
+		name       string
+		value      float64
+		metricType MetricType
+	}{
+		{name: "memory_alloc_bytes", value: float64(ms.Alloc), metricType: Gauge},
+		{name: "memory_sys_bytes", value: float64(ms.Sys), metricType: Gauge},
+		{name: "memory_heap_alloc_bytes", value: float64(ms.HeapAlloc), metricType: Gauge},
+		{name: "memory_heap_inuse_bytes", value: float64(ms.HeapInuse), metricType: Gauge},
+		{name: "memory_heap_sys_bytes", value: float64(ms.HeapSys), metricType: Gauge},
+		{name: "memory_stack_inuse_bytes", value: float64(ms.StackInuse), metricType: Gauge},
+		{name: "memory_stack_sys_bytes", value: float64(ms.StackSys), metricType: Gauge},
+		{name: "goroutines_num", value: float64(runtime.NumGoroutine()), metricType: Gauge},
+		{name: "gc_runs_total", value: float64(ms.NumGC), metricType: Counter},
+		{name: "gc_pause_total_ns", value: float64(ms.PauseTotalNs), metricType: Counter},
+	}
+	for _, sample := range samples {
+		if err := appendSample(sample.name, sample.value, sample.metricType); err != nil {
+			return err
+		}
+	}
 	if rss := getProcessRSS(); rss > 0 {
-		metrics = append(metrics, Metric{
-			Name:       "memory_rss_bytes",
-			Value:      float64(rss),
-			Labels:     map[string]string{},
-			MetricType: Gauge,
-			Timestamp:  now,
-		})
+		if err := appendSample("memory_rss_bytes", float64(rss), Gauge); err != nil {
+			return err
+		}
 	}
-
-	// Add file descriptor count
 	if fdCount := getOpenFileDescriptors(); fdCount > 0 {
-		metrics = append(metrics, Metric{
-			Name:       "file_descriptors_num",
-			Value:      float64(fdCount),
-			Labels:     map[string]string{},
-			MetricType: Gauge,
-			Timestamp:  now,
-		})
+		if err := appendSample("file_descriptors_num", float64(fdCount), Gauge); err != nil {
+			return err
+		}
 	}
+	return nil
+}
 
-	return metrics
+// CollectTo appends system metrics directly to a snapshot.
+func (s *SystemMetricsCollector) CollectTo(app SnapshotAppender) error {
+	return s.collectTo(func(name string, value float64, metricType MetricType) error {
+		return app.AppendScalar(name, metricType, value, nil)
+	})
 }
 
 // RegisterSystemMetricsCollector registers the system metrics collector with the global monitor

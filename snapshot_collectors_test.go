@@ -1,0 +1,441 @@
+package monitor
+
+import (
+	"errors"
+	"math"
+	"reflect"
+	"sort"
+	"sync"
+	"testing"
+	"time"
+
+	dto "github.com/prometheus/client_model/go"
+)
+
+type normalizedCollectorSample struct {
+	name       string
+	value      float64
+	labels     []SnapshotLabel
+	metricType MetricType
+}
+
+func normalizeLegacyCollectorMetrics(metrics []Metric) []normalizedCollectorSample {
+	normalized := make([]normalizedCollectorSample, 0, len(metrics))
+	for _, metric := range metrics {
+		var labels []SnapshotLabel
+		if len(metric.Labels) > 0 {
+			labels = make([]SnapshotLabel, 0, len(metric.Labels))
+		}
+		for name, value := range metric.Labels {
+			labels = append(labels, SnapshotLabel{Name: name, Value: value})
+		}
+		sort.Slice(labels, func(i, j int) bool {
+			if labels[i].Name != labels[j].Name {
+				return labels[i].Name < labels[j].Name
+			}
+			return labels[i].Value < labels[j].Value
+		})
+		normalized = append(normalized, normalizedCollectorSample{
+			name:       metric.Name,
+			value:      metric.Value,
+			labels:     labels,
+			metricType: metric.MetricType,
+		})
+	}
+	sortNormalizedCollectorSamples(normalized)
+	return normalized
+}
+
+func normalizeCollectorSnapshot(t *testing.T, collector SnapshotCollector) []normalizedCollectorSample {
+	t.Helper()
+	const prefix = "task_five_"
+	builder, err := newSnapshotBuilder(snapshotBuildConfig{
+		capturedAt: time.Unix(1_700_000_000, 0),
+		namespace:  "task",
+		subsystem:  "five",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := collector.CollectTo(builder); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := builder.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	normalized := make([]normalizedCollectorSample, 0, len(snapshot.Samples))
+	for _, family := range snapshot.Families {
+		for i := uint32(0); i < family.SampleCount; i++ {
+			sample := snapshot.Samples[family.SampleStart+i]
+			labels := append([]SnapshotLabel(nil), sampleLabels(snapshot, sample)...)
+			normalized = append(normalized, normalizedCollectorSample{
+				name:       family.Name[len(prefix):],
+				value:      sample.Value,
+				labels:     labels,
+				metricType: family.MetricType,
+			})
+		}
+	}
+	sortNormalizedCollectorSamples(normalized)
+	return normalized
+}
+
+func sortNormalizedCollectorSamples(samples []normalizedCollectorSample) {
+	sort.Slice(samples, func(i, j int) bool {
+		if samples[i].name != samples[j].name {
+			return samples[i].name < samples[j].name
+		}
+		for label := 0; label < len(samples[i].labels) && label < len(samples[j].labels); label++ {
+			if samples[i].labels[label] != samples[j].labels[label] {
+				if samples[i].labels[label].Name != samples[j].labels[label].Name {
+					return samples[i].labels[label].Name < samples[j].labels[label].Name
+				}
+				return samples[i].labels[label].Value < samples[j].labels[label].Value
+			}
+		}
+		return len(samples[i].labels) < len(samples[j].labels)
+	})
+}
+
+func TestCounterCollectToMatchesLegacyCollect(t *testing.T) {
+	collector := NewCounterCollector("counter", nil)
+	collector.Add("requests_total", 3)
+	collector.Inc("requests_total")
+	collector.Set("workers", 7)
+
+	legacy := normalizeLegacyCollectorMetrics(collector.Collect())
+	direct := normalizeCollectorSnapshot(t, collector)
+	if !reflect.DeepEqual(direct, legacy) {
+		t.Fatalf("direct snapshot = %#v, legacy = %#v", direct, legacy)
+	}
+}
+
+func TestLabeledCounterCollectToMatchesLegacyCollect(t *testing.T) {
+	collector := NewLabeledCounterCollector("labeled", nil)
+	collector.SetTTL(0)
+	collector.Inc("requests_total", "method", "GET", "status", "200")
+	collector.Inc("requests_total", "status", "500", "method", "POST")
+	collector.Set("temperature", 21.75, "room", "lab")
+
+	legacy := normalizeLegacyCollectorMetrics(collector.Collect())
+	direct := normalizeCollectorSnapshot(t, collector)
+	if !reflect.DeepEqual(direct, legacy) {
+		t.Fatalf("direct snapshot = %#v, legacy = %#v", direct, legacy)
+	}
+}
+
+func TestCounterAndSystemCollectorsImplementSnapshotCollector(t *testing.T) {
+	var _ SnapshotCollector = (*CounterCollector)(nil)
+	var _ SnapshotCollector = (*LabeledCounterCollector)(nil)
+	var _ SnapshotCollector = (*SystemMetricsCollector)(nil)
+}
+
+type recordingSnapshotAppender struct {
+	publicCalls int
+	pairCalls   int
+	labels      [][]SnapshotLabel
+	labelPairs  [][]string
+}
+
+func (a *recordingSnapshotAppender) AppendScalar(_ string, _ MetricType, _ float64, labels []SnapshotLabel) error {
+	a.publicCalls++
+	a.labels = append(a.labels, append([]SnapshotLabel(nil), labels...))
+	return nil
+}
+
+func (*recordingSnapshotAppender) AppendHistogram(string, *dto.Histogram, []SnapshotLabel) error {
+	return errors.New("unexpected histogram")
+}
+
+func (a *recordingSnapshotAppender) appendScalarPairs(_ string, _ MetricType, _ float64, pairs []string) error {
+	a.pairCalls++
+	a.labelPairs = append(a.labelPairs, append([]string(nil), pairs...))
+	return nil
+}
+
+type publicOnlySnapshotAppender struct {
+	publicCalls int
+	labels      [][]SnapshotLabel
+}
+
+func (a *publicOnlySnapshotAppender) AppendScalar(_ string, _ MetricType, _ float64, labels []SnapshotLabel) error {
+	a.publicCalls++
+	a.labels = append(a.labels, append([]SnapshotLabel(nil), labels...))
+	return nil
+}
+
+func (*publicOnlySnapshotAppender) AppendHistogram(string, *dto.Histogram, []SnapshotLabel) error {
+	return errors.New("unexpected histogram")
+}
+
+func TestLabeledCounterCollectToUsesPairFastPathAndPublicFallback(t *testing.T) {
+	collector := NewLabeledCounterCollector("labeled", nil)
+	collector.SetTTL(0)
+	collector.Inc("requests_total", "method", "GET", "status", "200")
+	collector.Inc("requests_total", "method", "POST", "status", "500")
+
+	pairAppender := &recordingSnapshotAppender{}
+	if err := collector.CollectTo(pairAppender); err != nil {
+		t.Fatal(err)
+	}
+	if pairAppender.publicCalls != 0 || pairAppender.pairCalls != 2 {
+		t.Fatalf("pair appender calls = public %d, pairs %d; want 0, 2", pairAppender.publicCalls, pairAppender.pairCalls)
+	}
+
+	publicAppender := &publicOnlySnapshotAppender{}
+	if err := collector.CollectTo(publicAppender); err != nil {
+		t.Fatal(err)
+	}
+	if publicAppender.publicCalls != 2 {
+		t.Fatalf("public appender calls = %d, want 2", publicAppender.publicCalls)
+	}
+	for _, labels := range publicAppender.labels {
+		if len(labels) != 2 {
+			t.Fatalf("fallback labels = %#v, want two labels", labels)
+		}
+	}
+}
+
+type allocationPairAppender struct {
+	calls int
+}
+
+func (a *allocationPairAppender) AppendScalar(string, MetricType, float64, []SnapshotLabel) error {
+	a.calls++
+	return nil
+}
+
+func (*allocationPairAppender) AppendHistogram(string, *dto.Histogram, []SnapshotLabel) error {
+	return errors.New("unexpected histogram")
+}
+
+func (a *allocationPairAppender) appendScalarPairs(string, MetricType, float64, []string) error {
+	a.calls++
+	return nil
+}
+
+func TestLabeledCounterCollectToPairPathAvoidsPerSeriesAllocations(t *testing.T) {
+	const series = 10_000
+	collector := NewLabeledCounterCollector("labeled", nil)
+	collector.SetTTL(0)
+	for i := 0; i < series; i++ {
+		collector.Inc("requests_total", "series", string(rune(i+1)))
+	}
+	appender := &allocationPairAppender{}
+	allocs := testing.AllocsPerRun(5, func() {
+		appender.calls = 0
+		if err := collector.CollectTo(appender); err != nil {
+			panic(err)
+		}
+		if appender.calls != series {
+			panic("not all series appended")
+		}
+	})
+	if allocs > 8 {
+		t.Fatalf("pair-path CollectTo allocated %.2f times for %d series, want constant allocations", allocs, series)
+	}
+}
+
+func TestLabeledCounterCollectToPreservesCollisionBucketsAndLabelIdentity(t *testing.T) {
+	collector := NewLabeledCounterCollector("labeled", nil)
+	first := newLabeledCollectorTestEntry("requests_total", 3, Counter, "status", "200", "route", "/a")
+	second := newLabeledCollectorTestEntry("requests_total", 7.5, Counter, "route", "/b", "status", "500")
+	collector.values["requests_total"] = map[uint64][]*labeledCounterValue{7: {first, second}}
+	collector.seriesCount = 2
+	collector.SetTTL(0)
+
+	legacy := normalizeLegacyCollectorMetrics(collector.Collect())
+	direct := normalizeCollectorSnapshot(t, collector)
+	if !reflect.DeepEqual(direct, legacy) {
+		t.Fatalf("collision snapshot = %#v, legacy = %#v", direct, legacy)
+	}
+}
+
+func newLabeledCollectorTestEntry(name string, value float64, metricType MetricType, labels ...string) *labeledCounterValue {
+	entry := &labeledCounterValue{metricName: name, labelPairs: append([]string(nil), labels...)}
+	entry.set(value, metricType)
+	entry.lastUpdated.Store(time.Now().UnixNano())
+	return entry
+}
+
+type failingSnapshotAppender struct {
+	err error
+}
+
+func (a failingSnapshotAppender) AppendScalar(string, MetricType, float64, []SnapshotLabel) error {
+	return a.err
+}
+
+func (a failingSnapshotAppender) AppendHistogram(string, *dto.Histogram, []SnapshotLabel) error {
+	return a.err
+}
+
+func (a failingSnapshotAppender) appendScalarPairs(string, MetricType, float64, []string) error {
+	return a.err
+}
+
+func TestCounterCollectToAppendErrorReleasesReadLock(t *testing.T) {
+	collector := NewCounterCollector("counter", nil)
+	collector.Inc("requests_total")
+	wantErr := errors.New("stop")
+	if err := collector.CollectTo(failingSnapshotAppender{err: wantErr}); !errors.Is(err, wantErr) {
+		t.Fatalf("CollectTo error = %v, want %v", err, wantErr)
+	}
+	assertCompletes(t, func() { collector.Set("workers", 2) })
+}
+
+func TestLabeledCounterCollectToAppendErrorReleasesReadLockAndRunsCleanup(t *testing.T) {
+	limiter := newTestSeriesLimiter(10, 1<<20, 10, 1<<10, nil)
+	collector := NewLabeledCounterCollector("labeled", nil)
+	if err := collector.setSeriesLimiter(limiter); err != nil {
+		t.Fatal(err)
+	}
+	collector.SetTTL(0)
+	collector.SetMaxSeries(1)
+	collector.Inc("requests_total", "route", "/old")
+	collector.Inc("requests_total", "route", "/new")
+	setLabeledLastUpdated(t, collector, "requests_total", []string{"route", "/old"}, time.Unix(1, 0))
+	setLabeledLastUpdated(t, collector, "requests_total", []string{"route", "/new"}, time.Unix(2, 0))
+
+	wantErr := errors.New("stop")
+	if err := collector.CollectTo(failingSnapshotAppender{err: wantErr}); !errors.Is(err, wantErr) {
+		t.Fatalf("CollectTo error = %v, want %v", err, wantErr)
+	}
+	if got := limiter.series.Load(); got != 1 {
+		t.Fatalf("reserved series after failed snapshot cleanup = %d, want 1", got)
+	}
+	assertCompletes(t, func() { collector.SetTTL(time.Minute) })
+}
+
+func assertCompletes(t *testing.T, fn func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		fn()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("mutation blocked after CollectTo returned")
+	}
+}
+
+func TestCollectToAndCollectShareCleanupBehavior(t *testing.T) {
+	for _, collectTo := range []bool{false, true} {
+		name := "Collect"
+		if collectTo {
+			name = "CollectTo"
+		}
+		t.Run(name, func(t *testing.T) {
+			limiter := newTestSeriesLimiter(10, 1<<20, 10, 1<<10, nil)
+			collector := NewLabeledCounterCollector("labeled", nil)
+			if err := collector.setSeriesLimiter(limiter); err != nil {
+				t.Fatal(err)
+			}
+			collector.SetTTL(time.Minute)
+			collector.Inc("requests_total", "route", "/expired")
+			setLabeledLastUpdated(t, collector, "requests_total", []string{"route", "/expired"}, time.Unix(1, 0))
+
+			if collectTo {
+				appender := &allocationPairAppender{}
+				if err := collector.CollectTo(appender); err != nil {
+					t.Fatal(err)
+				}
+				if appender.calls != 1 {
+					t.Fatalf("pre-cleanup snapshot samples = %d, want 1", appender.calls)
+				}
+			} else if got := len(collector.Collect()); got != 1 {
+				t.Fatalf("pre-cleanup legacy samples = %d, want 1", got)
+			}
+			assertLimiterEmpty(t, limiter)
+			if got := len(collector.Collect()); got != 0 {
+				t.Fatalf("stored series after cleanup = %d, want 0", got)
+			}
+		})
+	}
+}
+
+func TestLabeledCounterCollectToConcurrentExistingUpdates(t *testing.T) {
+	collector := NewLabeledCounterCollector("labeled", nil)
+	collector.SetTTL(0)
+	for worker := 0; worker < 4; worker++ {
+		collector.Inc("requests_total", "worker", string(rune('a'+worker)))
+	}
+
+	start := make(chan struct{})
+	var workers sync.WaitGroup
+	for worker := 0; worker < 4; worker++ {
+		worker := worker
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			<-start
+			label := string(rune('a' + worker))
+			for i := 0; i < 2_000; i++ {
+				collector.Inc("requests_total", "worker", label)
+			}
+		}()
+	}
+	close(start)
+	for i := 0; i < 100; i++ {
+		builder, err := newSnapshotBuilder(snapshotBuildConfig{capturedAt: time.Now(), namespace: "task", subsystem: "five"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := collector.CollectTo(builder); err != nil {
+			t.Fatal(err)
+		}
+		snapshot, err := builder.Finish()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for familyIndex, family := range snapshot.Families {
+			if family.Name != "task_five_requests_total" || family.MetricType != Counter {
+				t.Fatalf("family %d = %#v", familyIndex, family)
+			}
+			for sampleIndex := family.SampleStart; sampleIndex < family.SampleStart+family.SampleCount; sampleIndex++ {
+				sample := snapshot.Samples[sampleIndex]
+				if math.IsNaN(sample.Value) || math.IsInf(sample.Value, 0) || sample.LabelCount != 1 {
+					t.Fatalf("invalid concurrent sample = %#v", sample)
+				}
+			}
+		}
+	}
+	workers.Wait()
+}
+
+func TestSystemMetricsCollectToMatchesLegacyFamilyTypes(t *testing.T) {
+	collector := NewSystemMetricsCollector(nil)
+	legacy := normalizeLegacyCollectorMetrics(collector.Collect())
+	direct := normalizeCollectorSnapshot(t, collector)
+
+	legacyFamilies := normalizedFamilyTypes(t, legacy)
+	directFamilies := normalizedFamilyTypes(t, direct)
+	if !reflect.DeepEqual(directFamilies, legacyFamilies) {
+		t.Fatalf("direct family types = %#v, legacy = %#v", directFamilies, legacyFamilies)
+	}
+	if len(legacy) < 10 || len(legacy) > 12 {
+		t.Fatalf("system metric count = %d, want 10 required metrics plus optional RSS/FD", len(legacy))
+	}
+	legacyMetrics := collector.Collect()
+	for i := 1; i < len(legacyMetrics); i++ {
+		if !legacyMetrics[i].Timestamp.Equal(legacyMetrics[0].Timestamp) {
+			t.Fatalf("legacy timestamps differ: %v and %v", legacyMetrics[0].Timestamp, legacyMetrics[i].Timestamp)
+		}
+	}
+}
+
+func normalizedFamilyTypes(t *testing.T, samples []normalizedCollectorSample) map[string]MetricType {
+	t.Helper()
+	families := make(map[string]MetricType, len(samples))
+	for _, sample := range samples {
+		if previous, exists := families[sample.name]; exists {
+			t.Fatalf("duplicate system metric %q with types %v and %v", sample.name, previous, sample.metricType)
+		}
+		families[sample.name] = sample.metricType
+	}
+	return families
+}

@@ -6,6 +6,8 @@ import (
 	"time"
 )
 
+var benchmarkLabeledSnapshotSink *snapshot
+
 func BenchmarkLabeledCounterIncExistingSeries(b *testing.B) {
 	collector := NewLabeledCounterCollector("bench", nil)
 	collector.Inc("requests", "method", "GET", "status", "200")
@@ -39,6 +41,40 @@ func BenchmarkLabeledCounterCollect1000Series(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = collector.Collect()
+	}
+}
+
+func BenchmarkLabeledCounterCollectTo100000Series(b *testing.B) {
+	collector := NewLabeledCounterCollector("bench", nil)
+	collector.SetTTL(0)
+	for i := 0; i < 100_000; i++ {
+		collector.Inc(
+			"requests_total",
+			"method", []string{"GET", "POST"}[i%2],
+			"route", "/v1/resources/"+strconv.Itoa(i),
+			"status", []string{"200", "404", "500"}[i%3],
+		)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		builder, err := newSnapshotBuilder(snapshotBuildConfig{
+			capturedAt: time.Unix(1_700_000_000, 0),
+			namespace:  "bench",
+			subsystem:  "snapshot",
+			maxBytes:   128 << 20,
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := collector.CollectTo(builder); err != nil {
+			b.Fatal(err)
+		}
+		benchmarkLabeledSnapshotSink, err = builder.Finish()
+		if err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 

@@ -292,6 +292,19 @@ func (c *CounterCollector) Collect() []Metric {
 	return metrics
 }
 
+// CollectTo appends counter metrics directly to a snapshot.
+func (c *CounterCollector) CollectTo(app SnapshotAppender) error {
+	c.mutex.RLock()
+	for name, counter := range c.counters {
+		if err := app.AppendScalar(name, c.types[name], float64(counter.value.Load()), nil); err != nil {
+			c.mutex.RUnlock()
+			return err
+		}
+	}
+	c.mutex.RUnlock()
+	return nil
+}
+
 // LabeledCounterCollector provides labeled counter metrics
 type LabeledCounterCollector struct {
 	BaseCollector
@@ -651,20 +664,64 @@ func (c *LabeledCounterCollector) Collect() []Metric {
 			}
 		}
 	}
+	c.mutex.RUnlock()
+	c.maybeCleanup(now, valueCount)
+
+	return metrics
+}
+
+// CollectTo appends labeled metrics directly to a snapshot. Cleanup still runs
+// after an append error, matching the timing of a completed legacy collection.
+func (c *LabeledCounterCollector) CollectTo(app SnapshotAppender) error {
+	pairAppender, usePairs := app.(snapshotPairAppender)
+	c.mutex.RLock()
+	now := time.Now()
+	valueCount := c.valueCountLocked()
+	var appendErr error
+
+collection:
+	for _, entries := range c.values {
+		for _, bucket := range entries {
+			for _, valueEntry := range bucket {
+				value := valueEntry.getValue()
+				metricType := MetricType(valueEntry.metricType.Load())
+				if usePairs {
+					appendErr = pairAppender.appendScalarPairs(valueEntry.metricName, metricType, value, valueEntry.labelPairs)
+				} else {
+					labels := make([]SnapshotLabel, len(valueEntry.labelPairs)/2)
+					for i := range labels {
+						labels[i] = SnapshotLabel{
+							Name:  valueEntry.labelPairs[i*2],
+							Value: valueEntry.labelPairs[i*2+1],
+						}
+					}
+					appendErr = app.AppendScalar(valueEntry.metricName, metricType, value, labels)
+					labels = nil
+				}
+				if appendErr != nil {
+					break collection
+				}
+			}
+		}
+	}
+	c.mutex.RUnlock()
+	c.maybeCleanup(now, valueCount)
+	return appendErr
+}
+
+func (c *LabeledCounterCollector) maybeCleanup(now time.Time, valueCount int) {
+	c.mutex.RLock()
 	seriesTTL := c.seriesTTL
 	maxSeries := c.maxSeries
 	cleanupInterval := c.cleanupInterval
 	lastCleanup := c.lastCleanup
 	c.mutex.RUnlock()
 
-	// Periodic cleanup - Force more frequent cleanup for memory protection
 	if seriesTTL > 0 || maxSeries > 0 {
 		if now.Sub(lastCleanup) >= cleanupInterval || maxSeries > 0 && valueCount > maxSeries {
 			c.cleanup(now, true)
 		}
 	}
-
-	return metrics
 }
 
 func (c *LabeledCounterCollector) cleanup(now time.Time, report bool) {
