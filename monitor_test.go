@@ -293,45 +293,6 @@ func TestForceWriteUsesCustomDNSResolver(t *testing.T) {
 	}
 }
 
-func TestConvertToTimeSeriesSortsLabelsByName(t *testing.T) {
-	mgr, err := NewManager(Config{
-		Namespace:   "unit",
-		Subsystem:   "test",
-		ServiceName: "svc",
-		InstanceIP:  "127.0.0.1",
-		CustomLabels: map[string]string{
-			"z_custom": "last",
-			"a_custom": "first",
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewManager returned error: %v", err)
-	}
-
-	impl := mgr.(*managerImpl)
-	series := impl.convertToTimeSeries([]Metric{
-		{
-			Name: "requests_total",
-			Labels: map[string]string{
-				"method": "GET",
-				"code":   "200",
-			},
-			Timestamp: time.Now(),
-		},
-	})
-
-	if len(series) != 1 {
-		t.Fatalf("expected 1 time series, got %d", len(series))
-	}
-	for i := 1; i < len(series[0].Labels); i++ {
-		prev := series[0].Labels[i-1].Name
-		curr := series[0].Labels[i].Name
-		if prev > curr {
-			t.Fatalf("labels are not sorted at index %d: %q before %q; labels=%#v", i, prev, curr, series[0].Labels)
-		}
-	}
-}
-
 type staticCollector struct{}
 
 func (staticCollector) Name() string {

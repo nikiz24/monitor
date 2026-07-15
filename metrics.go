@@ -3,12 +3,12 @@ package monitor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
-	"sort"
 	"sync"
 	"time"
 
@@ -506,44 +506,33 @@ func (m *managerImpl) buildSnapshot(ctx context.Context) (*snapshot, error) {
 
 // writeMetrics sends collected metrics to remote write endpoint
 func (m *managerImpl) writeMetrics() error {
-	// Check if client is available
-	client := m.getClient()
-	if client == nil {
+	if m.getClient() == nil {
 		return fmt.Errorf("no remote write client configured")
 	}
 
-	metrics := m.GetMetrics()
-	if len(metrics) == 0 {
-		return nil
+	var current *snapshot
+	if m.snapshotCache != nil {
+		cached, err := m.snapshotCache.Get(m.ctx, cachePush)
+		if err == nil {
+			current = cached.snapshot
+		} else {
+			var publishErr *snapshotPublishError
+			if !errors.As(err, &publishErr) || publishErr.snapshot == nil {
+				return err
+			}
+			current = publishErr.snapshot
+		}
+	} else {
+		built, err := m.buildSnapshot(m.ctx)
+		if err != nil {
+			return err
+		}
+		current = built
 	}
-
-	tsList := m.convertToTimeSeries(metrics)
 
 	ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
 	defer cancel()
-
-	req := &promwrite.WriteRequest{
-		TimeSeries: tsList,
-	}
-
-	_, err := client.Write(ctx, req)
-	if err != nil {
-		// On DNS-related failures, try a forced DNS refresh once
-		if m.refreshDNS(true) {
-			client = m.getClient()
-			if client == nil {
-				return fmt.Errorf("writing time series failed after dns refresh: no remote write client configured")
-			}
-			_, retryErr := client.Write(ctx, req)
-			if retryErr == nil {
-				return nil
-			}
-			return fmt.Errorf("writing time series failed after dns refresh: %w", retryErr)
-		}
-		return fmt.Errorf("writing time series failed: %w", err)
-	}
-
-	return nil
+	return m.writeSnapshot(ctx, current)
 }
 
 // RefreshDNS exposes DNS refresh functionality for external use
@@ -910,44 +899,6 @@ func stringSlicesEqual(a, b []string) bool {
 		}
 	}
 	return true
-}
-
-// convertToTimeSeries converts generic metrics to promwrite time series format
-func (m *managerImpl) convertToTimeSeries(metrics []Metric) []promwrite.TimeSeries {
-	result := make([]promwrite.TimeSeries, 0, len(metrics))
-
-	prefix := fmt.Sprintf("%s_%s", m.config.Namespace, m.config.Subsystem)
-
-	for _, metric := range metrics {
-		expectedCapacity := 1 + len(m.commonLabels) + len(metric.Labels)
-
-		metricName := fmt.Sprintf("%s_%s", prefix, metric.Name)
-
-		labels := make([]promwrite.Label, 0, expectedCapacity)
-		labels = append(labels, promwrite.Label{Name: "__name__", Value: metricName})
-		for _, label := range m.commonLabels {
-			labels = append(labels, promwrite.Label{Name: label.Name, Value: label.Value})
-		}
-
-		for k, v := range metric.Labels {
-			labels = append(labels, promwrite.Label{Name: k, Value: v})
-		}
-		sort.Slice(labels, func(i, j int) bool {
-			return labels[i].Name < labels[j].Name
-		})
-
-		ts := promwrite.TimeSeries{
-			Labels: labels,
-			Sample: promwrite.Sample{
-				Time:  metric.Timestamp,
-				Value: metric.Value,
-			},
-		}
-
-		result = append(result, ts)
-	}
-
-	return result
 }
 
 // GetOutboundIPv4 gets the outbound IPv4 address of the local machine

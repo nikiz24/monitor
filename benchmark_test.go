@@ -5,6 +5,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/eryajf/promwrite"
 )
 
 var benchmarkLabeledSnapshotSink *snapshot
@@ -183,10 +185,17 @@ func BenchmarkHistogramObserveDistributedWriters16(b *testing.B) {
 	benchmarkHistogramObserveDistributedWriters(b, 16)
 }
 
-func BenchmarkConvertToTimeSeries1000Metrics(b *testing.B) {
-	mgr, err := NewManager(Config{
-		Namespace:   "bench",
-		Subsystem:   "test",
+func BenchmarkRangeRemoteSeries1000Metrics(b *testing.B) {
+	benchmarkRangeRemoteSeries(b, 1_000)
+}
+
+func BenchmarkRangeRemoteSeries100000Metrics(b *testing.B) {
+	benchmarkRangeRemoteSeries(b, 100_000)
+}
+
+func benchmarkRangeRemoteSeries(b *testing.B, count int) {
+	b.Helper()
+	commonLabels, err := exportedCommonLabels(Config{
 		ServiceName: "svc",
 		InstanceIP:  "127.0.0.1",
 		CustomLabels: map[string]string{
@@ -197,26 +206,34 @@ func BenchmarkConvertToTimeSeries1000Metrics(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	impl := mgr.(*managerImpl)
-	metrics := make([]Metric, 0, 1000)
-	now := time.Now()
-	for i := 0; i < 1000; i++ {
-		metrics = append(metrics, Metric{
-			Name:  "requests_total",
-			Value: float64(i),
-			Labels: map[string]string{
-				"route":  "/v1/" + strconv.Itoa(i),
-				"status": "200",
-			},
-			MetricType: Counter,
-			Timestamp:  now,
-		})
+	builder, err := newSnapshotBuilder(snapshotBuildConfig{
+		capturedAt:   time.Now(),
+		namespace:    "bench",
+		subsystem:    "test",
+		commonLabels: commonLabels,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	for index := 0; index < count; index++ {
+		if err := builder.AppendScalar("requests_total", Counter, float64(index), []SnapshotLabel{
+			{Name: "route", Value: "/v1/" + strconv.Itoa(index)},
+			{Name: "status", Value: "200"},
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	snapshot, err := builder.Finish()
+	if err != nil {
+		b.Fatal(err)
 	}
 
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_ = impl.convertToTimeSeries(metrics)
+	for range b.N {
+		if err := rangeRemoteSeries(snapshot, func(promwrite.TimeSeries) error { return nil }); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
