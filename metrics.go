@@ -108,6 +108,8 @@ const (
 type managerImpl struct {
 	config            Config
 	exporterConfig    *PrometheusExporterConfig
+	exporter          *exporterServer
+	exporterErrors    *exporterErrorDispatcher
 	snapshotCache     *snapshotCache
 	commonLabels      []SnapshotLabel
 	limiter           *seriesLimiter
@@ -122,6 +124,11 @@ type managerImpl struct {
 	registrationMu    sync.Mutex
 	registrationToken *collectorRegistrationToken
 	stopped           bool
+	lifecycleMu       sync.Mutex
+	started           bool
+	stopping          bool
+	stopOnce          sync.Once
+	lastExporterErr   *exporterError // guarded by lifecycleMu
 
 	// DNS functionality
 	targetHost  string
@@ -212,6 +219,7 @@ func NewManager(config Config) (Manager, error) {
 		registrationToken: &collectorRegistrationToken{limited: exporterConfig != nil},
 	}
 	if exporterConfig != nil {
+		mgr.exporterErrors = newExporterErrorDispatcher(config.ErrorHandler)
 		mgr.limiter = &seriesLimiter{
 			namespace:     config.Namespace,
 			subsystem:     config.Subsystem,
@@ -224,8 +232,16 @@ func NewManager(config Config) (Manager, error) {
 			now:           time.Now,
 		}
 		mgr.snapshotCache = newSnapshotCache(exporterConfig.SnapshotCacheTTL, func(ctx context.Context) (*snapshot, error) {
-			return mgr.buildSnapshot(ctx)
+			built, err := mgr.buildSnapshot(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if err := encodeExposition(built, exporterConfig.MaxSnapshotBytes); err != nil {
+				return nil, err
+			}
+			return built, nil
 		})
+		mgr.snapshotCache.onBuildError = mgr.reportExporterSnapshotError
 	}
 	mgr.client = mgr.newRemoteWriteClient()
 	return mgr, nil
@@ -317,41 +333,58 @@ func (m *managerImpl) cleanupExpiringCollectors() {
 
 // Start implements Manager interface
 func (m *managerImpl) Start() error {
-	if m.client == nil && m.config.RemoteWriteURL != "" {
-		m.setClient(m.newRemoteWriteClient())
+	m.lifecycleMu.Lock()
+	if m.stopping {
+		m.lifecycleMu.Unlock()
+		return ErrManagerStopped
 	}
-
-	if m.client == nil {
-		if m.config.Logger != nil {
-			m.config.Logger.Warn("Starting metrics manager without remote write URL")
-		}
+	if m.started {
+		m.lifecycleMu.Unlock()
 		return nil
 	}
 
-	// Periodic write loop
-	m.wg.Add(1)
-	go func() {
-		defer m.wg.Done()
-		interval := m.config.RemoteWriteInterval
-		if interval <= 0 {
-			interval = 15 * time.Second
-		}
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
+	if m.getClient() == nil && m.config.RemoteWriteURL != "" {
+		m.setClient(m.newRemoteWriteClient())
+	}
 
-		for {
-			select {
-			case <-ticker.C:
-				if err := m.writeMetrics(); err != nil {
-					if m.config.Logger != nil {
-						m.config.Logger.Error("Failed to write metrics", zap.Error(err))
-					}
-				}
-			case <-m.ctx.Done():
-				return
-			}
+	if m.exporterConfig != nil {
+		if err := m.startExporter(); err != nil {
+			m.reportExporterLifecycleError(err)
+			m.lifecycleMu.Unlock()
+			return err
 		}
-	}()
+	}
+
+	if m.getClient() == nil {
+		if m.config.Logger != nil {
+			m.config.Logger.Warn("Starting metrics manager without remote write URL")
+		}
+	} else {
+		// Periodic write loop
+		m.wg.Add(1)
+		go func() {
+			defer m.wg.Done()
+			interval := m.config.RemoteWriteInterval
+			if interval <= 0 {
+				interval = 15 * time.Second
+			}
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+
+			for {
+				select {
+				case <-ticker.C:
+					if err := m.writeMetrics(); err != nil {
+						if m.config.Logger != nil {
+							m.config.Logger.Error("Failed to write metrics", zap.Error(err))
+						}
+					}
+				case <-m.ctx.Done():
+					return
+				}
+			}
+		}()
+	}
 
 	// DNS refresh loop
 	if m.dnsCfg.enabled && m.targetHost != "" && net.ParseIP(m.targetHost) == nil {
@@ -371,17 +404,24 @@ func (m *managerImpl) Start() error {
 		}()
 	}
 
+	m.started = true
+	m.lifecycleMu.Unlock()
 	return nil
 }
 
 // Stop implements Manager interface
 func (m *managerImpl) Stop() {
-	m.cancel()
-	if m.snapshotCache != nil {
-		m.snapshotCache.Close()
-	}
-	m.wg.Wait()
-	m.detachRegisteredCollectors()
+	m.stopOnce.Do(func() {
+		m.lifecycleMu.Lock()
+		m.stopping = true
+		m.lifecycleMu.Unlock()
+
+		m.stopExporter()
+		m.cancel()
+		m.wg.Wait()
+		m.exporterErrors.Stop()
+		m.detachRegisteredCollectors()
+	})
 }
 
 func (m *managerImpl) detachRegisteredCollectors() {

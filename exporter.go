@@ -1,0 +1,409 @@
+package monitor
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"go.uber.org/zap"
+)
+
+const prometheusContentType = "text/plain; version=0.0.4; charset=utf-8"
+
+type exporterServer struct {
+	config    PrometheusExporterConfig
+	server    *http.Server
+	listener  net.Listener
+	cache     *snapshotCache
+	semaphore chan struct{}
+
+	listening atomic.Bool
+	inFlight  atomic.Int64
+	lastErr   atomic.Pointer[exporterError]
+
+	beforeWrite atomic.Pointer[exporterBeforeWrite]
+	onError     func(error)
+	failureOnce sync.Once
+}
+
+type exporterError struct {
+	message string
+	at      time.Time
+}
+
+type exporterBeforeWrite struct {
+	fn func()
+}
+
+func (e *exporterServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != e.config.Path {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	select {
+	case e.semaphore <- struct{}{}:
+		defer func() { <-e.semaphore }()
+	default:
+		http.Error(w, "too many concurrent scrapes", http.StatusServiceUnavailable)
+		return
+	}
+	e.inFlight.Add(1)
+	defer e.inFlight.Add(-1)
+
+	useGzip := acceptsGzip(r.Header)
+	payload, release, err := e.cache.AcquirePayload(r.Context(), useGzip)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, ErrSnapshotLimit) || errors.Is(err, ErrRetiredPayloadBusy) {
+			status = http.StatusServiceUnavailable
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	defer release()
+
+	w.Header().Set("Content-Type", prometheusContentType)
+	w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+	w.Header().Set("Vary", "Accept-Encoding")
+	if useGzip {
+		w.Header().Set("Content-Encoding", "gzip")
+	}
+	if r.Method == http.MethodHead {
+		return
+	}
+	if hook := e.beforeWrite.Load(); hook != nil && hook.fn != nil {
+		hook.fn()
+	}
+	_, _ = w.Write(payload)
+}
+
+func (e *exporterServer) URL() string {
+	return "http://" + e.listener.Addr().String() + e.config.Path
+}
+
+func (e *exporterServer) setBeforeWrite(fn func()) {
+	if fn == nil {
+		e.beforeWrite.Store(nil)
+		return
+	}
+	e.beforeWrite.Store(&exporterBeforeWrite{fn: fn})
+}
+
+func (e *exporterServer) rememberFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	recorded := false
+	e.failureOnce.Do(func() {
+		e.listening.Store(false)
+		e.lastErr.Store(&exporterError{message: err.Error(), at: time.Now()})
+		recorded = true
+	})
+	return recorded
+}
+
+func safeErrorHandler(handler func(error), err error) {
+	if handler == nil || err == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	handler(err)
+}
+
+type exporterErrorDispatcher struct {
+	handler func(error)
+	wake    chan struct{}
+
+	mu               sync.Mutex
+	pendingLifecycle error
+	pendingSnapshot  error
+	closing          bool
+}
+
+func newExporterErrorDispatcher(handler func(error)) *exporterErrorDispatcher {
+	if handler == nil {
+		return nil
+	}
+	dispatcher := &exporterErrorDispatcher{
+		handler: handler,
+		wake:    make(chan struct{}, 1),
+	}
+	go dispatcher.run()
+	return dispatcher
+}
+
+func (d *exporterErrorDispatcher) run() {
+	for {
+		<-d.wake
+		for {
+			d.mu.Lock()
+			var err error
+			if d.pendingLifecycle != nil {
+				err = d.pendingLifecycle
+				d.pendingLifecycle = nil
+			} else if d.pendingSnapshot != nil {
+				err = d.pendingSnapshot
+				d.pendingSnapshot = nil
+			} else if d.closing {
+				d.handler = nil
+				d.mu.Unlock()
+				return
+			}
+			d.mu.Unlock()
+			if err == nil {
+				break
+			}
+			safeErrorHandler(d.handler, err)
+		}
+	}
+}
+
+func (d *exporterErrorDispatcher) Dispatch(err error) {
+	d.DispatchSnapshot(err)
+}
+
+func (d *exporterErrorDispatcher) DispatchSnapshot(err error) {
+	if d == nil || err == nil {
+		return
+	}
+	d.mu.Lock()
+	if !d.closing && d.pendingSnapshot == nil {
+		d.pendingSnapshot = err
+	}
+	d.mu.Unlock()
+	d.signal()
+}
+
+func (d *exporterErrorDispatcher) DispatchLifecycle(err error) {
+	if d == nil || err == nil {
+		return
+	}
+	d.mu.Lock()
+	if !d.closing && d.pendingLifecycle == nil {
+		d.pendingLifecycle = err
+	}
+	d.mu.Unlock()
+	d.signal()
+}
+
+func (d *exporterErrorDispatcher) signal() {
+	select {
+	case d.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (d *exporterErrorDispatcher) Stop() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.closing = true
+	d.mu.Unlock()
+	d.signal()
+}
+
+func acceptsGzip(header http.Header) bool {
+	values := header.Values("Accept-Encoding")
+	var (
+		explicit      bool
+		explicitValue bool
+		wildcard      bool
+	)
+	for _, item := range strings.Split(strings.Join(values, ","), ",") {
+		parts := strings.Split(item, ";")
+		encoding := strings.TrimSpace(parts[0])
+		if encoding == "" {
+			continue
+		}
+		quality := 1.0
+		validQuality := true
+		for _, parameter := range parts[1:] {
+			key, raw, ok := strings.Cut(strings.TrimSpace(parameter), "=")
+			if !ok || !strings.EqualFold(strings.TrimSpace(key), "q") {
+				continue
+			}
+			parsed, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+			if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed < 0 || parsed > 1 {
+				validQuality = false
+				quality = 0
+				continue
+			}
+			quality = parsed
+		}
+		acceptable := validQuality && quality > 0
+		if strings.EqualFold(encoding, "gzip") {
+			explicit = true
+			explicitValue = acceptable
+			continue
+		}
+		if encoding == "*" {
+			wildcard = acceptable
+		}
+	}
+	if explicit {
+		return explicitValue
+	}
+	return wildcard
+}
+
+func (m *managerImpl) startExporter() error {
+	listener, err := net.Listen("tcp", m.exporterConfig.ListenAddress)
+	if err != nil {
+		wrapped := fmt.Errorf("start Prometheus exporter on %q: %w", m.exporterConfig.ListenAddress, err)
+		m.lastExporterErr = &exporterError{message: wrapped.Error(), at: time.Now()}
+		return wrapped
+	}
+	m.lastExporterErr = nil
+
+	exporter := &exporterServer{
+		config:    *m.exporterConfig,
+		listener:  listener,
+		cache:     m.snapshotCache,
+		semaphore: make(chan struct{}, m.exporterConfig.MaxConcurrentScrapes),
+		onError:   m.reportExporterLifecycleError,
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/", exporter)
+	exporter.server = &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: m.exporterConfig.ReadHeaderTimeout,
+		WriteTimeout:      m.exporterConfig.WriteTimeout,
+		IdleTimeout:       m.exporterConfig.IdleTimeout,
+	}
+	m.exporter = exporter
+	exporter.listening.Store(true)
+	m.wg.Add(1)
+	go func() {
+		err := exporter.server.Serve(listener)
+		exporter.listening.Store(false)
+		unexpected := err != nil && !errors.Is(err, http.ErrServerClosed)
+		recorded := unexpected && exporter.rememberFailure(err)
+		if unexpected {
+			if m.config.Logger != nil {
+				m.config.Logger.Error("Prometheus exporter stopped unexpectedly", zap.Error(err))
+			}
+			if recorded {
+				exporter.onError(err)
+			}
+		}
+		m.wg.Done()
+	}()
+	return nil
+}
+
+func (m *managerImpl) reportExporterSnapshotError(err error) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return
+	}
+	m.exporterErrors.DispatchSnapshot(err)
+}
+
+func (m *managerImpl) reportExporterLifecycleError(err error) {
+	if err != nil {
+		m.exporterErrors.DispatchLifecycle(err)
+	}
+}
+
+func (m *managerImpl) exporterHealth() error {
+	if m.exporterConfig == nil {
+		return nil
+	}
+	m.lifecycleMu.Lock()
+	exporter := m.exporter
+	startupErr := m.lastExporterErr
+	m.lifecycleMu.Unlock()
+	if exporter == nil {
+		if startupErr != nil {
+			return fmt.Errorf("Prometheus exporter is not listening: %s", startupErr.message)
+		}
+		return fmt.Errorf("Prometheus exporter is not listening: not started")
+	}
+	if exporter.listening.Load() {
+		return nil
+	}
+	if runtimeErr := exporter.lastErr.Load(); runtimeErr != nil {
+		return fmt.Errorf("Prometheus exporter is not listening: %s", runtimeErr.message)
+	}
+	return fmt.Errorf("Prometheus exporter is not listening")
+}
+
+func (m *managerImpl) addExporterStatus(status map[string]interface{}) {
+	enabled := m.exporterConfig != nil
+	status["exporter_enabled"] = enabled
+	if !enabled {
+		return
+	}
+
+	m.lifecycleMu.Lock()
+	exporter := m.exporter
+	startupErr := m.lastExporterErr
+	m.lifecycleMu.Unlock()
+	status["exporter_listening"] = false
+	status["exporter_address"] = ""
+	status["exporter_path"] = m.exporterConfig.Path
+	status["snapshot_cached"] = false
+	status["stored_series"] = int64(0)
+	status["estimated_store_bytes"] = int64(0)
+	if m.snapshotCache != nil {
+		if current := m.snapshotCache.current.Load(); current != nil {
+			status["snapshot_cached"] = true
+			status["snapshot_age"] = time.Since(current.CapturedAt).String()
+		}
+	}
+	if m.limiter != nil {
+		status["stored_series"] = m.limiter.series.Load()
+		status["estimated_store_bytes"] = m.limiter.bytes.Load()
+	}
+	lastErr := startupErr
+	if exporter != nil {
+		status["exporter_listening"] = exporter.listening.Load()
+		status["exporter_address"] = exporter.listener.Addr().String()
+		if runtimeErr := exporter.lastErr.Load(); runtimeErr != nil {
+			lastErr = runtimeErr
+		}
+	}
+	if lastErr != nil {
+		status["last_exporter_error"] = lastErr.message
+		status["last_exporter_error_time"] = lastErr.at.Format(time.RFC3339Nano)
+	}
+}
+
+func (m *managerImpl) stopExporter() {
+	if exporter := m.exporter; exporter != nil {
+		exporter.listening.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), exporter.config.ShutdownTimeout)
+		shutdownErr := exporter.server.Shutdown(ctx)
+		cancel()
+		if shutdownErr != nil && m.config.Logger != nil {
+			m.config.Logger.Warn("Prometheus exporter graceful shutdown failed", zap.Error(shutdownErr))
+		}
+		if shutdownErr != nil {
+			exporter.onError(fmt.Errorf("shutdown Prometheus exporter: %w", shutdownErr))
+		}
+		if err := exporter.server.Close(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			if m.config.Logger != nil {
+				m.config.Logger.Warn("Prometheus exporter force close failed", zap.Error(err))
+			}
+			exporter.onError(fmt.Errorf("close Prometheus exporter: %w", err))
+		}
+		exporter.beforeWrite.Store(nil)
+	}
+	if m.snapshotCache != nil {
+		m.snapshotCache.Close()
+	}
+}

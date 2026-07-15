@@ -683,6 +683,62 @@ func TestSnapshotCacheFailedThirdPublicationIsCollectibleAndNotCached(t *testing
 	}
 }
 
+func TestSnapshotCacheBlockedErrorHandlerDoesNotRetainRejectedSnapshot(t *testing.T) {
+	callbackStarted := make(chan struct{})
+	releaseCallback := make(chan struct{})
+	dispatcher := newExporterErrorDispatcher(func(err error) {
+		if !errors.Is(err, ErrRetiredPayloadBusy) {
+			t.Errorf("dispatched error = %v, want ErrRetiredPayloadBusy", err)
+		}
+		close(callbackStarted)
+		<-releaseCallback
+	})
+
+	base := time.Unix(100, 0)
+	var weakFailed weakSnapshotStorageRefs
+	cache := newSnapshotCache(time.Hour, func(context.Context) (*snapshot, error) {
+		built, refs := newWeakTrackedSnapshot()
+		weakFailed = refs
+		return built, nil
+	})
+	cache.now = func() time.Time { return base }
+	cache.onBuildError = dispatcher.Dispatch
+
+	first, err := cache.publish(&snapshot{textPayload: []byte("first")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, releaseFirst, err := cache.acquirePayload(first, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := cache.publish(&snapshot{textPayload: []byte("second")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, releaseSecond, err := cache.acquirePayload(second, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cache.now = func() time.Time { return base.Add(time.Hour) }
+	func() {
+		result, err := cache.Get(context.Background(), cachePull)
+		if result != nil || !errors.Is(err, ErrRetiredPayloadBusy) {
+			t.Fatalf("third publication = (%p, %v), want ErrRetiredPayloadBusy", result, err)
+		}
+	}()
+	<-callbackStarted
+	forceTwoGCs()
+	assertWeakSnapshotStorageCleared(t, weakFailed)
+
+	close(releaseCallback)
+	releaseFirst()
+	releaseSecond()
+	cache.Close()
+	dispatcher.Stop()
+}
+
 func TestSnapshotCacheHasNoRetiredHistoryContainer(t *testing.T) {
 	typeOfCache := reflect.TypeFor[snapshotCache]()
 	for i := range typeOfCache.NumField() {
@@ -696,6 +752,25 @@ func TestSnapshotCacheHasNoRetiredHistoryContainer(t *testing.T) {
 		t.Fatalf("new cache retired generations = %d, want 0", cache.retiredGenerations)
 	}
 	cache.Close()
+}
+
+func TestSnapshotCacheReportsBuildErrorAndClearsHookOnClose(t *testing.T) {
+	cache := newSnapshotCache(time.Hour, func(context.Context) (*snapshot, error) {
+		return nil, errors.New("shared failure")
+	})
+	var reports atomic.Int64
+	cache.onBuildError = func(error) { reports.Add(1) }
+
+	if _, err := cache.Get(context.Background(), cachePull); err == nil {
+		t.Fatal("build unexpectedly succeeded")
+	}
+	if got := reports.Load(); got != 1 {
+		t.Fatalf("onBuildError calls = %d, want one", got)
+	}
+	cache.Close()
+	if cache.onBuildError != nil {
+		t.Fatal("Close retained onBuildError owner closure")
+	}
 }
 
 func TestNewManagerAllocatesSnapshotCacheOnlyWhenExporterEnabled(t *testing.T) {

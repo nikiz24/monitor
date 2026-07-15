@@ -64,6 +64,7 @@ type snapshotCache struct {
 	cancel             context.CancelFunc
 	now                func() time.Time
 	onRequest          func(cacheConsumer, cacheResult)
+	onBuildError       func(error)
 	buildGate          sync.RWMutex
 	builds             sync.WaitGroup
 	closed             bool // guarded by buildGate
@@ -111,16 +112,28 @@ func (c *snapshotCache) Get(ctx context.Context, consumer cacheConsumer) (*cache
 			return current, nil
 		}
 		c.builds.Add(1)
+		onBuildError := c.onBuildError
 		c.buildGate.RUnlock()
 		defer c.builds.Done()
 
 		built, err := c.build(c.ctx)
 		if err != nil {
+			if onBuildError != nil {
+				onBuildError(err)
+			}
 			return nil, err
 		}
 		published, err := c.publish(built)
 		if errors.Is(err, ErrRetiredPayloadBusy) {
-			return nil, &snapshotPublishError{snapshot: built, cause: err}
+			publishErr := &snapshotPublishError{snapshot: built, cause: err}
+			if onBuildError != nil {
+				// Never hand the rejected snapshot to an asynchronous reporter.
+				onBuildError(publishErr.cause)
+			}
+			return nil, publishErr
+		}
+		if err != nil && onBuildError != nil {
+			onBuildError(err)
 		}
 		return published, err
 	})
@@ -266,6 +279,7 @@ func (c *snapshotCache) Close() {
 	c.buildGate.Lock()
 	c.build = nil
 	c.onRequest = nil
+	c.onBuildError = nil
 	c.now = time.Now
 	c.buildGate.Unlock()
 }

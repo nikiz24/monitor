@@ -245,8 +245,14 @@ func Shutdown() {
 
 // HealthCheck performs a health check on the monitoring system
 func HealthCheck() error {
-	if getGlobalManager() == nil {
+	manager := getGlobalManager()
+	if manager == nil {
 		return fmt.Errorf("monitor system not initialized")
+	}
+	if impl, ok := manager.(*managerImpl); ok {
+		if err := impl.exporterHealth(); err != nil {
+			return err
+		}
 	}
 
 	// Try to get a simple metric to verify the system is working
@@ -279,7 +285,7 @@ func RefreshConnection() error {
 
 // GetStatus returns the current status of the monitoring system
 func GetStatus() map[string]interface{} {
-	status := make(map[string]interface{})
+	status := map[string]interface{}{"exporter_enabled": false}
 
 	manager := getGlobalManager()
 	if manager == nil {
@@ -293,6 +299,9 @@ func GetStatus() map[string]interface{} {
 	status["counters_available"] = counters != nil
 	status["histograms_available"] = getGlobalHistograms() != nil
 	status["labeled_counters_available"] = getGlobalLabeledCounters() != nil
+	if impl, ok := manager.(*managerImpl); ok {
+		impl.addExporterStatus(status)
+	}
 
 	// Get some basic metrics for health check
 	if counters != nil {
