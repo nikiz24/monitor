@@ -843,7 +843,7 @@ func (b *snapshotBuilder) prepareFamily(name string, metricType MetricType) (pre
 		}
 		return preparedFamily{id: familyID, name: family.name, metricType: family.metricType}, nil
 	}
-	if len(b.families) == math.MaxUint32 {
+	if uint64(len(b.families)) == uint64(math.MaxUint32) {
 		return preparedFamily{}, ErrSnapshotLimit
 	}
 	qualifiedNameBytes, ok := addEstimate(int64(len(b.namespace)), int64(len(b.subsystem)))
@@ -870,7 +870,7 @@ func (b *snapshotBuilder) prepareFamily(name string, metricType MetricType) (pre
 }
 
 func (b *snapshotBuilder) prepareCharge(family preparedFamily, labelCount int, labelBytes, dtoBytes int64) (int64, error) {
-	if uint64(len(b.labels))+uint64(labelCount) > math.MaxUint32 || len(b.samples) == math.MaxUint32 {
+	if uint64(len(b.labels))+uint64(labelCount) > uint64(math.MaxUint32) || uint64(len(b.samples)) == uint64(math.MaxUint32) {
 		return 0, ErrSnapshotLimit
 	}
 	charge, ok := addEstimate(snapshotSampleEstimate, dtoBytes)
