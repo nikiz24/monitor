@@ -241,6 +241,10 @@ time, so a 100K snapshot does not become one 100K protocol object graph. Batches
 are sent sequentially. Delivery is best effort and may be partial: accepted
 batches cannot be rolled back if a later batch fails, and the next interval
 attempts a fresh complete snapshot. There is no WAL or unbounded retry queue.
+`ForceWrite` uses the same non-blocking single-flight gate as the periodic
+writer. If a write is already active, another call returns
+`ErrRemoteWriteBusy` immediately, before snapshot cache lookup, snapshot build,
+or network request work begins.
 
 ## Status, health, and error callbacks
 

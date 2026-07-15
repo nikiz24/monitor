@@ -11,6 +11,9 @@ import (
 	"github.com/eryajf/promwrite"
 )
 
+// ErrRemoteWriteBusy reports that another Remote Write attempt is active.
+var ErrRemoteWriteBusy = errors.New("remote write already in progress")
+
 type remoteWritePartialError struct {
 	Accepted    int
 	Total       int

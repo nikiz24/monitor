@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/eryajf/promwrite"
@@ -117,6 +118,7 @@ type managerImpl struct {
 	collectors        []Collector
 	client            *promwrite.Client
 	clientMu          sync.RWMutex
+	remoteWriteBusy   atomic.Bool
 	ctx               context.Context
 	cancel            context.CancelFunc
 	wg                sync.WaitGroup
@@ -553,14 +555,20 @@ func (m *managerImpl) buildSnapshotWithProfile(ctx context.Context, legacyRemote
 
 // writeMetrics sends collected metrics to remote write endpoint
 func (m *managerImpl) writeMetrics() error {
+	if !m.remoteWriteBusy.CompareAndSwap(false, true) {
+		return ErrRemoteWriteBusy
+	}
+	defer m.remoteWriteBusy.Store(false)
+
 	if m.getClient() == nil {
 		return fmt.Errorf("no remote write client configured")
 	}
 
 	var current *snapshot
 	if m.snapshotCache != nil {
-		cached, err := m.snapshotCache.Get(m.ctx, cachePush)
+		cached, release, err := m.snapshotCache.AcquireSnapshot(m.ctx, cachePush)
 		if err == nil {
+			defer release()
 			current = cached.snapshot
 		} else {
 			var publishErr *snapshotPublishError

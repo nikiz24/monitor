@@ -294,6 +294,8 @@ func GetStatus() map[string]interface{} {
 
 // ForceWrite immediately writes all current metrics to the remote endpoint
 // This is useful for health checks and testing
+// Concurrent calls return ErrRemoteWriteBusy without starting snapshot or
+// network work.
 func ForceWrite() error {
 	manager := getGlobalManager()
 	if manager == nil {

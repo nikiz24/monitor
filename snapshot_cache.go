@@ -47,8 +47,9 @@ type cachedSnapshot struct {
 }
 
 type snapshotLease struct {
-	activePayloads atomic.Int32
-	retired        bool // guarded by the owning snapshotCache.mu
+	activePayloads  atomic.Int32
+	activeSnapshots atomic.Int32
+	retired         bool // guarded by the owning snapshotCache.mu
 }
 
 type snapshotCache struct {
@@ -225,7 +226,7 @@ func (c *snapshotCache) publish(built *snapshot) (*cachedSnapshot, error) {
 
 func (c *snapshotCache) publicationBusyLocked() bool {
 	retained := c.retiredGenerations
-	if current := c.current.Load(); current != nil && current.snapshotLease.activePayloads.Load() > 0 {
+	if current := c.current.Load(); current != nil && current.snapshotLease.active() {
 		retained++
 	}
 	return retained+1 > 2
@@ -249,11 +250,42 @@ func (c *snapshotCache) expire(generation uint64) {
 }
 
 func (c *snapshotCache) retireLocked(lease *snapshotLease) {
-	if lease.activePayloads.Load() == 0 || lease.retired {
+	if !lease.active() || lease.retired {
 		return
 	}
 	lease.retired = true
 	c.retiredGenerations++
+}
+
+func (l *snapshotLease) active() bool {
+	return l.activePayloads.Load() > 0 || l.activeSnapshots.Load() > 0
+}
+
+func (c *snapshotCache) AcquireSnapshot(ctx context.Context, consumer cacheConsumer) (*cachedSnapshot, func(), error) {
+	var lastErr error
+	for range 2 {
+		entry, err := c.Get(ctx, consumer)
+		if err != nil {
+			return nil, nil, err
+		}
+		release, err := c.acquireSnapshot(entry)
+		if err == nil {
+			return entry, release, nil
+		}
+		lastErr = err
+	}
+	return nil, nil, lastErr
+}
+
+func (c *snapshotCache) acquireSnapshot(entry *cachedSnapshot) (func(), error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry == nil || c.current.Load() != entry || !c.now().Before(entry.expiresAt) {
+		return nil, errSnapshotUnavailable
+	}
+	lease := entry.snapshotLease
+	lease.activeSnapshots.Add(1)
+	return c.releaseLease(lease, &lease.activeSnapshots), nil
 }
 
 func (c *snapshotCache) AcquirePayload(ctx context.Context, gzip bool) ([]byte, func(), error) {
@@ -284,21 +316,26 @@ func (c *snapshotCache) acquirePayload(entry *cachedSnapshot, gzip bool) ([]byte
 	if gzip {
 		payload = entry.gzipPayload
 	}
+	release := c.releaseLease(lease, &lease.activePayloads)
+	return payload, release, nil
+}
+
+func (c *snapshotCache) releaseLease(lease *snapshotLease, active *atomic.Int32) func() {
 	var once sync.Once
-	release := func() {
+	return func() {
 		once.Do(func() {
-			if lease.activePayloads.Add(-1) != 0 {
+			active.Add(-1)
+			if lease.active() {
 				return
 			}
 			c.mu.Lock()
-			if lease.retired {
+			if !lease.active() && lease.retired {
 				lease.retired = false
 				c.retiredGenerations--
 			}
 			c.mu.Unlock()
 		})
 	}
-	return payload, release, nil
 }
 
 func (c *snapshotCache) Close() {
