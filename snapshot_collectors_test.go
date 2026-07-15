@@ -4,7 +4,10 @@ import (
 	"errors"
 	"math"
 	"reflect"
+	"runtime"
+	"runtime/debug"
 	"sort"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -133,10 +136,12 @@ func TestCounterAndSystemCollectorsImplementSnapshotCollector(t *testing.T) {
 }
 
 type recordingSnapshotAppender struct {
-	publicCalls int
-	pairCalls   int
-	labels      [][]SnapshotLabel
-	labelPairs  [][]string
+	publicCalls  int
+	pairCalls    int
+	reserveCalls int
+	capacityHint snapshotCapacityHint
+	labels       [][]SnapshotLabel
+	labelPairs   [][]string
 }
 
 func (a *recordingSnapshotAppender) AppendScalar(_ string, _ MetricType, _ float64, labels []SnapshotLabel) error {
@@ -152,6 +157,12 @@ func (*recordingSnapshotAppender) AppendHistogram(string, *dto.Histogram, []Snap
 func (a *recordingSnapshotAppender) appendScalarPairs(_ string, _ MetricType, _ float64, pairs []string) error {
 	a.pairCalls++
 	a.labelPairs = append(a.labelPairs, append([]string(nil), pairs...))
+	return nil
+}
+
+func (a *recordingSnapshotAppender) reserveSnapshotCapacity(hint snapshotCapacityHint) error {
+	a.reserveCalls++
+	a.capacityHint = hint
 	return nil
 }
 
@@ -198,6 +209,55 @@ func TestLabeledCounterCollectToUsesPairFastPathAndPublicFallback(t *testing.T) 
 	}
 }
 
+func TestBuiltInCollectorsProvidePrivateCapacityHints(t *testing.T) {
+	t.Run("counter", func(t *testing.T) {
+		collector := NewCounterCollector("counter", nil)
+		collector.Inc("requests_total")
+		collector.Set("workers", 2)
+		appender := &recordingSnapshotAppender{}
+		if err := collector.CollectTo(appender); err != nil {
+			t.Fatal(err)
+		}
+		want := snapshotCapacityHint{sampleCount: 2}
+		if appender.reserveCalls != 1 || appender.capacityHint != want {
+			t.Fatalf("counter capacity hint = %#v in %d calls, want %#v once", appender.capacityHint, appender.reserveCalls, want)
+		}
+	})
+
+	t.Run("labeled", func(t *testing.T) {
+		collector := NewLabeledCounterCollector("labeled", nil)
+		collector.SetTTL(0)
+		collector.Inc("requests_total", "method", "GET", "status", "200")
+		collector.Inc("requests_total", "method", "POST", "status", "500")
+		appender := &recordingSnapshotAppender{}
+		if err := collector.CollectTo(appender); err != nil {
+			t.Fatal(err)
+		}
+		want := snapshotCapacityHint{
+			sampleCount:         2,
+			labelCount:          4,
+			labelDataBytes:      37,
+			maxSampleLabels:     2,
+			maxSampleLabelBytes: 19,
+		}
+		if appender.reserveCalls != 1 || appender.capacityHint != want {
+			t.Fatalf("labeled capacity hint = %#v in %d calls, want %#v once", appender.capacityHint, appender.reserveCalls, want)
+		}
+	})
+
+	t.Run("system", func(t *testing.T) {
+		collector := NewSystemMetricsCollector(nil)
+		appender := &recordingSnapshotAppender{}
+		if err := collector.CollectTo(appender); err != nil {
+			t.Fatal(err)
+		}
+		want := snapshotCapacityHint{sampleCount: 10}
+		if appender.reserveCalls != 1 || appender.capacityHint != want {
+			t.Fatalf("system capacity hint = %#v in %d calls, want %#v once", appender.capacityHint, appender.reserveCalls, want)
+		}
+	})
+}
+
 type allocationPairAppender struct {
 	calls int
 }
@@ -238,6 +298,107 @@ func TestLabeledCounterCollectToPairPathAvoidsPerSeriesAllocations(t *testing.T)
 	}
 }
 
+func TestLabeledCounterColdSnapshot100000AllocationBudget(t *testing.T) {
+	const series = 100_000
+	collector := newTask5LabeledCounterCollector(series)
+	var result *snapshot
+	allocs := testing.AllocsPerRun(1, func() {
+		var err error
+		result, err = buildTask5LabeledCounterSnapshot(collector)
+		if err != nil {
+			panic(err)
+		}
+	})
+	if allocs > 1_024 {
+		t.Fatalf("100K cold snapshot allocated %.0f objects, want at most 1024 without per-series transients", allocs)
+	}
+
+	result = nil
+	runtime.GC()
+	previousGCPercent := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(previousGCPercent)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	var err error
+	result, err = buildTask5LabeledCounterSnapshot(collector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&after)
+	allocated := after.TotalAlloc - before.TotalAlloc
+	if allocated > 64<<20 {
+		t.Fatalf("100K cold snapshot allocated %d bytes, want at most %d", allocated, uint64(64<<20))
+	}
+	heapGrowth := after.HeapAlloc - before.HeapAlloc
+	if heapGrowth > 64<<20 {
+		t.Fatalf("100K cold snapshot retained %d additional heap bytes, want at most %d", heapGrowth, uint64(64<<20))
+	}
+	t.Logf("100K cold snapshot: %.0f allocations, %d allocated bytes, %d retained heap bytes", allocs, allocated, heapGrowth)
+	runtime.KeepAlive(result)
+}
+
+func TestLabeledCounterSnapshotStringsSurviveSeriesDeletionAndGC(t *testing.T) {
+	const series = 1_000
+	collector := newTask5LabeledCounterCollector(series)
+	result, err := buildTask5LabeledCounterSnapshot(collector)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	target := series / 2
+	targetRoute := "/v1/resources/" + strconv.Itoa(target)
+	collector.Delete(
+		"requests_total",
+		"method", []string{"GET", "POST"}[target%2],
+		"route", targetRoute,
+		"status", []string{"200", "404", "500"}[target%3],
+	)
+	collector = nil
+	runtime.GC()
+
+	found := false
+	for _, label := range result.Labels {
+		if label.Name == "route" && label.Value == targetRoute {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("snapshot lost deleted series label %q after GC", targetRoute)
+	}
+	runtime.KeepAlive(result)
+}
+
+func newTask5LabeledCounterCollector(series int) *LabeledCounterCollector {
+	collector := NewLabeledCounterCollector("bench", nil)
+	collector.SetTTL(0)
+	for i := 0; i < series; i++ {
+		collector.Inc(
+			"requests_total",
+			"method", []string{"GET", "POST"}[i%2],
+			"route", "/v1/resources/"+strconv.Itoa(i),
+			"status", []string{"200", "404", "500"}[i%3],
+		)
+	}
+	return collector
+}
+
+func buildTask5LabeledCounterSnapshot(collector *LabeledCounterCollector) (*snapshot, error) {
+	builder, err := newSnapshotBuilder(snapshotBuildConfig{
+		capturedAt: time.Unix(1_700_000_000, 0),
+		namespace:  "bench",
+		subsystem:  "snapshot",
+		maxBytes:   128 << 20,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := collector.CollectTo(builder); err != nil {
+		return nil, err
+	}
+	return builder.Finish()
+}
+
 func TestLabeledCounterCollectToPreservesCollisionBucketsAndLabelIdentity(t *testing.T) {
 	collector := NewLabeledCounterCollector("labeled", nil)
 	first := newLabeledCollectorTestEntry("requests_total", 3, Counter, "status", "200", "route", "/a")
@@ -276,6 +437,20 @@ func (a failingSnapshotAppender) appendScalarPairs(string, MetricType, float64, 
 	return a.err
 }
 
+type panickingSnapshotAppender struct{}
+
+func (panickingSnapshotAppender) AppendScalar(string, MetricType, float64, []SnapshotLabel) error {
+	panic("append panic")
+}
+
+func (panickingSnapshotAppender) AppendHistogram(string, *dto.Histogram, []SnapshotLabel) error {
+	panic("append panic")
+}
+
+func (panickingSnapshotAppender) appendScalarPairs(string, MetricType, float64, []string) error {
+	panic("append panic")
+}
+
 func TestCounterCollectToAppendErrorReleasesReadLock(t *testing.T) {
 	collector := NewCounterCollector("counter", nil)
 	collector.Inc("requests_total")
@@ -283,6 +458,13 @@ func TestCounterCollectToAppendErrorReleasesReadLock(t *testing.T) {
 	if err := collector.CollectTo(failingSnapshotAppender{err: wantErr}); !errors.Is(err, wantErr) {
 		t.Fatalf("CollectTo error = %v, want %v", err, wantErr)
 	}
+	assertCompletes(t, func() { collector.Set("workers", 2) })
+}
+
+func TestCounterCollectToPanicReleasesReadLock(t *testing.T) {
+	collector := NewCounterCollector("counter", nil)
+	collector.Inc("requests_total")
+	assertCollectorPanics(t, func() { _ = collector.CollectTo(panickingSnapshotAppender{}) })
 	assertCompletes(t, func() { collector.Set("workers", 2) })
 }
 
@@ -307,6 +489,38 @@ func TestLabeledCounterCollectToAppendErrorReleasesReadLockAndRunsCleanup(t *tes
 		t.Fatalf("reserved series after failed snapshot cleanup = %d, want 1", got)
 	}
 	assertCompletes(t, func() { collector.SetTTL(time.Minute) })
+}
+
+func TestLabeledCounterCollectToPanicReleasesReadLockWithoutCleanup(t *testing.T) {
+	limiter := newTestSeriesLimiter(10, 1<<20, 10, 1<<10, nil)
+	collector := NewLabeledCounterCollector("labeled", nil)
+	if err := collector.setSeriesLimiter(limiter); err != nil {
+		t.Fatal(err)
+	}
+	collector.SetTTL(0)
+	collector.SetMaxSeries(1)
+	collector.Inc("requests_total", "route", "/old")
+	collector.Inc("requests_total", "route", "/new")
+
+	assertCollectorPanics(t, func() { _ = collector.CollectTo(panickingSnapshotAppender{}) })
+	if got := limiter.series.Load(); got != 2 {
+		t.Fatalf("reserved series after panic = %d, want 2 because cleanup must not run during unwinding", got)
+	}
+	assertCompletes(t, func() { collector.SetTTL(time.Minute) })
+}
+
+func assertCollectorPanics(t *testing.T, fn func()) {
+	t.Helper()
+	panicked := false
+	func() {
+		defer func() {
+			panicked = recover() != nil
+		}()
+		fn()
+	}()
+	if !panicked {
+		t.Fatal("CollectTo did not propagate appender panic")
+	}
 }
 
 func assertCompletes(t *testing.T, fn func()) {

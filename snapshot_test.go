@@ -143,8 +143,8 @@ func TestSnapshotBuilderSortsCanonicalLayout(t *testing.T) {
 	}
 	for _, stored := range b.commonLabels {
 		for _, input := range common {
-			if stored.Name == input.Name && (unsafe.StringData(stored.Name) == unsafe.StringData(input.Name) || unsafe.StringData(stored.Value) == unsafe.StringData(input.Value)) {
-				t.Fatalf("stored common label %q retained caller string backing", stored.Name)
+			if stored.Name == input.Name && (unsafe.StringData(stored.Name) != unsafe.StringData(input.Name) || unsafe.StringData(stored.Value) != unsafe.StringData(input.Value)) {
+				t.Fatalf("stored common label %q cloned immutable string data", stored.Name)
 			}
 		}
 	}
@@ -646,6 +646,227 @@ func TestSnapshotBuilderCopiesInputsAndRejectsUseAfterFinish(t *testing.T) {
 	}
 	if err := b.AppendScalar("late", Gauge, 1, nil); !errors.Is(err, ErrSnapshotFinished) {
 		t.Fatalf("append after Finish error = %v, want ErrSnapshotFinished", err)
+	}
+}
+
+func TestSnapshotBuilderCopiesValidatedStringHeadersWithoutCloning(t *testing.T) {
+	b := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) { config.commonLabels = nil })
+	public := []SnapshotLabel{{Name: strings.Repeat("public_name", 4), Value: strings.Repeat("public_value", 4)}}
+	pairs := []string{strings.Repeat("pair_name", 4), strings.Repeat("pair_value", 4)}
+	if err := b.AppendScalar("public_value", Gauge, 1, public); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.appendScalarPairs("pair_value", Gauge, 2, pairs); err != nil {
+		t.Fatal(err)
+	}
+
+	storedPublic := b.sampleLabels(b.samples[0])[0]
+	storedPair := b.sampleLabels(b.samples[1])[0]
+	if unsafe.StringData(storedPublic.Name) != unsafe.StringData(public[0].Name) ||
+		unsafe.StringData(storedPublic.Value) != unsafe.StringData(public[0].Value) {
+		t.Fatal("public label strings were cloned instead of header-copied")
+	}
+	if unsafe.StringData(storedPair.Name) != unsafe.StringData(pairs[0]) ||
+		unsafe.StringData(storedPair.Value) != unsafe.StringData(pairs[1]) {
+		t.Fatal("pair label strings were cloned instead of header-copied")
+	}
+
+	public[0] = SnapshotLabel{Name: "mutated", Value: "mutated"}
+	pairs[0], pairs[1] = "mutated", "mutated"
+	if storedPublic.Name == "mutated" || storedPublic.Value == "mutated" || storedPair.Name == "mutated" || storedPair.Value == "mutated" {
+		t.Fatal("snapshot retained a caller slice or struct instead of copied string headers")
+	}
+}
+
+func TestLegacySnapshotLabelAdaptersCopyHeadersWithoutCloning(t *testing.T) {
+	name := strings.Repeat("legacy_name", 4)
+	value := strings.Repeat("legacy_value", 4)
+	values := map[string]string{name: value, "le": "1"}
+
+	plain := snapshotLabelsFromMap(map[string]string{name: value})
+	if len(plain) != 1 || unsafe.StringData(plain[0].Name) != unsafe.StringData(name) ||
+		unsafe.StringData(plain[0].Value) != unsafe.StringData(value) {
+		t.Fatalf("plain legacy labels cloned strings: %#v", plain)
+	}
+	histogram, le, hasLE := legacyHistogramLabels(values)
+	if len(histogram) != 1 || le != "1" || !hasLE ||
+		unsafe.StringData(histogram[0].Name) != unsafe.StringData(name) ||
+		unsafe.StringData(histogram[0].Value) != unsafe.StringData(value) {
+		t.Fatalf("histogram legacy labels cloned strings: labels=%#v le=%q hasLE=%v", histogram, le, hasLE)
+	}
+
+	delete(values, name)
+	if histogram[0].Name != name || histogram[0].Value != value {
+		t.Fatal("legacy label adapter retained the caller map instead of copied string headers")
+	}
+}
+
+func TestSortSnapshotLabelsDoesNotAllocate(t *testing.T) {
+	labels := []snapshotLabel{
+		{Name: "status", Value: "500"},
+		{Name: "method", Value: "POST"},
+		{Name: "route", Value: "/v1"},
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		labels[0], labels[2] = labels[2], labels[0]
+		sortSnapshotLabels(labels)
+	})
+	if allocs != 0 {
+		t.Fatalf("sorting one sample's labels allocated %.0f objects, want 0", allocs)
+	}
+}
+
+func TestSnapshotBuilderFinishTransfersSampleAndLabelBacking(t *testing.T) {
+	b := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) { config.commonLabels = nil })
+	if err := b.appendScalarPairs("z_value", Gauge, 2, []string{"route", "/z", "method", "GET"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.appendScalarPairs("a_value", Gauge, 1, []string{"route", "/a", "method", "POST"}); err != nil {
+		t.Fatal(err)
+	}
+	sampleBacking := unsafe.Pointer(unsafe.SliceData(b.samples))
+	labelBacking := unsafe.Pointer(unsafe.SliceData(b.labels))
+
+	result, err := b.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unsafe.Pointer(unsafe.SliceData(result.Samples)) != sampleBacking {
+		t.Fatal("Finish copied the complete sample backing instead of transferring ownership")
+	}
+	if unsafe.Pointer(unsafe.SliceData(result.Labels)) != labelBacking {
+		t.Fatal("Finish copied the complete label backing instead of transferring ownership")
+	}
+	if b.samples != nil || b.labels != nil || b.families != nil || b.familyIDs != nil || b.series != nil ||
+		b.collisionSeries != nil || b.commonNames != nil || b.hashSeries != nil {
+		t.Fatal("finished builder retained snapshot or indexing state")
+	}
+	if got := []string{result.Families[0].Name, result.Families[1].Name}; !reflect.DeepEqual(got, []string{"app_test_a_value", "app_test_z_value"}) {
+		t.Fatalf("canonical families after ownership transfer = %v", got)
+	}
+	for _, family := range result.Families {
+		if family.SampleCount != 1 || family.SampleStart >= uint32(len(result.Samples)) {
+			t.Fatalf("invalid canonical family range after ownership transfer: %#v", family)
+		}
+	}
+}
+
+func TestSnapshotBuilderPrivateCapacityHintRejectsBeforeAllocation(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*snapshotBuildConfig)
+		hint   snapshotCapacityHint
+	}{
+		{
+			name: "negative",
+			hint: snapshotCapacityHint{sampleCount: -1},
+		},
+		{
+			name: "sample arithmetic overflow",
+			hint: snapshotCapacityHint{sampleCount: math.MaxInt},
+		},
+		{
+			name: "label arithmetic overflow",
+			hint: snapshotCapacityHint{sampleCount: 1, labelCount: math.MaxInt, maxSampleLabels: 1},
+		},
+		{
+			name: "structural byte minimum",
+			mutate: func(config *snapshotBuildConfig) {
+				config.commonLabels = nil
+				config.maxBytes = snapshotBaseEstimate + snapshotSampleEstimate - 1
+			},
+			hint: snapshotCapacityHint{sampleCount: 1},
+		},
+		{
+			name: "configured label count",
+			mutate: func(config *snapshotBuildConfig) {
+				config.commonLabels = []SnapshotLabel{{Name: "common", Value: "x"}}
+				config.maxLabels = 2
+			},
+			hint: snapshotCapacityHint{sampleCount: 1, labelCount: 2, maxSampleLabels: 2},
+		},
+		{
+			name: "uint16 label count",
+			mutate: func(config *snapshotBuildConfig) {
+				config.commonLabels = []SnapshotLabel{{Name: "common", Value: "x"}}
+			},
+			hint: snapshotCapacityHint{sampleCount: 1, labelCount: math.MaxUint16, maxSampleLabels: math.MaxUint16},
+		},
+		{
+			name: "configured label bytes",
+			mutate: func(config *snapshotBuildConfig) {
+				config.commonLabels = []SnapshotLabel{{Name: "c", Value: "v"}}
+				config.maxLabelBytes = 4
+			},
+			hint: snapshotCapacityHint{
+				sampleCount:         1,
+				labelCount:          1,
+				labelDataBytes:      3,
+				maxSampleLabels:     1,
+				maxSampleLabelBytes: 3,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) {
+				config.commonLabels = nil
+				if tt.mutate != nil {
+					tt.mutate(config)
+				}
+			})
+			originalSampleCap := cap(b.samples)
+			originalLabelCap := cap(b.labels)
+			originalSeries := b.series
+			var err error
+			allocs := testing.AllocsPerRun(5, func() {
+				err = b.reserveSnapshotCapacity(tt.hint)
+			})
+			if !errors.Is(err, ErrSnapshotLimit) {
+				t.Fatalf("reserve error = %v, want ErrSnapshotLimit", err)
+			}
+			if cap(b.samples) != originalSampleCap || cap(b.labels) != originalLabelCap ||
+				len(b.series) != len(originalSeries) {
+				t.Fatalf("rejected hint allocated capacity: samples=%d labels=%d series=%d", cap(b.samples), cap(b.labels), len(b.series))
+			}
+			if allocs > 2 {
+				t.Fatalf("rejected hint allocated %.0f objects, want no input-sized allocation", allocs)
+			}
+		})
+	}
+}
+
+func TestSnapshotBuilderPrivateCapacityHintReservesWithoutBypassingValidation(t *testing.T) {
+	b := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) {
+		config.commonLabels = nil
+		config.maxBytes = 1 << 20
+	})
+	hint := snapshotCapacityHint{
+		sampleCount:         100,
+		labelCount:          300,
+		labelDataBytes:      1_000,
+		maxSampleLabels:     3,
+		maxSampleLabelBytes: 32,
+	}
+	if err := b.reserveSnapshotCapacity(hint); err != nil {
+		t.Fatal(err)
+	}
+	if cap(b.samples) < hint.sampleCount || cap(b.labels) < hint.labelCount {
+		t.Fatalf("reserved capacities = samples %d labels %d, want at least %d and %d", cap(b.samples), cap(b.labels), hint.sampleCount, hint.labelCount)
+	}
+	if err := b.AppendScalar("bad-name", Gauge, 1, nil); !errors.Is(err, ErrInvalidMetricName) {
+		t.Fatalf("reserved invalid-name error = %v", err)
+	}
+	if err := b.AppendScalar("value", Gauge, 1, []SnapshotLabel{{Name: "bad-name", Value: "x"}}); !errors.Is(err, ErrInvalidLabels) {
+		t.Fatalf("reserved invalid-label error = %v", err)
+	}
+	labels := []SnapshotLabel{{Name: "route", Value: "/v1"}}
+	if err := b.AppendScalar("value", Gauge, 1, labels); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.AppendScalar("value", Gauge, 2, labels); !errors.Is(err, ErrDuplicateSeries) {
+		t.Fatalf("reserved duplicate error = %v", err)
 	}
 }
 

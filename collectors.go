@@ -294,15 +294,22 @@ func (c *CounterCollector) Collect() []Metric {
 
 // CollectTo appends counter metrics directly to a snapshot.
 func (c *CounterCollector) CollectTo(app SnapshotAppender) error {
-	c.mutex.RLock()
-	for name, counter := range c.counters {
-		if err := app.AppendScalar(name, c.types[name], float64(counter.value.Load()), nil); err != nil {
-			c.mutex.RUnlock()
-			return err
+	capacityAppender, reserveCapacity := app.(snapshotCapacityAppender)
+	return func() error {
+		c.mutex.RLock()
+		defer c.mutex.RUnlock()
+		if reserveCapacity {
+			if err := capacityAppender.reserveSnapshotCapacity(snapshotCapacityHint{sampleCount: len(c.counters)}); err != nil {
+				return err
+			}
 		}
-	}
-	c.mutex.RUnlock()
-	return nil
+		for name, counter := range c.counters {
+			if err := app.AppendScalar(name, c.types[name], float64(counter.value.Load()), nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	}()
 }
 
 // LabeledCounterCollector provides labeled counter metrics
@@ -674,37 +681,79 @@ func (c *LabeledCounterCollector) Collect() []Metric {
 // after an append error, matching the timing of a completed legacy collection.
 func (c *LabeledCounterCollector) CollectTo(app SnapshotAppender) error {
 	pairAppender, usePairs := app.(snapshotPairAppender)
-	c.mutex.RLock()
-	now := time.Now()
-	valueCount := c.valueCountLocked()
-	var appendErr error
-
-collection:
-	for _, entries := range c.values {
-		for _, bucket := range entries {
-			for _, valueEntry := range bucket {
-				value := valueEntry.getValue()
-				metricType := MetricType(valueEntry.metricType.Load())
-				if usePairs {
-					appendErr = pairAppender.appendScalarPairs(valueEntry.metricName, metricType, value, valueEntry.labelPairs)
-				} else {
-					labels := make([]SnapshotLabel, len(valueEntry.labelPairs)/2)
-					for i := range labels {
-						labels[i] = SnapshotLabel{
-							Name:  valueEntry.labelPairs[i*2],
-							Value: valueEntry.labelPairs[i*2+1],
+	capacityAppender, reserveCapacity := app.(snapshotCapacityAppender)
+	var now time.Time
+	var valueCount int
+	appendErr := func() error {
+		c.mutex.RLock()
+		defer c.mutex.RUnlock()
+		now = time.Now()
+		valueCount = c.valueCountLocked()
+		if reserveCapacity {
+			hint := snapshotCapacityHint{sampleCount: valueCount}
+			for _, entries := range c.values {
+				for _, bucket := range entries {
+					for _, valueEntry := range bucket {
+						labelCount := len(valueEntry.labelPairs) / 2
+						if labelCount > math.MaxInt-hint.labelCount {
+							return ErrSnapshotLimit
+						}
+						hint.labelCount += labelCount
+						if labelCount > hint.maxSampleLabels {
+							hint.maxSampleLabels = labelCount
+						}
+						seriesLabelBytes := int64(0)
+						for _, part := range valueEntry.labelPairs {
+							var ok bool
+							seriesLabelBytes, ok = addEstimate(seriesLabelBytes, int64(len(part)))
+							if !ok {
+								return ErrSnapshotLimit
+							}
+						}
+						var ok bool
+						hint.labelDataBytes, ok = addEstimate(hint.labelDataBytes, seriesLabelBytes)
+						if !ok {
+							return ErrSnapshotLimit
+						}
+						if seriesLabelBytes > hint.maxSampleLabelBytes {
+							hint.maxSampleLabelBytes = seriesLabelBytes
 						}
 					}
-					appendErr = app.AppendScalar(valueEntry.metricName, metricType, value, labels)
-					labels = nil
 				}
-				if appendErr != nil {
-					break collection
+			}
+			if err := capacityAppender.reserveSnapshotCapacity(hint); err != nil {
+				return err
+			}
+		}
+
+		for _, entries := range c.values {
+			for _, bucket := range entries {
+				for _, valueEntry := range bucket {
+					value := valueEntry.getValue()
+					metricType := MetricType(valueEntry.metricType.Load())
+					if usePairs {
+						if err := pairAppender.appendScalarPairs(valueEntry.metricName, metricType, value, valueEntry.labelPairs); err != nil {
+							return err
+						}
+					} else {
+						labels := make([]SnapshotLabel, len(valueEntry.labelPairs)/2)
+						for i := range labels {
+							labels[i] = SnapshotLabel{
+								Name:  valueEntry.labelPairs[i*2],
+								Value: valueEntry.labelPairs[i*2+1],
+							}
+						}
+						err := app.AppendScalar(valueEntry.metricName, metricType, value, labels)
+						labels = nil
+						if err != nil {
+							return err
+						}
+					}
 				}
 			}
 		}
-	}
-	c.mutex.RUnlock()
+		return nil
+	}()
 	c.maybeCleanup(now, valueCount)
 	return appendErr
 }

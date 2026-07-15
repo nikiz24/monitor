@@ -44,36 +44,33 @@ func BenchmarkLabeledCounterCollect1000Series(b *testing.B) {
 	}
 }
 
-func BenchmarkLabeledCounterCollectTo100000Series(b *testing.B) {
-	collector := NewLabeledCounterCollector("bench", nil)
-	collector.SetTTL(0)
-	for i := 0; i < 100_000; i++ {
-		collector.Inc(
-			"requests_total",
-			"method", []string{"GET", "POST"}[i%2],
-			"route", "/v1/resources/"+strconv.Itoa(i),
-			"status", []string{"200", "404", "500"}[i%3],
-		)
-	}
+func BenchmarkLabeledCounterColdSnapshot100000Series(b *testing.B) {
+	collector := newTask5LabeledCounterCollector(100_000)
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		builder, err := newSnapshotBuilder(snapshotBuildConfig{
-			capturedAt: time.Unix(1_700_000_000, 0),
-			namespace:  "bench",
-			subsystem:  "snapshot",
-			maxBytes:   128 << 20,
-		})
+		var err error
+		benchmarkLabeledSnapshotSink, err = buildTask5LabeledCounterSnapshot(collector)
 		if err != nil {
 			b.Fatal(err)
 		}
-		if err := collector.CollectTo(builder); err != nil {
+	}
+}
+
+func BenchmarkLabeledCounterCollectToDiscard100000Series(b *testing.B) {
+	collector := newTask5LabeledCounterCollector(100_000)
+	appender := &allocationPairAppender{}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		appender.calls = 0
+		if err := collector.CollectTo(appender); err != nil {
 			b.Fatal(err)
 		}
-		benchmarkLabeledSnapshotSink, err = builder.Finish()
-		if err != nil {
-			b.Fatal(err)
+		if appender.calls != 100_000 {
+			b.Fatalf("appended %d samples, want 100000", appender.calls)
 		}
 	}
 }

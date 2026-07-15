@@ -80,6 +80,12 @@ func (s *SystemMetricsCollector) collectTo(appendSample systemSampleAppender) er
 
 // CollectTo appends system metrics directly to a snapshot.
 func (s *SystemMetricsCollector) CollectTo(app SnapshotAppender) error {
+	if capacityAppender, ok := app.(snapshotCapacityAppender); ok {
+		// RSS and FD samples are optional; reserve only the unconditional lower bound.
+		if err := capacityAppender.reserveSnapshotCapacity(snapshotCapacityHint{sampleCount: 10}); err != nil {
+			return err
+		}
+	}
 	return s.collectTo(func(name string, value float64, metricType MetricType) error {
 		return app.AppendScalar(name, metricType, value, nil)
 	})

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,6 +27,7 @@ var (
 type snapshotLabel = SnapshotLabel
 
 type snapshotSample struct {
+	familyID   uint32
 	Value      float64
 	LabelStart uint32
 	LabelCount uint16
@@ -77,13 +79,21 @@ type snapshotPairAppender interface {
 	appendScalarPairs(name string, metricType MetricType, value float64, labelPairs []string) error
 }
 
-type builderSample struct {
-	familyID   uint32
-	value      float64
-	labelStart uint32
-	labelCount uint16
-	histogram  *dto.Histogram
+// snapshotCapacityAppender is deliberately private so only SDK-owned
+// collectors can request allocation based on already validated topology.
+type snapshotCapacityAppender interface {
+	reserveSnapshotCapacity(snapshotCapacityHint) error
 }
+
+type snapshotCapacityHint struct {
+	sampleCount         int
+	labelCount          int
+	labelDataBytes      int64
+	maxSampleLabels     int
+	maxSampleLabelBytes int64
+}
+
+type builderSample = snapshotSample
 
 type seriesRef struct {
 	familyID   uint32
@@ -198,7 +208,7 @@ func newSnapshotBuilder(config snapshotBuildConfig) (*snapshotBuilder, error) {
 	common := make([]snapshotLabel, len(config.commonLabels))
 	commonNames := make(map[string]struct{}, len(config.commonLabels))
 	for i, label := range config.commonLabels {
-		common[i] = snapshotLabel{Name: strings.Clone(label.Name), Value: strings.Clone(label.Value)}
+		common[i] = snapshotLabel{Name: label.Name, Value: label.Value}
 		commonNames[common[i].Name] = struct{}{}
 	}
 	sortSnapshotLabels(common)
@@ -222,6 +232,80 @@ func newSnapshotBuilder(config snapshotBuildConfig) (*snapshotBuilder, error) {
 		return hashSnapshotSeries(name, builder.commonLabels, labels)
 	}
 	return builder, nil
+}
+
+func (b *snapshotBuilder) reserveSnapshotCapacity(hint snapshotCapacityHint) error {
+	if b.finished {
+		return ErrSnapshotFinished
+	}
+	if hint.sampleCount < 0 || hint.labelCount < 0 || hint.labelDataBytes < 0 ||
+		hint.maxSampleLabels < 0 || hint.maxSampleLabelBytes < 0 ||
+		hint.maxSampleLabels > hint.labelCount || hint.maxSampleLabelBytes > hint.labelDataBytes {
+		return ErrSnapshotLimit
+	}
+	if hint.sampleCount == 0 {
+		if hint.labelCount != 0 || hint.labelDataBytes != 0 || hint.maxSampleLabels != 0 || hint.maxSampleLabelBytes != 0 {
+			return ErrSnapshotLimit
+		}
+		return nil
+	}
+	maxTotalLabels, ok := multiplyEstimate(int64(hint.sampleCount), int64(hint.maxSampleLabels))
+	if !ok || int64(hint.labelCount) > maxTotalLabels {
+		return ErrSnapshotLimit
+	}
+	maxTotalLabelBytes, ok := multiplyEstimate(int64(hint.sampleCount), hint.maxSampleLabelBytes)
+	if !ok || hint.labelDataBytes > maxTotalLabelBytes {
+		return ErrSnapshotLimit
+	}
+	if hint.sampleCount > math.MaxInt-len(b.samples) || hint.labelCount > math.MaxInt-len(b.labels) ||
+		uint64(len(b.samples))+uint64(hint.sampleCount) > math.MaxUint32 ||
+		uint64(len(b.labels))+uint64(hint.labelCount) > math.MaxUint32 {
+		return ErrSnapshotLimit
+	}
+	totalSampleLabels := uint64(len(b.commonLabels)) + uint64(hint.maxSampleLabels)
+	if totalSampleLabels > math.MaxUint16 || b.maxLabels > 0 && totalSampleLabels > uint64(b.maxLabels) {
+		return ErrSnapshotLimit
+	}
+	totalSampleLabelBytes, ok := addEstimate(b.commonLabelBytes, hint.maxSampleLabelBytes)
+	if !ok || b.maxLabelBytes > 0 && totalSampleLabelBytes > int64(b.maxLabelBytes) {
+		return ErrSnapshotLimit
+	}
+	sampleBytes, ok := multiplyEstimate(int64(hint.sampleCount), snapshotSampleEstimate)
+	if !ok {
+		return ErrSnapshotLimit
+	}
+	labelBytes, ok := multiplyEstimate(int64(hint.labelCount), snapshotLabelEstimate)
+	if !ok {
+		return ErrSnapshotLimit
+	}
+	minimum, ok := addEstimate(sampleBytes, labelBytes)
+	if !ok {
+		return ErrSnapshotLimit
+	}
+	minimum, ok = addEstimate(minimum, hint.labelDataBytes)
+	if !ok || b.checkEstimate(minimum) != nil {
+		return ErrSnapshotLimit
+	}
+
+	b.samples = reserveExact(b.samples, hint.sampleCount)
+	b.labels = reserveExact(b.labels, hint.labelCount)
+	seriesCapacity := len(b.series) + hint.sampleCount
+	reservedSeries := make(map[uint64]seriesRef, seriesCapacity)
+	for hash, ref := range b.series {
+		reservedSeries[hash] = ref
+	}
+	b.series = reservedSeries
+	return nil
+}
+
+func reserveExact[T any](values []T, additional int) []T {
+	target := len(values) + additional
+	if cap(values) >= target {
+		return values
+	}
+	reserved := make([]T, len(values), target)
+	copy(reserved, values)
+	return reserved
 }
 
 func (b *snapshotBuilder) AppendScalar(name string, metricType MetricType, value float64, labels []SnapshotLabel) error {
@@ -285,7 +369,7 @@ func (b *snapshotBuilder) appendScalarPairs(name string, metricType MetricType, 
 	originalLabels := b.labels
 	labelStart := len(originalLabels)
 	for i := 0; i < len(labelPairs); i += 2 {
-		b.labels = append(b.labels, snapshotLabel{Name: strings.Clone(labelPairs[i]), Value: strings.Clone(labelPairs[i+1])})
+		b.labels = append(b.labels, snapshotLabel{Name: labelPairs[i], Value: labelPairs[i+1]})
 	}
 	labels := b.labels[labelStart:]
 	sortSnapshotLabels(labels)
@@ -353,7 +437,7 @@ func (b *snapshotBuilder) appendWithDTO(name string, metricType MetricType, valu
 	originalLabels := b.labels
 	labelStart := len(originalLabels)
 	for _, label := range labels {
-		b.labels = append(b.labels, snapshotLabel{Name: strings.Clone(label.Name), Value: strings.Clone(label.Value)})
+		b.labels = append(b.labels, snapshotLabel{Name: label.Name, Value: label.Value})
 	}
 	prepared := b.labels[labelStart:]
 	sortSnapshotLabels(prepared)
@@ -428,10 +512,10 @@ func (b *snapshotBuilder) commitAppend(family preparedFamily, value float64, his
 	b.addSeries(hash, ref)
 	b.samples = append(b.samples, builderSample{
 		familyID:   family.id,
-		value:      value,
-		labelStart: labelStart,
-		labelCount: labelCount,
-		histogram:  histogram,
+		Value:      value,
+		LabelStart: labelStart,
+		LabelCount: labelCount,
+		Histogram:  histogram,
 	})
 	b.estimatedBytes += charge
 }
@@ -518,46 +602,39 @@ func (b *snapshotBuilder) Finish() (*snapshot, error) {
 	}
 	b.finished = true
 
-	sort.Slice(b.samples, func(i, j int) bool {
-		left, right := b.samples[i], b.samples[j]
+	slices.SortFunc(b.samples, func(left, right builderSample) int {
 		leftFamily := b.families[left.familyID]
 		rightFamily := b.families[right.familyID]
-		if leftFamily.name != rightFamily.name {
-			return leftFamily.name < rightFamily.name
+		if leftFamily.name < rightFamily.name {
+			return -1
 		}
-		return compareSnapshotLabels(b.sampleLabels(left), b.sampleLabels(right)) < 0
+		if leftFamily.name > rightFamily.name {
+			return 1
+		}
+		return compareSnapshotLabels(b.sampleLabels(left), b.sampleLabels(right))
 	})
 
-	samples := make([]snapshotSample, 0, len(b.samples))
-	labels := make([]snapshotLabel, 0, len(b.labels))
 	families := make([]snapshotFamily, 0, len(b.families))
-	for _, pending := range b.samples {
+	for i := range b.samples {
+		pending := &b.samples[i]
 		family := b.families[pending.familyID]
 		if len(families) == 0 || families[len(families)-1].Name != family.name {
 			families = append(families, snapshotFamily{
 				Name:        family.name,
 				MetricType:  family.metricType,
-				SampleStart: uint32(len(samples)),
+				SampleStart: uint32(i),
 			})
 		}
-		sampleLabels := b.sampleLabels(pending)
-		labelStart := uint32(len(labels))
-		labels = append(labels, sampleLabels...)
-		samples = append(samples, snapshotSample{
-			Value:      pending.value,
-			LabelStart: labelStart,
-			LabelCount: pending.labelCount,
-			Histogram:  pending.histogram,
-		})
 		families[len(families)-1].SampleCount++
+		pending.familyID = 0
 	}
 
 	result := &snapshot{
 		CapturedAt:     b.capturedAt,
 		CommonLabels:   b.commonLabels,
 		Families:       families,
-		Samples:        samples,
-		Labels:         labels,
+		Samples:        b.samples,
+		Labels:         b.labels,
 		EstimatedBytes: b.estimatedBytes,
 	}
 	b.commonLabels = nil
@@ -573,8 +650,8 @@ func (b *snapshotBuilder) Finish() (*snapshot, error) {
 }
 
 func (b *snapshotBuilder) sampleLabels(sample builderSample) []snapshotLabel {
-	start := int(sample.labelStart)
-	return b.labels[start : start+int(sample.labelCount)]
+	start := int(sample.LabelStart)
+	return b.labels[start : start+int(sample.LabelCount)]
 }
 
 func fullyQualifiedMetricName(namespace, subsystem, name string) string {
@@ -811,7 +888,7 @@ func legacyHistogramLabels(values map[string]string) ([]snapshotLabel, string, b
 			hasLE = true
 			continue
 		}
-		labels = append(labels, snapshotLabel{Name: strings.Clone(name), Value: strings.Clone(value)})
+		labels = append(labels, snapshotLabel{Name: name, Value: value})
 	}
 	sortSnapshotLabels(labels)
 	return labels, le, hasLE
@@ -820,7 +897,7 @@ func legacyHistogramLabels(values map[string]string) ([]snapshotLabel, string, b
 func snapshotLabelsFromMap(values map[string]string) []snapshotLabel {
 	labels := make([]snapshotLabel, 0, len(values))
 	for name, value := range values {
-		labels = append(labels, snapshotLabel{Name: strings.Clone(name), Value: strings.Clone(value)})
+		labels = append(labels, snapshotLabel{Name: name, Value: value})
 	}
 	sortSnapshotLabels(labels)
 	return labels
@@ -880,11 +957,20 @@ func hashSnapshotSeries(name string, common, labels []snapshotLabel) uint64 {
 }
 
 func sortSnapshotLabels(labels []snapshotLabel) {
-	sort.Slice(labels, func(i, j int) bool {
-		if labels[i].Name != labels[j].Name {
-			return labels[i].Name < labels[j].Name
+	slices.SortFunc(labels, func(left, right snapshotLabel) int {
+		if left.Name < right.Name {
+			return -1
 		}
-		return labels[i].Value < labels[j].Value
+		if left.Name > right.Name {
+			return 1
+		}
+		if left.Value < right.Value {
+			return -1
+		}
+		if left.Value > right.Value {
+			return 1
+		}
+		return 0
 	})
 }
 
