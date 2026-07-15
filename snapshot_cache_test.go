@@ -310,6 +310,69 @@ func TestSnapshotCachePullBusyPreflightSkipsBuildAndRecoversAfterRelease(t *test
 	}
 }
 
+func TestSnapshotCachePullPreflightUsesFreshGenerationWonByRace(t *testing.T) {
+	base := time.Unix(100, 0)
+	var builds atomic.Int64
+	cache := newSnapshotCache(time.Hour, func(context.Context) (*snapshot, error) {
+		builds.Add(1)
+		return &snapshot{textPayload: []byte("unexpected build")}, nil
+	})
+	cache.now = func() time.Time { return base }
+	defer cache.Close()
+
+	first, err := cache.publish(&snapshot{textPayload: []byte("first")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, releaseFirst, err := cache.acquirePayload(first, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseFirst()
+	if _, err := cache.publish(&snapshot{textPayload: []byte("stale")}); err != nil {
+		t.Fatal(err)
+	}
+	base = base.Add(2 * time.Hour)
+
+	requestMiss := make(chan struct{})
+	continueRequest := make(chan struct{})
+	cache.onRequest = func(consumer cacheConsumer, result cacheResult) {
+		if consumer == cachePull && result == cacheMiss {
+			close(requestMiss)
+			<-continueRequest
+		}
+	}
+	type getResult struct {
+		entry *cachedSnapshot
+		err   error
+	}
+	result := make(chan getResult, 1)
+	go func() {
+		entry, err := cache.Get(context.Background(), cachePull)
+		result <- getResult{entry: entry, err: err}
+	}()
+	<-requestMiss
+
+	fresh, err := cache.publish(&snapshot{textPayload: []byte("fresh winner")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, releaseFresh, err := cache.acquirePayload(fresh, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseFresh()
+	close(continueRequest)
+
+	got := <-result
+	if got.err != nil || got.entry != fresh {
+		t.Fatalf("raced pull = (%p, %v), want fresh generation %p", got.entry, got.err, fresh)
+	}
+	if builds.Load() != 0 {
+		t.Fatalf("raced fresh hit builds = %d, want 0", builds.Load())
+	}
+}
+
 func TestSnapshotCachePushBusyStillBuildsPublicationFallback(t *testing.T) {
 	base := time.Unix(100, 0)
 	var builds atomic.Int64

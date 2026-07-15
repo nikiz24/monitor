@@ -102,8 +102,12 @@ func (c *snapshotCache) Get(ctx context.Context, consumer cacheConsumer) (*cache
 		return nil, context.Canceled
 	}
 	if consumer == cachePull {
-		if err := c.preflightPullPublication(); err != nil {
+		fresh, err := c.preflightPullPublication()
+		if err != nil {
 			return nil, err
+		}
+		if fresh != nil {
+			return fresh, nil
 		}
 	}
 
@@ -168,18 +172,21 @@ func (c *snapshotCache) Get(ctx context.Context, consumer cacheConsumer) (*cache
 	}
 }
 
-func (c *snapshotCache) preflightPullPublication() error {
+func (c *snapshotCache) preflightPullPublication() (*cachedSnapshot, error) {
 	c.buildGate.RLock()
 	defer c.buildGate.RUnlock()
 	if c.closed {
-		return context.Canceled
+		return nil, context.Canceled
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.publicationBusyLocked() {
-		return ErrRetiredPayloadBusy
+	if current := c.current.Load(); current != nil && c.now().Before(current.expiresAt) {
+		return current, nil
 	}
-	return nil
+	if c.publicationBusyLocked() {
+		return nil, ErrRetiredPayloadBusy
+	}
+	return nil, nil
 }
 
 func (c *snapshotCache) publish(built *snapshot) (*cachedSnapshot, error) {
