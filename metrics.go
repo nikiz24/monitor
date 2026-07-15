@@ -108,6 +108,7 @@ const (
 type managerImpl struct {
 	config            Config
 	exporterConfig    *PrometheusExporterConfig
+	snapshotCache     *snapshotCache
 	commonLabels      []SnapshotLabel
 	limiter           *seriesLimiter
 	internal          *internalMetrics
@@ -222,6 +223,9 @@ func NewManager(config Config) (Manager, error) {
 			cleanup:       mgr.cleanupExpiringCollectors,
 			now:           time.Now,
 		}
+		mgr.snapshotCache = newSnapshotCache(exporterConfig.SnapshotCacheTTL, func(ctx context.Context) (*snapshot, error) {
+			return mgr.buildSnapshot(ctx)
+		})
 	}
 	mgr.client = mgr.newRemoteWriteClient()
 	return mgr, nil
@@ -373,6 +377,9 @@ func (m *managerImpl) Start() error {
 // Stop implements Manager interface
 func (m *managerImpl) Stop() {
 	m.cancel()
+	if m.snapshotCache != nil {
+		m.snapshotCache.Close()
+	}
 	m.wg.Wait()
 	m.detachRegisteredCollectors()
 }

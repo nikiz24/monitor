@@ -1,0 +1,771 @@
+package monitor
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+	"unsafe"
+	"weak"
+)
+
+func TestSnapshotCacheCoalescesConcurrentBuilds(t *testing.T) {
+	const callers = 12
+
+	var builds atomic.Int64
+	started := make(chan struct{})
+	release := make(chan struct{})
+	cache := newSnapshotCache(time.Second, func(context.Context) (*snapshot, error) {
+		if builds.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+		return &snapshot{CapturedAt: time.Now()}, nil
+	})
+	defer cache.Close()
+
+	var misses atomic.Int64
+	allWaiting := make(chan struct{})
+	cache.onRequest = func(_ cacheConsumer, result cacheResult) {
+		if result == cacheMiss && misses.Add(1) == callers {
+			close(allWaiting)
+		}
+	}
+
+	results := make(chan *cachedSnapshot, callers)
+	errs := make(chan error, callers)
+	var callersWG sync.WaitGroup
+	callersWG.Add(callers)
+	for range callers {
+		go func() {
+			defer callersWG.Done()
+			got, err := cache.Get(context.Background(), cachePull)
+			results <- got
+			errs <- err
+		}()
+	}
+
+	<-started
+	<-allWaiting
+	close(release)
+	callersWG.Wait()
+	close(results)
+	close(errs)
+
+	if got := builds.Load(); got != 1 {
+		t.Fatalf("build count = %d, want 1", got)
+	}
+	var first *cachedSnapshot
+	for got := range results {
+		if first == nil {
+			first = got
+		} else if got != first {
+			t.Fatal("concurrent callers received different cache entries")
+		}
+	}
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("Get returned error: %v", err)
+		}
+	}
+}
+
+func TestSnapshotCacheFreshnessBoundaryAndRequestAccounting(t *testing.T) {
+	now := time.Unix(100, 0)
+	var builds atomic.Int64
+	cache := newSnapshotCache(time.Second, func(context.Context) (*snapshot, error) {
+		builds.Add(1)
+		return &snapshot{CapturedAt: now}, nil
+	})
+	cache.now = func() time.Time { return now }
+	defer cache.Close()
+
+	var requests [cacheConsumerCount][cacheResultCount]int
+	cache.onRequest = func(consumer cacheConsumer, result cacheResult) {
+		requests[consumer][result]++
+	}
+
+	first, err := cache.Get(context.Background(), cachePull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Second - time.Nanosecond)
+	second, err := cache.Get(context.Background(), cachePush)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second != first {
+		t.Fatal("fresh cache entry was rebuilt")
+	}
+	now = now.Add(time.Nanosecond)
+	third, err := cache.Get(context.Background(), cachePull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if third == second {
+		t.Fatal("entry at exact TTL boundary was treated as fresh")
+	}
+	if got := builds.Load(); got != 2 {
+		t.Fatalf("build count = %d, want 2", got)
+	}
+	want := [cacheConsumerCount][cacheResultCount]int{
+		cachePush: [cacheResultCount]int{cacheHit: 1},
+		cachePull: [cacheResultCount]int{cacheMiss: 2},
+	}
+	if requests != want {
+		t.Fatalf("request accounting = %#v, want %#v", requests, want)
+	}
+}
+
+func TestSnapshotCacheCallerCancellationDoesNotCancelSharedBuild(t *testing.T) {
+	type contextKey struct{}
+
+	var builds atomic.Int64
+	started := make(chan struct{})
+	release := make(chan struct{})
+	buildContext := make(chan context.Context, 1)
+	cache := newSnapshotCache(time.Second, func(ctx context.Context) (*snapshot, error) {
+		builds.Add(1)
+		buildContext <- ctx
+		close(started)
+		<-release
+		return &snapshot{CapturedAt: time.Now()}, nil
+	})
+	defer cache.Close()
+
+	var misses atomic.Int64
+	twoWaiters := make(chan struct{})
+	cache.onRequest = func(_ cacheConsumer, result cacheResult) {
+		if result == cacheMiss && misses.Add(1) == 2 {
+			close(twoWaiters)
+		}
+	}
+
+	firstCtx, cancelFirst := context.WithCancel(context.WithValue(context.Background(), contextKey{}, "caller"))
+	firstResult := make(chan error, 1)
+	go func() {
+		_, err := cache.Get(firstCtx, cachePull)
+		firstResult <- err
+	}()
+	<-started
+
+	secondResult := make(chan error, 1)
+	go func() {
+		_, err := cache.Get(context.Background(), cachePush)
+		secondResult <- err
+	}()
+	<-twoWaiters
+	cancelFirst()
+	if err := <-firstResult; !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled waiter error = %v, want context.Canceled", err)
+	}
+
+	ownedCtx := <-buildContext
+	if got := ownedCtx.Value(contextKey{}); got != nil {
+		t.Fatalf("shared build inherited caller context value %v", got)
+	}
+	select {
+	case <-ownedCtx.Done():
+		t.Fatal("caller cancellation canceled shared build context")
+	default:
+	}
+	close(release)
+	if err := <-secondResult; err != nil {
+		t.Fatalf("remaining waiter error: %v", err)
+	}
+	if got := builds.Load(); got != 1 {
+		t.Fatalf("build count = %d, want 1", got)
+	}
+}
+
+func TestSnapshotCacheExpiryUsesGenerationIdentity(t *testing.T) {
+	cache := newSnapshotCache(time.Hour, nil)
+	defer cache.Close()
+
+	first, err := cache.publish(&snapshot{CapturedAt: time.Unix(1, 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := cache.publish(&snapshot{CapturedAt: time.Unix(2, 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache.expire(first.generation)
+	if got := cache.current.Load(); got != second {
+		t.Fatalf("old generation expiry cleared current entry: got %p, want %p", got, second)
+	}
+	cache.expire(second.generation)
+	if got := cache.current.Load(); got != nil {
+		t.Fatalf("expired entry retained: %p", got)
+	}
+}
+
+func TestSnapshotCacheRejectsThirdRetainedPayloadGeneration(t *testing.T) {
+	cache := newSnapshotCache(time.Hour, nil)
+	defer cache.Close()
+
+	first, err := cache.publish(&snapshot{textPayload: []byte("first")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, releaseFirst, err := cache.acquirePayload(first, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := cache.publish(&snapshot{textPayload: []byte("second")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, releaseSecond, err := cache.acquirePayload(second, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := cache.publish(&snapshot{textPayload: []byte("third")}); !errors.Is(err, ErrRetiredPayloadBusy) {
+		t.Fatalf("third publication error = %v, want ErrRetiredPayloadBusy", err)
+	}
+	if got := cache.current.Load(); got != second {
+		t.Fatal("failed third publication replaced current entry")
+	}
+	if got := cache.retiredGenerations; got != 1 {
+		t.Fatalf("retired generations = %d, want 1", got)
+	}
+
+	releaseFirst()
+	releaseFirst()
+	third, err := cache.publish(&snapshot{textPayload: []byte("third")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cache.current.Load(); got != third {
+		t.Fatal("third publication did not become current after release")
+	}
+	releaseSecond()
+	releaseSecond()
+	if got := cache.retiredGenerations; got != 0 {
+		t.Fatalf("retired generations after final releases = %d, want 0", got)
+	}
+}
+
+func TestSnapshotCacheAcquirePayloadRetriesOnceWhenExpiryWins(t *testing.T) {
+	base := time.Unix(100, 0)
+	var builds atomic.Int64
+	cache := newSnapshotCache(time.Second, func(context.Context) (*snapshot, error) {
+		builds.Add(1)
+		return &snapshot{textPayload: []byte("new"), gzipPayload: []byte("new-gzip")}, nil
+	})
+	defer cache.Close()
+
+	cache.now = func() time.Time { return base }
+	old, err := cache.publish(&snapshot{textPayload: []byte("old"), gzipPayload: []byte("old-gzip")})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var nowCalls atomic.Int64
+	cache.now = func() time.Time {
+		switch nowCalls.Add(1) {
+		case 1:
+			return base.Add(time.Second - time.Nanosecond)
+		default:
+			return base.Add(time.Second)
+		}
+	}
+	payload, release, err := cache.AcquirePayload(context.Background(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if string(payload) != "new-gzip" {
+		t.Fatalf("payload = %q, want new-gzip", payload)
+	}
+	if got := builds.Load(); got != 1 {
+		t.Fatalf("retry build count = %d, want 1", got)
+	}
+	if old.activePayloads.Load() != 0 {
+		t.Fatal("expired entry acquired a payload")
+	}
+}
+
+func TestSnapshotCacheBuildFailureDoesNotReplaceCurrentAndCanRetry(t *testing.T) {
+	buildErr := errors.New("build failed")
+	var builds atomic.Int64
+	cache := newSnapshotCache(time.Second, func(context.Context) (*snapshot, error) {
+		if builds.Add(1) == 1 {
+			return nil, buildErr
+		}
+		return &snapshot{CapturedAt: time.Now()}, nil
+	})
+	defer cache.Close()
+
+	if got, err := cache.Get(context.Background(), cachePull); got != nil || !errors.Is(err, buildErr) {
+		t.Fatalf("first Get = (%p, %v), want (nil, build error)", got, err)
+	}
+	if cache.current.Load() != nil {
+		t.Fatal("failed build published a current entry")
+	}
+	if got, err := cache.Get(context.Background(), cachePull); got == nil || err != nil {
+		t.Fatalf("retry Get = (%p, %v), want successful entry", got, err)
+	}
+	if got := builds.Load(); got != 2 {
+		t.Fatalf("build count = %d, want 2", got)
+	}
+}
+
+func TestSnapshotCacheCloseRejectsBuildThatIgnoresCancellation(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	cache := newSnapshotCache(time.Hour, func(context.Context) (*snapshot, error) {
+		close(started)
+		<-release
+		return &snapshot{CapturedAt: time.Now()}, nil
+	})
+
+	getResult := make(chan error, 1)
+	go func() {
+		_, err := cache.Get(context.Background(), cachePull)
+		getResult <- err
+	}()
+	<-started
+
+	closed := make(chan struct{})
+	go func() {
+		cache.Close()
+		close(closed)
+	}()
+	<-cache.ctx.Done()
+	close(release)
+	<-closed
+
+	if got := cache.current.Load(); got != nil {
+		t.Fatalf("build published after Close began: %p", got)
+	}
+	if err := <-getResult; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Get error = %v, want context.Canceled", err)
+	}
+	if got, err := cache.Get(context.Background(), cachePush); got != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("Get after Close = (%p, %v), want (nil, context.Canceled)", got, err)
+	}
+}
+
+func TestSnapshotCacheGetRejectsFreshEntryAfterCloseLinearizes(t *testing.T) {
+	cache := newSnapshotCache(time.Hour, nil)
+	if _, err := cache.publish(&snapshot{CapturedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	var hits, misses atomic.Int64
+	cache.onRequest = func(_ cacheConsumer, result cacheResult) {
+		if result == cacheHit {
+			hits.Add(1)
+		} else {
+			misses.Add(1)
+		}
+	}
+
+	cache.mu.Lock()
+	closed := make(chan struct{})
+	go func() {
+		cache.Close()
+		close(closed)
+	}()
+	for {
+		cache.buildGate.RLock()
+		isClosed := cache.closed
+		cache.buildGate.RUnlock()
+		if isClosed {
+			break
+		}
+		runtime.Gosched()
+	}
+	got, err := cache.Get(context.Background(), cachePull)
+	cache.mu.Unlock()
+	<-closed
+
+	if got != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("Get after Close linearized = (%p, %v), want (nil, context.Canceled)", got, err)
+	}
+	if hits.Load() != 0 || misses.Load() != 1 {
+		t.Fatalf("request accounting after Close = hits %d misses %d, want 0/1", hits.Load(), misses.Load())
+	}
+}
+
+func TestSnapshotCacheCloseIsConcurrentAndIdempotent(t *testing.T) {
+	cache := newSnapshotCache(time.Hour, nil)
+	if _, err := cache.publish(&snapshot{CapturedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+
+	const callers = 16
+	var wg sync.WaitGroup
+	wg.Add(callers)
+	for range callers {
+		go func() {
+			defer wg.Done()
+			cache.Close()
+		}()
+	}
+	wg.Wait()
+	if cache.current.Load() != nil || cache.timer != nil {
+		t.Fatal("concurrent Close retained cache expiry state")
+	}
+	select {
+	case <-cache.ctx.Done():
+	default:
+		t.Fatal("concurrent Close did not cancel owned context")
+	}
+}
+
+func TestSnapshotCacheTimerExpiresCurrentWithoutFutureTraffic(t *testing.T) {
+	cache := newSnapshotCache(2*time.Millisecond, nil)
+	defer cache.Close()
+	if _, err := cache.publish(&snapshot{CapturedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	for cache.current.Load() != nil {
+		select {
+		case <-deadline.C:
+			t.Fatal("timer did not clear current snapshot")
+		default:
+			runtime.Gosched()
+		}
+	}
+}
+
+func TestSnapshotCacheAcquirePayloadReturnsExactBackingAndSurvivesRetirement(t *testing.T) {
+	textPayload := []byte("plain payload")
+	gzipPayload := []byte("gzip payload")
+	cache := newSnapshotCache(time.Hour, nil)
+	entry, err := cache.publish(&snapshot{textPayload: textPayload, gzipPayload: gzipPayload})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	plain, releasePlain, err := cache.acquirePayload(entry, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compressed, releaseCompressed, err := cache.acquirePayload(entry, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unsafe.SliceData(plain) != unsafe.SliceData(textPayload) {
+		t.Fatal("text payload was copied")
+	}
+	if unsafe.SliceData(compressed) != unsafe.SliceData(gzipPayload) {
+		t.Fatal("gzip payload was copied")
+	}
+
+	if _, err := cache.publish(&snapshot{textPayload: []byte("replacement")}); err != nil {
+		t.Fatal(err)
+	}
+	cache.Close()
+	if string(plain) != "plain payload" || string(compressed) != "gzip payload" {
+		t.Fatalf("payload changed after retirement/close: plain=%q gzip=%q", plain, compressed)
+	}
+	releasePlain()
+	releaseCompressed()
+	if got := cache.retiredGenerations; got != 0 {
+		t.Fatalf("retired generations after releases = %d, want 0", got)
+	}
+}
+
+func TestSnapshotCacheExplicitExpiryMakesUnleasedCurrentCollectible(t *testing.T) {
+	cache := newSnapshotCache(time.Hour, nil)
+	weakSnapshot := publishAndExpireWeakSnapshot(t, cache)
+	forceTwoGCs()
+	if weakSnapshot.Value() != nil {
+		t.Fatal("explicitly expired current snapshot remains reachable")
+	}
+	cache.Close()
+}
+
+func TestSnapshotCacheRetiredSnapshotLivesOnlyUntilFinalRelease(t *testing.T) {
+	cache := newSnapshotCache(time.Hour, nil)
+	weakSnapshot, payload, release := publishAcquireAndExpireWeakSnapshot(t, cache)
+	forceTwoGCs()
+	if weakSnapshot.Value() == nil {
+		t.Fatal("active response release did not retain retired snapshot")
+	}
+	runtime.KeepAlive(payload)
+	runtime.KeepAlive(release)
+
+	release()
+	release()
+	release = nil
+	payload = nil
+	forceTwoGCs()
+	if weakSnapshot.Value() != nil {
+		t.Fatal("retired snapshot remains reachable after idempotent final release")
+	}
+	if got := cache.retiredGenerations; got != 0 {
+		t.Fatalf("retired generations = %d, want 0", got)
+	}
+	cache.Close()
+}
+
+func TestSnapshotCacheCloseReleasesCurrentPayloadAndCanonicalArena(t *testing.T) {
+	cache := newSnapshotCache(time.Hour, nil)
+	weakSnapshot, weakPayload, weakArena := publishWeakSnapshotWithArena(t, cache)
+	cache.Close()
+	forceTwoGCs()
+	if weakSnapshot.Value() != nil {
+		t.Fatal("Close retained current snapshot")
+	}
+	if weakPayload.Value() != nil {
+		t.Fatal("Close retained current payload backing")
+	}
+	if weakArena.Value() != nil {
+		t.Fatal("Close retained current canonical label arena")
+	}
+}
+
+func TestSnapshotCacheFailedThirdPublicationIsCollectibleAndNotCached(t *testing.T) {
+	base := time.Unix(100, 0)
+	var weakFailed weak.Pointer[snapshot]
+	cache := newSnapshotCache(time.Hour, func(context.Context) (*snapshot, error) {
+		built := &snapshot{textPayload: make([]byte, 1<<20)}
+		weakFailed = weak.Make(built)
+		return built, nil
+	})
+	cache.now = func() time.Time { return base }
+	defer cache.Close()
+
+	first, err := cache.publish(&snapshot{textPayload: []byte("first")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, releaseFirst, err := cache.acquirePayload(first, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := cache.publish(&snapshot{textPayload: []byte("second")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, releaseSecond, err := cache.acquirePayload(second, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cache.now = func() time.Time { return base.Add(time.Hour) }
+	assertFailedPublicationOwnsSnapshot(t, cache)
+	if got := cache.current.Load(); got != second {
+		t.Fatal("failed third publication entered cache")
+	}
+	forceTwoGCs()
+	if weakFailed.Value() != nil {
+		t.Fatal("failed third publication remains reachable after error was dropped")
+	}
+
+	releaseFirst()
+	releaseSecond()
+	if got := cache.retiredGenerations; got != 0 {
+		t.Fatalf("retired generations = %d, want 0", got)
+	}
+}
+
+func TestSnapshotCacheHasNoRetiredHistoryContainer(t *testing.T) {
+	typeOfCache := reflect.TypeFor[snapshotCache]()
+	for i := range typeOfCache.NumField() {
+		field := typeOfCache.Field(i)
+		if field.Type.Kind() == reflect.Map || field.Type.Kind() == reflect.Slice {
+			t.Fatalf("snapshotCache field %q is an unbounded history-capable %s", field.Name, field.Type.Kind())
+		}
+	}
+	cache := newSnapshotCache(time.Hour, nil)
+	if cache.retiredGenerations != 0 {
+		t.Fatalf("new cache retired generations = %d, want 0", cache.retiredGenerations)
+	}
+	cache.Close()
+}
+
+func TestNewManagerAllocatesSnapshotCacheOnlyWhenExporterEnabled(t *testing.T) {
+	disabled, err := NewManager(Config{ServiceName: "svc", InstanceIP: "127.0.0.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabledImpl := disabled.(*managerImpl)
+	if disabledImpl.snapshotCache != nil {
+		t.Fatal("default-off manager allocated snapshot cache")
+	}
+	disabled.Stop()
+
+	enabled, err := NewManager(Config{
+		ServiceName: "svc",
+		InstanceIP:  "127.0.0.1",
+		PrometheusExporter: &PrometheusExporterConfig{
+			ListenAddress: "127.0.0.1:0",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enabledImpl := enabled.(*managerImpl)
+	if enabledImpl.snapshotCache == nil {
+		t.Fatal("enabled manager has nil snapshot cache")
+	}
+	if got := enabledImpl.snapshotCache.ttl; got != time.Second {
+		t.Fatalf("cache TTL = %s, want normalized 1s", got)
+	}
+	if enabledImpl.snapshotCache.timer != nil || enabledImpl.snapshotCache.current.Load() != nil {
+		t.Fatal("unused enabled cache eagerly allocated expiry state")
+	}
+	enabled.Stop()
+}
+
+func TestManagerStopWaitsForCacheBuildBeforeCollectorDetachment(t *testing.T) {
+	collector := &snapshotCacheLifecycleCollector{
+		buildStarted: make(chan struct{}),
+		releaseBuild: make(chan struct{}),
+		detached:     make(chan struct{}),
+	}
+	manager, err := NewManager(Config{
+		ServiceName: "svc",
+		InstanceIP:  "127.0.0.1",
+		PrometheusExporter: &PrometheusExporterConfig{
+			ListenAddress: "127.0.0.1:0",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.RegisterCollector(collector)
+	impl := manager.(*managerImpl)
+
+	getResult := make(chan error, 1)
+	go func() {
+		_, err := impl.snapshotCache.Get(context.Background(), cachePull)
+		getResult <- err
+	}()
+	<-collector.buildStarted
+
+	stopped := make(chan struct{})
+	go func() {
+		manager.Stop()
+		close(stopped)
+	}()
+	<-impl.snapshotCache.ctx.Done()
+	select {
+	case <-collector.detached:
+		t.Fatal("collector detached while cache build was active")
+	default:
+	}
+	close(collector.releaseBuild)
+	<-stopped
+	if err := <-getResult; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cache Get error = %v, want context.Canceled", err)
+	}
+	select {
+	case <-collector.detached:
+	default:
+		t.Fatal("Stop returned without detaching collector")
+	}
+	if collector.detachedDuringBuild.Load() {
+		t.Fatal("collector observed detachment during snapshot construction")
+	}
+	if impl.snapshotCache.current.Load() != nil {
+		t.Fatal("manager Stop retained cache current")
+	}
+	manager.Stop()
+}
+
+func publishAndExpireWeakSnapshot(t *testing.T, cache *snapshotCache) weak.Pointer[snapshot] {
+	t.Helper()
+	built := &snapshot{textPayload: make([]byte, 1<<20)}
+	weakSnapshot := weak.Make(built)
+	entry, err := cache.publish(built)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache.expire(entry.generation)
+	return weakSnapshot
+}
+
+func publishAcquireAndExpireWeakSnapshot(t *testing.T, cache *snapshotCache) (weak.Pointer[snapshot], []byte, func()) {
+	t.Helper()
+	built := &snapshot{textPayload: make([]byte, 1<<20)}
+	weakSnapshot := weak.Make(built)
+	entry, err := cache.publish(built)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, release, err := cache.acquirePayload(entry, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache.expire(entry.generation)
+	return weakSnapshot, payload, release
+}
+
+func publishWeakSnapshotWithArena(t *testing.T, cache *snapshotCache) (weak.Pointer[snapshot], weak.Pointer[byte], weak.Pointer[byte]) {
+	t.Helper()
+	payload := make([]byte, 1<<20)
+	arenaSource := make([]byte, 1<<20)
+	arena := string(arenaSource)
+	built := &snapshot{textPayload: payload, labelArena: arena}
+	weakSnapshot := weak.Make(built)
+	weakPayload := weak.Make(unsafe.SliceData(payload))
+	weakArena := weak.Make(unsafe.StringData(arena))
+	if _, err := cache.publish(built); err != nil {
+		t.Fatal(err)
+	}
+	return weakSnapshot, weakPayload, weakArena
+}
+
+func assertFailedPublicationOwnsSnapshot(t *testing.T, cache *snapshotCache) {
+	t.Helper()
+	got, err := cache.Get(context.Background(), cachePush)
+	if got != nil {
+		t.Fatalf("Get returned failed publication %p", got)
+	}
+	var publishErr *snapshotPublishError
+	if !errors.As(err, &publishErr) || !errors.Is(err, ErrRetiredPayloadBusy) {
+		t.Fatalf("Get error = %v, want snapshotPublishError wrapping ErrRetiredPayloadBusy", err)
+	}
+	if publishErr.snapshot == nil {
+		t.Fatal("snapshotPublishError did not retain built snapshot for caller fallback")
+	}
+}
+
+func forceTwoGCs() {
+	runtime.GC()
+	runtime.GC()
+}
+
+type snapshotCacheLifecycleCollector struct {
+	buildStarted        chan struct{}
+	releaseBuild        chan struct{}
+	detached            chan struct{}
+	buildOnce           sync.Once
+	detachOnce          sync.Once
+	detachedFlag        atomic.Bool
+	detachedDuringBuild atomic.Bool
+}
+
+func (*snapshotCacheLifecycleCollector) Name() string      { return "cache-lifecycle" }
+func (*snapshotCacheLifecycleCollector) Collect() []Metric { return nil }
+
+func (c *snapshotCacheLifecycleCollector) CollectTo(SnapshotAppender) error {
+	c.buildOnce.Do(func() { close(c.buildStarted) })
+	<-c.releaseBuild
+	if c.detachedFlag.Load() {
+		c.detachedDuringBuild.Store(true)
+	}
+	return nil
+}
+
+func (*snapshotCacheLifecycleCollector) registerManager(*collectorRegistrationToken, *seriesLimiter) (bool, error) {
+	return false, nil
+}
+
+func (c *snapshotCacheLifecycleCollector) unregisterManager(*collectorRegistrationToken) {
+	c.detachedFlag.Store(true)
+	c.detachOnce.Do(func() { close(c.detached) })
+}
