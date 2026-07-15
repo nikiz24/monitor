@@ -52,12 +52,12 @@ func TestValidateLabelPairsValidCallDoesNotAllocate(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	allocs := testing.AllocsPerRun(1000, func() {
+	allocs, measured := measuredAllocsPerRun(1000, func() {
 		if err := validateLabelPairs(pairs, custom); err != nil {
 			panic(err)
 		}
 	})
-	if allocs != 0 {
+	if measured && allocs != 0 {
 		t.Fatalf("validateLabelPairs allocated %.2f times per valid call, want 0", allocs)
 	}
 }
@@ -322,11 +322,12 @@ func TestValidateBusinessMetricFamilyFastPathDoesNotAllocate(t *testing.T) {
 		if err := validateBusinessMetricFamily(name); err != nil {
 			t.Fatal(err)
 		}
-		if allocations := testing.AllocsPerRun(1000, func() {
+		allocations, measured := measuredAllocsPerRun(1000, func() {
 			if err := validateBusinessMetricFamily(name); err != nil {
 				panic(err)
 			}
-		}); allocations != 0 {
+		})
+		if measured && allocations != 0 {
 			t.Fatalf("validateBusinessMetricFamily(%q) allocations = %g, want 0", name, allocations)
 		}
 	}

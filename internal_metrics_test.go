@@ -160,7 +160,7 @@ func TestInternalMetricLabelAllowlistAndAllowedCommonLabels(t *testing.T) {
 
 func TestInternalMetricRecordersAreZeroAllocation(t *testing.T) {
 	metrics := &internalMetrics{}
-	allocations := testing.AllocsPerRun(1000, func() {
+	allocations, measured := measuredAllocsPerRun(1000, func() {
 		metrics.recordMetricError(errorInvalidName)
 		metrics.recordDroppedSeries(dropSeriesLimit)
 		metrics.recordSnapshotResult(snapshotSuccess, time.Millisecond, 10, 1024)
@@ -171,7 +171,7 @@ func TestInternalMetricRecordersAreZeroAllocation(t *testing.T) {
 		metrics.addExporterInFlight(-1)
 		metrics.recordRemoteWriteBatch(remoteWriteSuccess, 10)
 	})
-	if allocations != 0 {
+	if measured && allocations != 0 {
 		t.Fatalf("record allocations = %g, want 0", allocations)
 	}
 }
@@ -179,12 +179,12 @@ func TestInternalMetricRecordersAreZeroAllocation(t *testing.T) {
 func TestInternalMetricsCollectToIsZeroAllocation(t *testing.T) {
 	metrics := &internalMetrics{}
 	appender := discardInternalSnapshotAppender{}
-	allocations := testing.AllocsPerRun(1000, func() {
+	allocations, measured := measuredAllocsPerRun(1000, func() {
 		if err := metrics.CollectTo(appender); err != nil {
 			panic(err)
 		}
 	})
-	if allocations != 0 {
+	if measured && allocations != 0 {
 		t.Fatalf("CollectTo allocations = %g, want 0", allocations)
 	}
 }

@@ -284,7 +284,7 @@ func TestLabeledCounterCollectToPairPathAvoidsPerSeriesAllocations(t *testing.T)
 		collector.Inc("requests_total", "series", string(rune(i+1)))
 	}
 	appender := &allocationPairAppender{}
-	allocs := testing.AllocsPerRun(5, func() {
+	allocs, measured := measuredAllocsPerRun(5, func() {
 		appender.calls = 0
 		if err := collector.CollectTo(appender); err != nil {
 			panic(err)
@@ -293,7 +293,7 @@ func TestLabeledCounterCollectToPairPathAvoidsPerSeriesAllocations(t *testing.T)
 			panic("not all series appended")
 		}
 	})
-	if allocs > 8 {
+	if measured && allocs > 8 {
 		t.Fatalf("pair-path CollectTo allocated %.2f times for %d series, want constant allocations", allocs, series)
 	}
 }
@@ -301,7 +301,7 @@ func TestLabeledCounterCollectToPairPathAvoidsPerSeriesAllocations(t *testing.T)
 func TestManyLabeledCounterCollectorsPairPathAvoidsAllocations(t *testing.T) {
 	collectors := newTask5LabeledCounterCollectors(100, 1_000)
 	appender := &allocationPairAppender{}
-	allocs := testing.AllocsPerRun(3, func() {
+	allocs, measured := measuredAllocsPerRun(3, func() {
 		appender.calls = 0
 		for _, collector := range collectors {
 			if err := collector.CollectTo(appender); err != nil {
@@ -312,7 +312,7 @@ func TestManyLabeledCounterCollectorsPairPathAvoidsAllocations(t *testing.T) {
 			panic("not all series appended")
 		}
 	})
-	if allocs > 8 {
+	if measured && allocs > 8 {
 		t.Fatalf("100-collector pair-path traversal allocated %.0f times, want constant allocations", allocs)
 	}
 }
@@ -321,14 +321,14 @@ func TestLabeledCounterColdSnapshot100000AllocationBudget(t *testing.T) {
 	const series = 100_000
 	collector := newTask5LabeledCounterCollector(series)
 	var result *snapshot
-	allocs := testing.AllocsPerRun(1, func() {
+	allocs, measured := measuredAllocsPerRun(1, func() {
 		var err error
 		result, err = buildTask5LabeledCounterSnapshot(collector)
 		if err != nil {
 			panic(err)
 		}
 	})
-	if allocs > 1_024 {
+	if measured && allocs > 1_024 {
 		t.Fatalf("100K cold snapshot allocated %.0f objects, want at most 1024 without per-series transients", allocs)
 	}
 
@@ -407,14 +407,14 @@ func TestSnapshotBuilderRepeatedCollectorHintsAreAmortized(t *testing.T) {
 		t.Fatalf("100K build allocated %d bytes versus 20K build %d; want at most 6x for 5x series", largeBytes, manyBytes)
 	}
 	var result *snapshot
-	largeAllocs := testing.AllocsPerRun(1, func() {
+	largeAllocs, measured := measuredAllocsPerRun(1, func() {
 		var err error
 		result, err = buildTask5LabeledCounterSnapshots(large)
 		if err != nil {
 			panic(err)
 		}
 	})
-	if largeAllocs > 2_048 {
+	if measured && largeAllocs > 2_048 {
 		t.Fatalf("100K/100-collector build allocated %.0f objects, want at most 2048 with geometric growth", largeAllocs)
 	}
 	t.Logf("snapshot TotalAlloc: 20K one=%d, 20K/20=%d, 100K/100=%d; 100K/100 objects=%.0f", singleBytes, manyBytes, largeBytes, largeAllocs)

@@ -739,12 +739,12 @@ func TestEncodeExposition100000SeriesMemoryBudget(t *testing.T) {
 		t.Fatalf("planned construction peak = %d, max = %d", plan.requiredBytes, maxBytes)
 	}
 
-	allocs := testing.AllocsPerRun(1, func() {
+	allocs, measured := measuredAllocsPerRun(1, func() {
 		if err := encodeExposition(snapshot, maxBytes); err != nil {
 			panic(err)
 		}
 	})
-	if allocs > 1_000 {
+	if measured && allocs > 1_000 {
 		t.Fatalf("100K encode allocated %.0f objects, want constant-family allocation rather than per-series escaping", allocs)
 	}
 
@@ -823,12 +823,13 @@ func TestEncodeExposition100000FamiliesAllocationBudget(t *testing.T) {
 
 	allocs := float64(-1)
 	if !raceInstrumentedBuild() {
-		allocs = testing.AllocsPerRun(1, func() {
+		var measured bool
+		allocs, measured = measuredAllocsPerRun(1, func() {
 			if err := encodeExposition(snapshot, maxBytes); err != nil {
 				panic(err)
 			}
 		})
-		if allocs > 1_000 {
+		if measured && allocs > 1_000 {
 			t.Fatalf("100K one-sample families allocated %.0f objects, want at most 1000 with reusable DTO workspace", allocs)
 		}
 	}

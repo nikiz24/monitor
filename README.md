@@ -319,6 +319,26 @@ cfg := monitor.Config{
 Always call `monitor.Shutdown()` so the exporter, cache, Remote Write, and DNS
 workers release their resources.
 
+## Verification
+
+Run the complete functional suite with strict pointer checking through the
+formal target:
+
+```bash
+make test-checkptr
+```
+
+The target executes this exact command:
+
+```bash
+go test -tags=checkptr_full -gcflags=all=-d=checkptr=2 ./... -count=1
+```
+
+The `checkptr_full` tag disables only numeric `testing.AllocsPerRun`
+assertions, because checkptr intentionally adds per-operation allocations. Each
+measured operation still runs once, and all functional, protocol, GC,
+finalizer, memory-budget, and ownership tests remain enabled.
+
 ## License
 
 MIT License. See `LICENSE`.

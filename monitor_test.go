@@ -19,10 +19,10 @@ func TestLabeledCounterExistingSeriesUpdateDoesNotAllocate(t *testing.T) {
 	collector := NewLabeledCounterCollector("alloc", nil)
 	collector.Inc("requests", "method", "GET", "status", "200")
 
-	allocs := testing.AllocsPerRun(1000, func() {
+	allocs, measured := measuredAllocsPerRun(1000, func() {
 		collector.Inc("requests", "method", "GET", "status", "200")
 	})
-	if allocs != 0 {
+	if measured && allocs != 0 {
 		t.Fatalf("existing labeled counter increment allocated %.2f times per call, want 0", allocs)
 	}
 }

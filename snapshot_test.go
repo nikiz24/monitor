@@ -652,13 +652,13 @@ func TestSnapshotBuilderRejectsCommonLabelsBeforeCopying(t *testing.T) {
 
 	var builder *snapshotBuilder
 	var err error
-	allocs := testing.AllocsPerRun(5, func() {
+	allocs, measured := measuredAllocsPerRun(5, func() {
 		builder, err = newSnapshotBuilder(config)
 	})
 	if builder != nil || !errors.Is(err, ErrSnapshotLimit) {
 		t.Fatalf("builder=%v error=%v, want nil ErrSnapshotLimit", builder, err)
 	}
-	if allocs > 8 {
+	if measured && allocs > 8 {
 		t.Fatalf("oversized common-label rejection allocated %.0f objects, want at most 8 without per-label clones", allocs)
 	}
 	t.Logf("oversized 1024-label rejection allocations: %.0f", allocs)
@@ -1110,11 +1110,11 @@ func TestSortSnapshotLabelsDoesNotAllocate(t *testing.T) {
 		{Name: "method", Value: "POST"},
 		{Name: "route", Value: "/v1"},
 	}
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs, measured := measuredAllocsPerRun(100, func() {
 		labels[0], labels[2] = labels[2], labels[0]
 		sortSnapshotLabels(labels)
 	})
-	if allocs != 0 {
+	if measured && allocs != 0 {
 		t.Fatalf("sorting one sample's labels allocated %.0f objects, want 0", allocs)
 	}
 }
@@ -1227,7 +1227,7 @@ func TestSnapshotBuilderPrivateCapacityHintRejectsBeforeAllocation(t *testing.T)
 			originalLabelCap := cap(b.labels)
 			originalSeries := b.series
 			var err error
-			allocs := testing.AllocsPerRun(5, func() {
+			allocs, measured := measuredAllocsPerRun(5, func() {
 				err = b.reserveSnapshotCapacity(tt.hint)
 			})
 			if !errors.Is(err, ErrSnapshotLimit) {
@@ -1237,7 +1237,7 @@ func TestSnapshotBuilderPrivateCapacityHintRejectsBeforeAllocation(t *testing.T)
 				len(b.series) != len(originalSeries) {
 				t.Fatalf("rejected hint allocated capacity: samples=%d labels=%d series=%d", cap(b.samples), cap(b.labels), len(b.series))
 			}
-			if allocs > 2 {
+			if measured && allocs > 2 {
 				t.Fatalf("rejected hint allocated %.0f objects, want no input-sized allocation", allocs)
 			}
 		})
@@ -1456,7 +1456,7 @@ func TestSnapshotBuilderRejectsHugeHistogramBeforeCopying(t *testing.T) {
 		})
 		b.maxBytes = snapshotBaseEstimate
 		var err error
-		allocs := testing.AllocsPerRun(3, func() {
+		allocs, measured := measuredAllocsPerRun(3, func() {
 			err = b.AppendHistogram("latency", histogram, nil)
 		})
 		if !errors.Is(err, ErrSnapshotLimit) {
@@ -1465,12 +1465,15 @@ func TestSnapshotBuilderRejectsHugeHistogramBeforeCopying(t *testing.T) {
 		if b.estimatedBytes != snapshotBaseEstimate || len(b.families) != 0 || len(b.samples) != 0 || len(b.labels) != 0 || len(b.series) != 0 {
 			t.Fatalf("rejected histogram changed builder: estimate=%d families=%d samples=%d labels=%d series=%d", b.estimatedBytes, len(b.families), len(b.samples), len(b.labels), len(b.series))
 		}
+		if !measured {
+			return -1
+		}
 		return allocs
 	}
 
 	smallAllocs := rejectionAllocs(testClassicHistogram(1, false))
 	hugeAllocs := rejectionAllocs(testClassicHistogram(4096, false))
-	if hugeAllocs > smallAllocs+8 || hugeAllocs > 16 {
+	if smallAllocs >= 0 && (hugeAllocs > smallAllocs+8 || hugeAllocs > 16) {
 		t.Fatalf("tiny-budget rejection allocations grew with buckets: small=%.0f huge=%.0f", smallAllocs, hugeAllocs)
 	}
 	t.Logf("tiny-budget rejection allocations: 1 bucket=%.0f, 4096 buckets=%.0f", smallAllocs, hugeAllocs)
@@ -1514,13 +1517,13 @@ func TestSnapshotBuilderRejectsHugeHistogramAtomicallyBeforeCopying(t *testing.T
 			originalCollisions := len(b.collisionSeries)
 
 			var err error
-			allocs := testing.AllocsPerRun(3, func() {
+			allocs, measured := measuredAllocsPerRun(3, func() {
 				err = b.AppendHistogram(tt.metric, hugeHistogram, tt.labels)
 			})
 			if !errors.Is(err, tt.want) {
 				t.Fatalf("error = %v, want %v", err, tt.want)
 			}
-			if allocs > 16 {
+			if measured && allocs > 16 {
 				t.Fatalf("rejected huge histogram allocated %.0f objects, want at most 16 without a DTO copy", allocs)
 			}
 			t.Logf("2048-bucket rejection allocations: %.0f", allocs)
