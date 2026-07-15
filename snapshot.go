@@ -1659,13 +1659,20 @@ func multiplyEstimate(value, multiplier int64) (int64, bool) {
 }
 
 func runtimeAllocationLimitBytes() uint64 {
-	if strconv.IntSize == 32 {
-		if runtime.GOARCH == "mips" || runtime.GOARCH == "mipsle" {
+	return runtimeAllocationLimitBytesFor(runtime.GOOS, runtime.GOARCH, strconv.IntSize)
+}
+
+func runtimeAllocationLimitBytesFor(goos, goarch string, intSize int) uint64 {
+	if goarch == "wasm" {
+		return uint64(1) << 32
+	}
+	if intSize == 32 {
+		if goarch == "mips" || goarch == "mipsle" {
 			return (uint64(1) << 31) - 1
 		}
 		return math.MaxUint32
 	}
-	if runtime.GOOS == "ios" && runtime.GOARCH == "arm64" {
+	if goos == "ios" && goarch == "arm64" {
 		return uint64(1) << 40
 	}
 	return uint64(1) << 48

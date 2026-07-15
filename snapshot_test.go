@@ -1245,16 +1245,7 @@ func TestSnapshotBuilderPrivateCapacityHintRejectsBeforeAllocation(t *testing.T)
 }
 
 func TestSnapshotCapacityPlansRejectRuntimeUnallocatableBackings(t *testing.T) {
-	runtimeLimit := uint64(1) << 48
-	if strconv.IntSize == 32 {
-		if runtime.GOARCH == "mips" || runtime.GOARCH == "mipsle" {
-			runtimeLimit = (uint64(1) << 31) - 1
-		} else {
-			runtimeLimit = uint64(math.MaxUint32)
-		}
-	} else if runtime.GOOS == "ios" && runtime.GOARCH == "arm64" {
-		runtimeLimit = uint64(1) << 40
-	}
+	runtimeLimit := runtimeAllocationLimitBytes()
 	unallocatableCapacity := func(elementBytes int64) int {
 		t.Helper()
 		count := runtimeLimit/uint64(elementBytes) + 1
@@ -1301,6 +1292,32 @@ func TestSnapshotCapacityPlansRejectRuntimeUnallocatableBackings(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if _, err := b.newCollisionBackingBytes(tt.plan); !errors.Is(err, ErrSnapshotLimit) {
 				t.Fatalf("planned collision backing error = %v, want ErrSnapshotLimit", err)
+			}
+		})
+	}
+}
+
+func TestRuntimeAllocationLimitBytesForTarget(t *testing.T) {
+	tests := []struct {
+		name    string
+		goos    string
+		goarch  string
+		intSize int
+		want    uint64
+	}{
+		{name: "js wasm", goos: "js", goarch: "wasm", intSize: 64, want: uint64(1) << 32},
+		{name: "wasip1 wasm", goos: "wasip1", goarch: "wasm", intSize: 64, want: uint64(1) << 32},
+		{name: "ios arm64", goos: "ios", goarch: "arm64", intSize: 64, want: uint64(1) << 40},
+		{name: "linux 386", goos: "linux", goarch: "386", intSize: 32, want: uint64(math.MaxUint32)},
+		{name: "linux arm", goos: "linux", goarch: "arm", intSize: 32, want: uint64(math.MaxUint32)},
+		{name: "linux mips", goos: "linux", goarch: "mips", intSize: 32, want: (uint64(1) << 31) - 1},
+		{name: "linux mipsle", goos: "linux", goarch: "mipsle", intSize: 32, want: (uint64(1) << 31) - 1},
+		{name: "linux amd64", goos: "linux", goarch: "amd64", intSize: 64, want: uint64(1) << 48},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := runtimeAllocationLimitBytesFor(tt.goos, tt.goarch, tt.intSize); got != tt.want {
+				t.Fatalf("runtime allocation limit for %s/%s int%d = %d, want %d", tt.goos, tt.goarch, tt.intSize, got, tt.want)
 			}
 		})
 	}
