@@ -101,6 +101,11 @@ func (c *snapshotCache) Get(ctx context.Context, consumer cacheConsumer) (*cache
 	if closed {
 		return nil, context.Canceled
 	}
+	if consumer == cachePull {
+		if err := c.preflightPullPublication(); err != nil {
+			return nil, err
+		}
+	}
 
 	result := c.group.DoChan("snapshot", func() (any, error) {
 		c.buildGate.RLock()
@@ -163,6 +168,20 @@ func (c *snapshotCache) Get(ctx context.Context, consumer cacheConsumer) (*cache
 	}
 }
 
+func (c *snapshotCache) preflightPullPublication() error {
+	c.buildGate.RLock()
+	defer c.buildGate.RUnlock()
+	if c.closed {
+		return context.Canceled
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.publicationBusyLocked() {
+		return ErrRetiredPayloadBusy
+	}
+	return nil
+}
+
 func (c *snapshotCache) publish(built *snapshot) (*cachedSnapshot, error) {
 	c.buildGate.RLock()
 	defer c.buildGate.RUnlock()
@@ -173,11 +192,7 @@ func (c *snapshotCache) publish(built *snapshot) (*cachedSnapshot, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	current := c.current.Load()
-	retained := c.retiredGenerations
-	if current != nil && current.snapshotLease.activePayloads.Load() > 0 {
-		retained++
-	}
-	if retained+1 > 2 {
+	if c.publicationBusyLocked() {
 		return nil, ErrRetiredPayloadBusy
 	}
 
@@ -199,6 +214,14 @@ func (c *snapshotCache) publish(built *snapshot) (*cachedSnapshot, error) {
 		c.expire(generation)
 	})
 	return entry, nil
+}
+
+func (c *snapshotCache) publicationBusyLocked() bool {
+	retained := c.retiredGenerations
+	if current := c.current.Load(); current != nil && current.snapshotLease.activePayloads.Load() > 0 {
+		retained++
+	}
+	return retained+1 > 2
 }
 
 func (c *snapshotCache) expire(generation uint64) {

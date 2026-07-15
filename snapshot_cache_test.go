@@ -251,6 +251,170 @@ func TestSnapshotCacheRejectsThirdRetainedPayloadGeneration(t *testing.T) {
 	}
 }
 
+func TestSnapshotCachePullBusyPreflightSkipsBuildAndRecoversAfterRelease(t *testing.T) {
+	base := time.Unix(100, 0)
+	var builds atomic.Int64
+	cache := newSnapshotCache(time.Hour, func(context.Context) (*snapshot, error) {
+		builds.Add(1)
+		return &snapshot{textPayload: []byte("third")}, nil
+	})
+	cache.now = func() time.Time { return base }
+	defer cache.Close()
+
+	first, err := cache.publish(&snapshot{textPayload: []byte("first")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, releaseFirst, err := cache.acquirePayload(first, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := cache.publish(&snapshot{textPayload: []byte("second")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, releaseSecond, err := cache.acquirePayload(second, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseSecond()
+
+	base = base.Add(2 * time.Hour)
+	generationBefore := cache.nextGeneration.Load()
+	if got, err := cache.Get(context.Background(), cachePull); got != nil || !errors.Is(err, ErrRetiredPayloadBusy) {
+		t.Fatalf("busy pull = (%p, %v), want (nil, ErrRetiredPayloadBusy)", got, err)
+	}
+	if got := builds.Load(); got != 0 {
+		t.Fatalf("busy pull builds = %d, want 0", got)
+	}
+	if got := cache.nextGeneration.Load(); got != generationBefore {
+		t.Fatalf("busy pull advanced generation from %d to %d", generationBefore, got)
+	}
+	if got := cache.current.Load(); got != second {
+		t.Fatal("busy pull replaced current snapshot")
+	}
+
+	releaseFirst()
+	third, err := cache.Get(context.Background(), cachePull)
+	if err != nil {
+		t.Fatalf("pull after release returned error: %v", err)
+	}
+	if third == nil {
+		t.Fatal("pull after release returned nil snapshot")
+	}
+	if string(third.textPayload) != "third" {
+		t.Fatalf("pull after release payload = %q, want third", third.textPayload)
+	}
+	if got := builds.Load(); got != 1 {
+		t.Fatalf("pull-after-release builds = %d, want 1", got)
+	}
+}
+
+func TestSnapshotCachePushBusyStillBuildsPublicationFallback(t *testing.T) {
+	base := time.Unix(100, 0)
+	var builds atomic.Int64
+	cache := newSnapshotCache(time.Hour, func(context.Context) (*snapshot, error) {
+		builds.Add(1)
+		return &snapshot{textPayload: []byte("push fallback")}, nil
+	})
+	cache.now = func() time.Time { return base }
+	defer cache.Close()
+
+	first, err := cache.publish(&snapshot{textPayload: []byte("first")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, releaseFirst, err := cache.acquirePayload(first, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseFirst()
+	second, err := cache.publish(&snapshot{textPayload: []byte("second")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, releaseSecond, err := cache.acquirePayload(second, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseSecond()
+
+	base = base.Add(2 * time.Hour)
+	got, err := cache.Get(context.Background(), cachePush)
+	if got != nil {
+		t.Fatalf("busy push returned cached snapshot %p", got)
+	}
+	var publishErr *snapshotPublishError
+	if !errors.As(err, &publishErr) || !errors.Is(err, ErrRetiredPayloadBusy) || publishErr.snapshot == nil {
+		t.Fatalf("busy push error = %v, want snapshotPublishError fallback", err)
+	}
+	if string(publishErr.snapshot.textPayload) != "push fallback" {
+		t.Fatalf("push fallback payload = %q", publishErr.snapshot.textPayload)
+	}
+	if got := builds.Load(); got != 1 {
+		t.Fatalf("busy push builds = %d, want 1", got)
+	}
+}
+
+func TestSnapshotCachePullBusyReleaseRaceRecoversWithoutDuplicateBuild(t *testing.T) {
+	for iteration := 0; iteration < 50; iteration++ {
+		base := time.Unix(100, 0)
+		var builds atomic.Int64
+		cache := newSnapshotCache(time.Hour, func(context.Context) (*snapshot, error) {
+			builds.Add(1)
+			return &snapshot{textPayload: []byte("recovered")}, nil
+		})
+		cache.now = func() time.Time { return base }
+
+		first, err := cache.publish(&snapshot{textPayload: []byte("first")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, releaseFirst, err := cache.acquirePayload(first, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		second, err := cache.publish(&snapshot{textPayload: []byte("second")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, releaseSecond, err := cache.acquirePayload(second, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		base = base.Add(2 * time.Hour)
+
+		start := make(chan struct{})
+		result := make(chan error, 1)
+		releaseDone := make(chan struct{})
+		go func() {
+			<-start
+			_, err := cache.Get(context.Background(), cachePull)
+			result <- err
+		}()
+		go func() {
+			<-start
+			releaseFirst()
+			close(releaseDone)
+		}()
+		close(start)
+		if err := <-result; err != nil && !errors.Is(err, ErrRetiredPayloadBusy) {
+			t.Fatalf("iteration %d raced pull error = %v", iteration, err)
+		}
+		<-releaseDone
+		if builds.Load() == 0 {
+			if _, err := cache.Get(context.Background(), cachePull); err != nil {
+				t.Fatalf("iteration %d recovery pull error: %v", iteration, err)
+			}
+		}
+		if got := builds.Load(); got != 1 {
+			t.Fatalf("iteration %d builds = %d, want 1", iteration, got)
+		}
+		releaseSecond()
+		cache.Close()
+	}
+}
+
 func TestSnapshotCacheAcquirePayloadRetriesOnceWhenExpiryWins(t *testing.T) {
 	base := time.Unix(100, 0)
 	var builds atomic.Int64
@@ -723,7 +887,7 @@ func TestSnapshotCacheBlockedErrorHandlerDoesNotRetainRejectedSnapshot(t *testin
 
 	cache.now = func() time.Time { return base.Add(time.Hour) }
 	func() {
-		result, err := cache.Get(context.Background(), cachePull)
+		result, err := cache.Get(context.Background(), cachePush)
 		if result != nil || !errors.Is(err, ErrRetiredPayloadBusy) {
 			t.Fatalf("third publication = (%p, %v), want ErrRetiredPayloadBusy", result, err)
 		}

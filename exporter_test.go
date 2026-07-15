@@ -748,17 +748,14 @@ func TestExporterSharedPublicationFailureCallsErrorHandlerOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first := impl.snapshotCache.current.Load()
-	impl.snapshotCache.expire(first.generation)
-	_, releaseSecond, err := impl.snapshotCache.AcquirePayload(context.Background(), false)
+	impl.snapshotCache.expire(impl.snapshotCache.current.Load().generation)
+	second, err := impl.snapshotCache.Get(context.Background(), cachePush)
 	if err != nil {
 		releaseFirst()
 		t.Fatal(err)
 	}
-	second := impl.snapshotCache.current.Load()
 	impl.snapshotCache.expire(second.generation)
 	defer releaseFirst()
-	defer releaseSecond()
 
 	results := make(chan exporterHTTPResult, 4)
 	for range 4 {
@@ -775,6 +772,15 @@ func TestExporterSharedPublicationFailureCallsErrorHandlerOnce(t *testing.T) {
 	}
 	<-collector.thirdStarted
 	waitForInFlight(t, impl.exporter, 4)
+	competing, err := impl.snapshotCache.publish(&snapshot{textPayload: []byte("competing")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, releaseCompeting, err := impl.snapshotCache.acquirePayload(competing, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseCompeting()
 	close(collector.thirdRelease)
 	for range 4 {
 		result := <-results
@@ -785,6 +791,71 @@ func TestExporterSharedPublicationFailureCallsErrorHandlerOnce(t *testing.T) {
 	waitForAtomicAtLeast(t, &callbackCalls, 1)
 	if got := callbackCalls.Load(); got != 1 {
 		t.Fatalf("ErrorHandler calls = %d, want one shared callback", got)
+	}
+}
+
+func TestExporterBusyPullPreflightReturns503WithoutBuild(t *testing.T) {
+	collector := newThirdBuildBlockingCollector()
+	var callbackCalls atomic.Int64
+	cfg := exporterManagerConfig(&PrometheusExporterConfig{
+		ListenAddress:    "127.0.0.1:0",
+		SnapshotCacheTTL: time.Hour,
+	})
+	cfg.ErrorHandler = func(error) { callbackCalls.Add(1) }
+	mgr, err := NewManager(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.RegisterCollector(collector)
+	if err := mgr.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Stop()
+	impl := mgr.(*managerImpl)
+
+	_, releaseFirst, err := impl.snapshotCache.AcquirePayload(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseFirst()
+	impl.snapshotCache.expire(impl.snapshotCache.current.Load().generation)
+	_, releaseSecond, err := impl.snapshotCache.AcquirePayload(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseSecond()
+	impl.snapshotCache.expire(impl.snapshotCache.current.Load().generation)
+
+	buildsBefore := collector.builds.Load()
+	response, err := http.Get(impl.exporter.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(response.Body)
+	response.Body.Close()
+	if response.StatusCode != http.StatusServiceUnavailable || !bytes.Contains(body, []byte(ErrRetiredPayloadBusy.Error())) {
+		t.Fatalf("busy preflight response = status %d body %q, want 503 ErrRetiredPayloadBusy", response.StatusCode, body)
+	}
+	if got := collector.builds.Load() - buildsBefore; got != 0 {
+		t.Fatalf("busy preflight request builds = %d, want 0", got)
+	}
+	if got := callbackCalls.Load(); got != 0 {
+		t.Fatalf("busy preflight ErrorHandler calls = %d, want 0 without a build", got)
+	}
+
+	releaseFirst()
+	close(collector.thirdRelease)
+	response, err = http.Get(impl.exporter.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, response.Body)
+	response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("recovery response status = %d, want 200", response.StatusCode)
+	}
+	if got := collector.builds.Load(); got != 3 {
+		t.Fatalf("recovery builds = %d, want 3", got)
 	}
 }
 
@@ -860,14 +931,13 @@ func TestExporterCanceledWaitersStillReportPublicationFailureOnce(t *testing.T) 
 		t.Fatal(err)
 	}
 	impl.snapshotCache.expire(impl.snapshotCache.current.Load().generation)
-	_, releaseSecond, err := impl.snapshotCache.AcquirePayload(context.Background(), false)
+	second, err := impl.snapshotCache.Get(context.Background(), cachePush)
 	if err != nil {
 		releaseFirst()
 		t.Fatal(err)
 	}
-	impl.snapshotCache.expire(impl.snapshotCache.current.Load().generation)
+	impl.snapshotCache.expire(second.generation)
 	defer releaseFirst()
-	defer releaseSecond()
 
 	cancels := make([]context.CancelFunc, 0, 4)
 	results := make(chan error, 4)
@@ -888,6 +958,15 @@ func TestExporterCanceledWaitersStillReportPublicationFailureOnce(t *testing.T) 
 	}
 	<-collector.thirdStarted
 	waitForInFlight(t, impl.exporter, 4)
+	competing, err := impl.snapshotCache.publish(&snapshot{textPayload: []byte("competing")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, releaseCompeting, err := impl.snapshotCache.acquirePayload(competing, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseCompeting()
 	for _, cancel := range cancels {
 		cancel()
 	}
