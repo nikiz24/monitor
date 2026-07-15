@@ -1,0 +1,892 @@
+package monitor
+
+import (
+	"bytes"
+	"compress/gzip"
+	"errors"
+	"io"
+	"math"
+	"reflect"
+	"runtime"
+	"runtime/debug"
+	"strings"
+	"testing"
+	"time"
+	"unsafe"
+	"weak"
+
+	dto "github.com/prometheus/client_model/go"
+	"github.com/prometheus/common/expfmt"
+	"github.com/prometheus/common/model"
+)
+
+func TestEncodeExpositionScalarRoundTrip(t *testing.T) {
+	builder, err := newSnapshotBuilder(snapshotBuildConfig{
+		capturedAt: time.Unix(1_700_000_000, 123),
+		namespace:  "app",
+		subsystem:  "prod",
+		commonLabels: []snapshotLabel{
+			{Name: "_instance_", Value: "10.0.0.1"},
+			{Name: "instance", Value: "instance\\with\nline"},
+			{Name: "_target_", Value: "服务"},
+			{Name: "custom", Value: ""},
+		},
+		maxBytes: 16 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := builder.AppendScalar("requests_total", Counter, 3, []snapshotLabel{
+		{Name: "quote", Value: `say "hello"`},
+		{Name: "route", Value: "/v1\nnext\\part"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := builder.AppendScalar("temperature", Gauge, -1.5, []snapshotLabel{
+		{Name: "room", Value: "lab"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := builder.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := planExposition(snapshot, 16<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := encodeExposition(snapshot, 16<<20); err != nil {
+		t.Fatal(err)
+	}
+	if int64(cap(snapshot.textPayload)) != plan.textCapacity || int64(cap(snapshot.gzipPayload)) != plan.gzipCapacity {
+		t.Fatalf("retained capacities = %d/%d, planned %d/%d", cap(snapshot.textPayload), cap(snapshot.gzipPayload), plan.textCapacity, plan.gzipCapacity)
+	}
+	retained := snapshot.EstimatedBytes + int64(cap(snapshot.textPayload)) + int64(cap(snapshot.gzipPayload))
+	if retained > plan.requiredBytes {
+		t.Fatalf("retained bytes = %d, required budget = %d", retained, plan.requiredBytes)
+	}
+	t.Logf("canonical=%d text_len/cap=%d/%d gzip_len/cap=%d/%d dto_working=%d required=%d retained=%d",
+		snapshot.EstimatedBytes, len(snapshot.textPayload), cap(snapshot.textPayload), len(snapshot.gzipPayload), cap(snapshot.gzipPayload), plan.dtoWorkingBytes, plan.requiredBytes, retained)
+	families := parseExposition(t, snapshot.textPayload)
+	assertScalarFamily(t, families["app_prod_requests_total"], dto.MetricType_COUNTER, 3, map[string]string{
+		"_instance_": "10.0.0.1",
+		"instance":   "instance\\with\nline",
+		"_target_":   "服务",
+		"custom":     "",
+		"quote":      `say "hello"`,
+		"route":      "/v1\nnext\\part",
+	})
+	assertScalarFamily(t, families["app_prod_temperature"], dto.MetricType_GAUGE, -1.5, map[string]string{
+		"_instance_": "10.0.0.1",
+		"instance":   "instance\\with\nline",
+		"_target_":   "服务",
+		"custom":     "",
+		"room":       "lab",
+	})
+	if strings.Contains(string(snapshot.textPayload), "__name__=") {
+		t.Fatal("__name__ emitted as an ordinary label")
+	}
+
+	zr, err := gzip.NewReader(bytes.NewReader(snapshot.gzipPayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	uncompressed, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := zr.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(uncompressed, snapshot.textPayload) {
+		t.Fatal("gzip payload does not decompress byte-for-byte to text")
+	}
+}
+
+func TestEncodeOfficialHistogramRoundTrip(t *testing.T) {
+	collector := NewHistogramCollector("histograms", nil)
+	collector.RegisterHistogram("latency", []float64{1, 2})
+	collector.Observe("latency", 0.5)
+	collector.Observe("latency", 3)
+	builder, err := newSnapshotBuilder(snapshotBuildConfig{
+		capturedAt:   time.Unix(1_700_000_000, 0),
+		namespace:    "app",
+		subsystem:    "prod",
+		commonLabels: []snapshotLabel{{Name: "zone", Value: "west"}},
+		maxBytes:     16 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := collector.CollectTo(builder); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := builder.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonical := snapshot.Samples[0].Histogram
+	if len(canonical.Bucket) != 2 || math.IsInf(canonical.Bucket[len(canonical.Bucket)-1].GetUpperBound(), 1) {
+		t.Fatalf("canonical buckets = %#v, want finite buckets only", canonical.Bucket)
+	}
+
+	if err := encodeExposition(snapshot, 16<<20); err != nil {
+		t.Fatal(err)
+	}
+	family := parseExposition(t, snapshot.textPayload)["app_prod_latency"]
+	if family == nil || family.GetType() != dto.MetricType_HISTOGRAM || len(family.Metric) != 1 {
+		t.Fatalf("parsed histogram family = %#v", family)
+	}
+	metric := family.Metric[0]
+	histogram := metric.GetHistogram()
+	if histogram.GetSampleCount() != 2 || histogram.GetSampleSum() != 3.5 {
+		t.Fatalf("histogram count/sum = %d/%v, want 2/3.5", histogram.GetSampleCount(), histogram.GetSampleSum())
+	}
+	gotBuckets := make(map[float64]uint64, len(histogram.Bucket))
+	for _, bucket := range histogram.Bucket {
+		gotBuckets[bucket.GetUpperBound()] = bucket.GetCumulativeCount()
+	}
+	wantBuckets := map[float64]uint64{1: 1, 2: 1, math.Inf(1): 2}
+	if !reflect.DeepEqual(gotBuckets, wantBuckets) {
+		t.Fatalf("histogram buckets = %#v, want %#v", gotBuckets, wantBuckets)
+	}
+	if got := labelMap(metric); !reflect.DeepEqual(got, map[string]string{"zone": "west"}) {
+		t.Fatalf("histogram labels = %#v", got)
+	}
+	if metric.TimestampMs != nil {
+		t.Fatalf("unexpected timestamp %d", metric.GetTimestampMs())
+	}
+	if !strings.Contains(string(snapshot.textPayload), `le="+Inf"`) {
+		t.Fatalf("text does not contain encoder-generated +Inf bucket:\n%s", snapshot.textPayload)
+	}
+}
+
+func TestEncodeExpositionPreservesSpecialFloatValues(t *testing.T) {
+	builder, err := newSnapshotBuilder(snapshotBuildConfig{
+		capturedAt: time.Unix(1_700_000_000, 0),
+		namespace:  "app",
+		subsystem:  "prod",
+		maxBytes:   16 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []struct {
+		name  string
+		value float64
+	}{
+		{name: "nan", value: math.NaN()},
+		{name: "positive", value: math.Inf(1)},
+		{name: "negative", value: math.Inf(-1)},
+	} {
+		if err := builder.AppendScalar(value.name, Gauge, value.value, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot, err := builder.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := encodeExposition(snapshot, 16<<20); err != nil {
+		t.Fatal(err)
+	}
+	families := parseExposition(t, snapshot.textPayload)
+	if !math.IsNaN(families["app_prod_nan"].Metric[0].GetGauge().GetValue()) ||
+		!math.IsInf(families["app_prod_positive"].Metric[0].GetGauge().GetValue(), 1) ||
+		!math.IsInf(families["app_prod_negative"].Metric[0].GetGauge().GetValue(), -1) {
+		t.Fatalf("special values changed after round trip:\n%s", snapshot.textPayload)
+	}
+}
+
+func TestEncodeExpositionIsDeterministic(t *testing.T) {
+	forward := buildEquivalentExpositionSnapshot(t, false)
+	reverse := buildEquivalentExpositionSnapshot(t, true)
+	if err := encodeExposition(forward, 16<<20); err != nil {
+		t.Fatal(err)
+	}
+	if err := encodeExposition(reverse, 16<<20); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(forward.textPayload, reverse.textPayload) {
+		t.Fatalf("text differs by insertion order:\nforward:\n%s\nreverse:\n%s", forward.textPayload, reverse.textPayload)
+	}
+	if !bytes.Equal(forward.gzipPayload, reverse.gzipPayload) {
+		t.Fatal("gzip differs by insertion order")
+	}
+	if bytes.Contains(forward.textPayload, []byte(" 1700000000")) {
+		t.Fatalf("text contains an explicit timestamp:\n%s", forward.textPayload)
+	}
+	wantOrder := []string{
+		"# TYPE app_prod_alpha gauge\n",
+		"app_prod_alpha{a=\"1\",m=\"middle\",y=\"shared\"} 1\n",
+		"app_prod_alpha{a=\"1\",m=\"middle\",y=\"shared\",z=\"last-2\"} 2\n",
+		"# TYPE app_prod_zeta counter\n",
+	}
+	offset := 0
+	for _, fragment := range wantOrder {
+		index := bytes.Index(forward.textPayload[offset:], []byte(fragment))
+		if index < 0 {
+			t.Fatalf("missing ordered fragment %q in:\n%s", fragment, forward.textPayload)
+		}
+		offset += index + len(fragment)
+	}
+}
+
+func buildEquivalentExpositionSnapshot(t *testing.T, reverse bool) *snapshot {
+	t.Helper()
+	common := []snapshotLabel{{Name: "a", Value: "1"}, {Name: "y", Value: "shared"}}
+	if reverse {
+		common[0], common[1] = common[1], common[0]
+	}
+	builder, err := newSnapshotBuilder(snapshotBuildConfig{
+		capturedAt:   time.Unix(1_700_000_000, 0),
+		namespace:    "app",
+		subsystem:    "prod",
+		commonLabels: common,
+		maxBytes:     16 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	samples := []struct {
+		name       string
+		metricType MetricType
+		value      float64
+		labels     []snapshotLabel
+	}{
+		{name: "alpha", metricType: Gauge, value: 1, labels: []snapshotLabel{{Name: "m", Value: "middle"}}},
+		{name: "alpha", metricType: Gauge, value: 2, labels: []snapshotLabel{{Name: "z", Value: "last-2"}, {Name: "m", Value: "middle"}}},
+		{name: "zeta", metricType: Counter, value: 3, labels: []snapshotLabel{{Name: "m", Value: "middle"}}},
+	}
+	if reverse {
+		for left, right := 0, len(samples)-1; left < right; left, right = left+1, right-1 {
+			samples[left], samples[right] = samples[right], samples[left]
+		}
+	}
+	for _, sample := range samples {
+		if err := builder.AppendScalar(sample.name, sample.metricType, sample.value, sample.labels); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot, err := builder.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snapshot
+}
+
+func TestEncodeExpositionRejectsMalformedCanonicalSnapshot(t *testing.T) {
+	tests := []struct {
+		name    string
+		mutate  func(*snapshot)
+		want    error
+		message string
+	}{
+		{
+			name: "summary",
+			mutate: func(snapshot *snapshot) {
+				snapshot.Families[0].MetricType = Summary
+			},
+			want: ErrUnsupportedSummary,
+		},
+		{
+			name: "unknown type",
+			mutate: func(snapshot *snapshot) {
+				snapshot.Families[0].MetricType = MetricType(99)
+			},
+			message: "unsupported metric type 99",
+		},
+		{
+			name: "zero sample family",
+			mutate: func(snapshot *snapshot) {
+				snapshot.Families[0].SampleCount = 0
+			},
+			message: "sample range",
+		},
+		{
+			name: "sample range past end",
+			mutate: func(snapshot *snapshot) {
+				snapshot.Families[0].SampleCount = math.MaxUint32
+			},
+			message: "sample range",
+		},
+		{
+			name: "sample gap",
+			mutate: func(snapshot *snapshot) {
+				snapshot.Families[0].SampleStart = 1
+			},
+			message: "sample range",
+		},
+		{
+			name: "label offset past end",
+			mutate: func(snapshot *snapshot) {
+				snapshot.Samples[0].LabelStart = math.MaxUint32
+			},
+			message: "label range",
+		},
+		{
+			name: "nil histogram",
+			mutate: func(snapshot *snapshot) {
+				snapshot.Families[0].MetricType = Histogram
+				snapshot.Samples[0].Histogram = nil
+			},
+			want: ErrMalformedHistogram,
+		},
+		{
+			name: "scalar histogram data",
+			mutate: func(snapshot *snapshot) {
+				count := uint64(0)
+				sum := float64(0)
+				snapshot.Samples[0].Histogram = &dto.Histogram{SampleCount: &count, SampleSum: &sum}
+			},
+			message: "has histogram data",
+		},
+		{
+			name: "duplicate common labels",
+			mutate: func(snapshot *snapshot) {
+				snapshot.CommonLabels = []snapshotLabel{{Name: "zone", Value: "a"}, {Name: "zone", Value: "b"}}
+			},
+			want: ErrLabelConflict,
+		},
+		{
+			name: "common sample conflict",
+			mutate: func(snapshot *snapshot) {
+				snapshot.CommonLabels = []snapshotLabel{{Name: "route", Value: "common"}}
+			},
+			want: ErrLabelConflict,
+		},
+		{
+			name: "reserved name label",
+			mutate: func(snapshot *snapshot) {
+				snapshot.Labels[0].Name = "__name__"
+			},
+			want: ErrLabelConflict,
+		},
+		{
+			name: "duplicate sample labels",
+			mutate: func(snapshot *snapshot) {
+				snapshot.Labels = []snapshotLabel{{Name: "route", Value: "a"}, {Name: "route", Value: "b"}}
+				snapshot.Samples[0].LabelCount = 2
+			},
+			want: ErrLabelConflict,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			snapshot := directScalarExpositionSnapshot()
+			test.mutate(snapshot)
+			snapshot.textPayload = []byte("old text")
+			snapshot.gzipPayload = []byte("old gzip")
+			err := encodeExposition(snapshot, 16<<20)
+			if err == nil {
+				t.Fatal("malformed snapshot encoded successfully")
+			}
+			if test.want != nil && !errors.Is(err, test.want) {
+				t.Fatalf("error = %v, want %v", err, test.want)
+			}
+			if test.message != "" && !strings.Contains(err.Error(), test.message) {
+				t.Fatalf("error = %q, want substring %q", err, test.message)
+			}
+			if snapshot.textPayload != nil || snapshot.gzipPayload != nil {
+				t.Fatalf("failed encode retained payloads %q/%q", snapshot.textPayload, snapshot.gzipPayload)
+			}
+		})
+	}
+}
+
+func directScalarExpositionSnapshot() *snapshot {
+	return &snapshot{
+		Families:       []snapshotFamily{{Name: "metric", MetricType: Gauge, SampleCount: 1}},
+		Samples:        []snapshotSample{{Value: 1, LabelCount: 1}},
+		Labels:         []snapshotLabel{{Name: "route", Value: "/v1"}},
+		EstimatedBytes: 256,
+	}
+}
+
+func TestEncodeExpositionClearsPayloadsOnEveryStageError(t *testing.T) {
+	wantErr := errors.New("injected exposition failure")
+	tests := []struct {
+		name     string
+		makeOps  func(*snapshot, expositionPlan) expositionOps
+		want     error
+		contains string
+	}{
+		{
+			name: "encoder factory",
+			makeOps: func(*snapshot, expositionPlan) expositionOps {
+				ops := defaultExpositionOps
+				ops.newEncoder = func(io.Writer) (expositionEncoder, error) { return nil, wantErr }
+				return ops
+			},
+			want: wantErr,
+		},
+		{
+			name: "encoder encode",
+			makeOps: func(*snapshot, expositionPlan) expositionOps {
+				ops := defaultExpositionOps
+				ops.newEncoder = func(io.Writer) (expositionEncoder, error) {
+					return &injectedExpositionEncoder{encodeErr: wantErr}, nil
+				}
+				return ops
+			},
+			want: wantErr,
+		},
+		{
+			name: "encoder close",
+			makeOps: func(*snapshot, expositionPlan) expositionOps {
+				ops := defaultExpositionOps
+				ops.newEncoder = func(io.Writer) (expositionEncoder, error) {
+					return &injectedExpositionEncoder{closeErr: wantErr}, nil
+				}
+				return ops
+			},
+			want: wantErr,
+		},
+		{
+			name: "text capacity",
+			makeOps: func(_ *snapshot, plan expositionPlan) expositionOps {
+				ops := defaultExpositionOps
+				ops.newEncoder = func(writer io.Writer) (expositionEncoder, error) {
+					return &injectedExpositionEncoder{writer: writer, writeBytes: int(plan.textCapacity) + 1}, nil
+				}
+				return ops
+			},
+			want: ErrSnapshotLimit,
+		},
+		{
+			name: "gzip factory",
+			makeOps: func(*snapshot, expositionPlan) expositionOps {
+				ops := defaultExpositionOps
+				ops.newGzipWriter = func(io.Writer) (expositionWriteCloser, error) { return nil, wantErr }
+				return ops
+			},
+			want: wantErr,
+		},
+		{
+			name: "gzip write",
+			makeOps: func(*snapshot, expositionPlan) expositionOps {
+				ops := defaultExpositionOps
+				ops.newGzipWriter = func(io.Writer) (expositionWriteCloser, error) {
+					return &injectedExpositionWriteCloser{writeErr: wantErr}, nil
+				}
+				return ops
+			},
+			want: wantErr,
+		},
+		{
+			name: "gzip short write",
+			makeOps: func(*snapshot, expositionPlan) expositionOps {
+				ops := defaultExpositionOps
+				ops.newGzipWriter = func(io.Writer) (expositionWriteCloser, error) {
+					return &injectedExpositionWriteCloser{shortWrite: true}, nil
+				}
+				return ops
+			},
+			want: io.ErrShortWrite,
+		},
+		{
+			name: "gzip close",
+			makeOps: func(*snapshot, expositionPlan) expositionOps {
+				ops := defaultExpositionOps
+				ops.newGzipWriter = func(io.Writer) (expositionWriteCloser, error) {
+					return &injectedExpositionWriteCloser{closeErr: wantErr}, nil
+				}
+				return ops
+			},
+			want: wantErr,
+		},
+		{
+			name: "gzip capacity",
+			makeOps: func(_ *snapshot, plan expositionPlan) expositionOps {
+				ops := defaultExpositionOps
+				ops.newGzipWriter = func(writer io.Writer) (expositionWriteCloser, error) {
+					return &injectedExpositionWriteCloser{writer: writer, writeBytes: int(plan.gzipCapacity) + 1}, nil
+				}
+				return ops
+			},
+			want: ErrSnapshotLimit,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			snapshot := directScalarExpositionSnapshot()
+			plan, err := planExposition(snapshot, 16<<20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			snapshot.textPayload = make([]byte, 8, 128)
+			snapshot.gzipPayload = make([]byte, 8, 256)
+			ops := test.makeOps(snapshot, plan)
+			originalNewEncoder := ops.newEncoder
+			ops.newEncoder = func(writer io.Writer) (expositionEncoder, error) {
+				if snapshot.textPayload != nil || snapshot.gzipPayload != nil {
+					t.Fatal("old payloads were not cleared before encoding")
+				}
+				return originalNewEncoder(writer)
+			}
+			err = encodeExpositionWithOps(snapshot, 16<<20, ops)
+			if !errors.Is(err, test.want) {
+				t.Fatalf("error = %v, want %v", err, test.want)
+			}
+			if test.contains != "" && !strings.Contains(err.Error(), test.contains) {
+				t.Fatalf("error = %q, want substring %q", err, test.contains)
+			}
+			if snapshot.textPayload != nil || snapshot.gzipPayload != nil {
+				t.Fatalf("failed encode retained payloads %q/%q", snapshot.textPayload, snapshot.gzipPayload)
+			}
+		})
+	}
+}
+
+type injectedExpositionEncoder struct {
+	writer     io.Writer
+	writeBytes int
+	encodeErr  error
+	closeErr   error
+}
+
+func (e *injectedExpositionEncoder) Encode(*dto.MetricFamily) error {
+	if e.writeBytes > 0 {
+		_, err := e.writer.Write(make([]byte, e.writeBytes))
+		return err
+	}
+	return e.encodeErr
+}
+
+func (e *injectedExpositionEncoder) Close() error { return e.closeErr }
+
+type injectedExpositionWriteCloser struct {
+	writer     io.Writer
+	writeBytes int
+	writeErr   error
+	closeErr   error
+	shortWrite bool
+}
+
+func (w *injectedExpositionWriteCloser) Write(payload []byte) (int, error) {
+	if w.writeBytes > 0 {
+		return w.writer.Write(make([]byte, w.writeBytes))
+	}
+	if w.writeErr != nil {
+		return 0, w.writeErr
+	}
+	if w.shortWrite {
+		return len(payload) / 2, nil
+	}
+	return len(payload), nil
+}
+
+func (w *injectedExpositionWriteCloser) Close() error { return w.closeErr }
+
+func TestEncodeExpositionBudgetBoundaryUsesBackingCapacity(t *testing.T) {
+	snapshot := directScalarExpositionSnapshot()
+	plan, err := planExposition(snapshot, 16<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := encodeExposition(snapshot, plan.requiredBytes); err != nil {
+		t.Fatalf("exact budget %d rejected: %v", plan.requiredBytes, err)
+	}
+	retained := snapshot.EstimatedBytes + int64(cap(snapshot.textPayload)) + int64(cap(snapshot.gzipPayload))
+	if retained > plan.requiredBytes {
+		t.Fatalf("retained bytes = %d, max = %d", retained, plan.requiredBytes)
+	}
+	if int64(cap(snapshot.textPayload)) != plan.textCapacity || int64(cap(snapshot.gzipPayload)) != plan.gzipCapacity {
+		t.Fatalf("retained capacities = %d/%d, planned = %d/%d", cap(snapshot.textPayload), cap(snapshot.gzipPayload), plan.textCapacity, plan.gzipCapacity)
+	}
+	t.Logf("exact budget=%d retained=%d text=%d/%d gzip=%d/%d dto_working=%d", plan.requiredBytes, retained,
+		len(snapshot.textPayload), cap(snapshot.textPayload), len(snapshot.gzipPayload), cap(snapshot.gzipPayload), plan.dtoWorkingBytes)
+	if err := encodeExposition(snapshot, plan.requiredBytes-1); !errors.Is(err, ErrSnapshotLimit) {
+		t.Fatalf("one-below budget error = %v, want ErrSnapshotLimit", err)
+	}
+	if snapshot.textPayload != nil || snapshot.gzipPayload != nil {
+		t.Fatal("one-below failure retained payload")
+	}
+}
+
+func TestEncodeExpositionRejectsUnsafeBudgetsAndEscapedOutput(t *testing.T) {
+	for _, maxBytes := range []int64{0, -1} {
+		snapshot := directScalarExpositionSnapshot()
+		if err := encodeExposition(snapshot, maxBytes); !errors.Is(err, ErrSnapshotLimit) {
+			t.Fatalf("maxBytes=%d error=%v, want ErrSnapshotLimit", maxBytes, err)
+		}
+	}
+	overflow := directScalarExpositionSnapshot()
+	overflow.EstimatedBytes = math.MaxInt64
+	if err := encodeExposition(overflow, math.MaxInt64); !errors.Is(err, ErrSnapshotLimit) {
+		t.Fatalf("overflow error = %v, want ErrSnapshotLimit", err)
+	}
+
+	escaped := directScalarExpositionSnapshot()
+	escaped.Labels[0].Value = strings.Repeat("\\\"\n", 100_000)
+	fullPlan, err := planExposition(escaped, 32<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fullPlan.textCapacity <= int64(len(escaped.Labels[0].Value)) {
+		t.Fatalf("escaped text bound = %d, raw value bytes = %d", fullPlan.textCapacity, len(escaped.Labels[0].Value))
+	}
+	limitedBudget := escaped.EstimatedBytes + gzipWorkingMemoryEstimate + 64
+	if err := encodeExposition(escaped, limitedBudget); !errors.Is(err, ErrSnapshotLimit) {
+		t.Fatalf("escaped output budget error = %v, want ErrSnapshotLimit", err)
+	}
+	if escaped.textPayload != nil || escaped.gzipPayload != nil {
+		t.Fatal("escaped output failure retained payload")
+	}
+}
+
+func TestEncodeExpositionReplacesBackingAndFailedReencodeClearsIt(t *testing.T) {
+	snapshot := directScalarExpositionSnapshot()
+	if err := encodeExposition(snapshot, 16<<20); err != nil {
+		t.Fatal(err)
+	}
+	oldText := snapshot.textPayload
+	oldGzip := snapshot.gzipPayload
+	if err := encodeExposition(snapshot, 16<<20); err != nil {
+		t.Fatal(err)
+	}
+	if unsafe.SliceData(snapshot.textPayload) == unsafe.SliceData(oldText) || unsafe.SliceData(snapshot.gzipPayload) == unsafe.SliceData(oldGzip) {
+		t.Fatal("successful re-encode reused an old retained backing")
+	}
+	if !bytes.Equal(snapshot.textPayload, oldText) || !bytes.Equal(snapshot.gzipPayload, oldGzip) {
+		t.Fatal("equivalent re-encode changed payload bytes")
+	}
+
+	wantErr := errors.New("failed re-encode")
+	ops := defaultExpositionOps
+	ops.newEncoder = func(io.Writer) (expositionEncoder, error) {
+		return &injectedExpositionEncoder{encodeErr: wantErr}, nil
+	}
+	if err := encodeExpositionWithOps(snapshot, 16<<20, ops); !errors.Is(err, wantErr) {
+		t.Fatalf("failed re-encode error = %v, want %v", err, wantErr)
+	}
+	if snapshot.textPayload != nil || snapshot.gzipPayload != nil {
+		t.Fatal("failed re-encode retained old or partial payload")
+	}
+	// Keep the old slices live through the replacement checks so allocator
+	// reuse cannot make the pointer assertion vacuous.
+	if len(oldText) == 0 || len(oldGzip) == 0 {
+		t.Fatal("old payload unexpectedly empty")
+	}
+}
+
+func TestEncodeExpositionDoesNotPoolReplacedLargePayloads(t *testing.T) {
+	snapshot, oldText, oldGzip := replaceLargeExpositionPayloads(t)
+	for range 2 {
+		runtime.GC()
+	}
+	if oldText.Value() != nil || oldGzip.Value() != nil {
+		t.Fatal("replaced payload backing larger than 1 MiB remains reachable")
+	}
+	runtime.KeepAlive(snapshot)
+}
+
+func replaceLargeExpositionPayloads(t *testing.T) (*snapshot, weak.Pointer[byte], weak.Pointer[byte]) {
+	t.Helper()
+	snapshot := directScalarExpositionSnapshot()
+	snapshot.Labels[0].Value = strings.Repeat("large-payload\\\"\n", 64_000)
+	if err := encodeExposition(snapshot, 16<<20); err != nil {
+		t.Fatal(err)
+	}
+	if cap(snapshot.textPayload) <= 1<<20 || cap(snapshot.gzipPayload) <= 1<<20 {
+		t.Fatalf("payload capacities = %d/%d, want both larger than 1 MiB", cap(snapshot.textPayload), cap(snapshot.gzipPayload))
+	}
+	oldText := weak.Make(unsafe.SliceData(snapshot.textPayload))
+	oldGzip := weak.Make(unsafe.SliceData(snapshot.gzipPayload))
+	if err := encodeExposition(snapshot, 16<<20); err != nil {
+		t.Fatal(err)
+	}
+	return snapshot, oldText, oldGzip
+}
+
+func TestDTOTypeRejectsUnsupportedTypes(t *testing.T) {
+	if _, err := dtoType(Summary); !errors.Is(err, ErrUnsupportedSummary) {
+		t.Fatalf("Summary error = %v, want ErrUnsupportedSummary", err)
+	}
+	if _, err := dtoType(MetricType(99)); err == nil || !strings.Contains(err.Error(), "unsupported metric type 99") {
+		t.Fatalf("unknown type error = %v", err)
+	}
+}
+
+func TestEncodeExposition100000SeriesMemoryBudget(t *testing.T) {
+	const maxBytes = int64(128 << 20)
+	collector := newTask5LabeledCounterCollector(100_000)
+	snapshot, err := buildTask5LabeledCounterSnapshot(collector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collector = nil
+	plan, err := planExposition(snapshot, maxBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.requiredBytes > maxBytes {
+		t.Fatalf("planned construction peak = %d, max = %d", plan.requiredBytes, maxBytes)
+	}
+
+	allocs := testing.AllocsPerRun(1, func() {
+		if err := encodeExposition(snapshot, maxBytes); err != nil {
+			panic(err)
+		}
+	})
+	if allocs > 1_000 {
+		t.Fatalf("100K encode allocated %.0f objects, want constant-family allocation rather than per-series escaping", allocs)
+	}
+
+	snapshot.textPayload = nil
+	snapshot.gzipPayload = nil
+	runtime.GC()
+	previousGCPercent := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(previousGCPercent)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	if err := encodeExposition(snapshot, maxBytes); err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&after)
+	totalAllocated := after.TotalAlloc - before.TotalAlloc
+	heapGrowth := after.HeapAlloc - before.HeapAlloc
+	retained := snapshot.EstimatedBytes + int64(cap(snapshot.textPayload)) + int64(cap(snapshot.gzipPayload))
+	if retained > maxBytes {
+		t.Fatalf("100K retained canonical+text+gzip = %d, max = %d", retained, maxBytes)
+	}
+	retiredSelectedPayload := max(int64(cap(snapshot.textPayload)), int64(cap(snapshot.gzipPayload)))
+	if retained+retiredSelectedPayload > maxBytes {
+		t.Fatalf("100K current plus one retired selected payload = %d, max = %d", retained+retiredSelectedPayload, maxBytes)
+	}
+	if totalAllocated > uint64(maxBytes) || heapGrowth > uint64(maxBytes) {
+		t.Fatalf("100K encode allocated/grew heap %d/%d, max evidence threshold %d", totalAllocated, heapGrowth, maxBytes)
+	}
+	t.Logf("100K exposition: canonical=%d text=%d/%d gzip=%d/%d retained=%d current_plus_retired=%d planned_peak=%d dto_working=%d allocations=%.0f TotalAlloc=%d HeapAlloc=%d",
+		snapshot.EstimatedBytes, len(snapshot.textPayload), cap(snapshot.textPayload), len(snapshot.gzipPayload), cap(snapshot.gzipPayload), retained,
+		retained+retiredSelectedPayload, plan.requiredBytes, plan.dtoWorkingBytes, allocs, totalAllocated, heapGrowth)
+
+	runtime.ReadMemStats(&before)
+	if err := encodeExposition(snapshot, snapshot.EstimatedBytes+1); !errors.Is(err, ErrSnapshotLimit) {
+		t.Fatalf("100K over-budget error = %v, want ErrSnapshotLimit", err)
+	}
+	runtime.ReadMemStats(&after)
+	rejectAllocated := after.TotalAlloc - before.TotalAlloc
+	if rejectAllocated > 1<<20 {
+		t.Fatalf("100K over-budget preflight allocated %d bytes, want at most 1 MiB", rejectAllocated)
+	}
+	if snapshot.textPayload != nil || snapshot.gzipPayload != nil {
+		t.Fatal("100K over-budget preflight retained payload")
+	}
+	t.Logf("100K over-budget preflight TotalAlloc=%d", rejectAllocated)
+	runtime.KeepAlive(snapshot)
+}
+
+var benchmarkExpositionSnapshotSink *snapshot
+
+func BenchmarkEncodeExposition100000Series(b *testing.B) {
+	collector := newTask5LabeledCounterCollector(100_000)
+	snapshot, err := buildTask5LabeledCounterSnapshot(collector)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if err := encodeExposition(snapshot, 128<<20); err != nil {
+			b.Fatal(err)
+		}
+	}
+	benchmarkExpositionSnapshotSink = snapshot
+}
+
+func TestGzipPayloadCapacityBoundsDefaultWriter(t *testing.T) {
+	sizes := []int{0, 1, 16<<10 - 1, 16 << 10, 16<<10 + 1, 65_535, 65_536, 1 << 20}
+	for _, random := range []bool{false, true} {
+		for _, size := range sizes {
+			input := make([]byte, size)
+			if random {
+				state := uint64(0x9e3779b97f4a7c15)
+				for index := range input {
+					state ^= state << 7
+					state ^= state >> 9
+					state ^= state << 8
+					input[index] = byte(state)
+				}
+			}
+			capacity, ok := gzipPayloadCapacity(int64(size))
+			if !ok {
+				t.Fatalf("size %d has no gzip capacity", size)
+			}
+			output, err := newFixedPayloadBuffer(capacity)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writer := gzip.NewWriter(output)
+			written, writeErr := writer.Write(input)
+			closeErr := writer.Close()
+			if writeErr != nil || closeErr != nil || written != len(input) {
+				t.Fatalf("random=%t size=%d gzip write/close/count = %v/%v/%d", random, size, writeErr, closeErr, written)
+			}
+			reader, err := gzip.NewReader(bytes.NewReader(output.payload()))
+			if err != nil {
+				t.Fatalf("random=%t size=%d: %v", random, size, err)
+			}
+			decoded, err := io.ReadAll(reader)
+			if err != nil {
+				t.Fatalf("random=%t size=%d: %v", random, size, err)
+			}
+			if err := reader.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(decoded, input) {
+				t.Fatalf("random=%t size=%d gzip round trip differs", random, size)
+			}
+		}
+	}
+}
+
+func parseExposition(t *testing.T, payload []byte) map[string]*dto.MetricFamily {
+	t.Helper()
+	parser := expfmt.NewTextParser(model.LegacyValidation)
+	families, err := parser.TextToMetricFamilies(bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return families
+}
+
+func assertScalarFamily(t *testing.T, family *dto.MetricFamily, wantType dto.MetricType, wantValue float64, wantLabels map[string]string) {
+	t.Helper()
+	if family == nil {
+		t.Fatal("missing metric family")
+	}
+	if family.GetType() != wantType || len(family.Metric) != 1 {
+		t.Fatalf("family type/metrics = %s/%d, want %s/1", family.GetType(), len(family.Metric), wantType)
+	}
+	metric := family.Metric[0]
+	var gotValue float64
+	switch wantType {
+	case dto.MetricType_COUNTER:
+		gotValue = metric.GetCounter().GetValue()
+	case dto.MetricType_GAUGE:
+		gotValue = metric.GetGauge().GetValue()
+	default:
+		t.Fatalf("unsupported test metric type %s", wantType)
+	}
+	if gotValue != wantValue {
+		t.Fatalf("metric value = %v, want %v", gotValue, wantValue)
+	}
+	gotLabels := make(map[string]string, len(metric.Label))
+	gotLabels = labelMap(metric)
+	if !reflect.DeepEqual(gotLabels, wantLabels) {
+		t.Fatalf("labels = %#v, want %#v", gotLabels, wantLabels)
+	}
+	if metric.TimestampMs != nil {
+		t.Fatalf("unexpected timestamp %d", metric.GetTimestampMs())
+	}
+}
+
+func labelMap(metric *dto.Metric) map[string]string {
+	labels := make(map[string]string, len(metric.Label))
+	for _, label := range metric.Label {
+		labels[label.GetName()] = label.GetValue()
+	}
+	return labels
+}
