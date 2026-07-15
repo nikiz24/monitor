@@ -220,6 +220,10 @@ func NewManager(config Config) (Manager, error) {
 		lookupIP:          net.DefaultResolver.LookupIP,
 		registrationToken: &collectorRegistrationToken{limited: exporterConfig != nil},
 	}
+	mgr.registrationToken.labelNames = make([]string, len(commonLabels))
+	for i, label := range commonLabels {
+		mgr.registrationToken.labelNames[i] = label.Name
+	}
 	if exporterConfig != nil {
 		mgr.exporterErrors = newExporterErrorDispatcher(config.ErrorHandler)
 		mgr.limiter = &seriesLimiter{

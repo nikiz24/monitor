@@ -3,10 +3,12 @@ package monitor
 import (
 	"errors"
 	"reflect"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -581,47 +583,205 @@ func TestManagerLimiterAttachesToBuiltinsApplicationAndRegisteredCollectors(t *t
 	}
 }
 
-func TestManagerLimiterAccountsPrepopulatedCollectorsWithoutEviction(t *testing.T) {
-	mgr, err := NewManager(limitedManagerConfig(&PrometheusExporterConfig{
-		ListenAddress:   "127.0.0.1:0",
-		MaxStoredSeries: 1,
-	}))
+func TestManagerRegistrationPreflightRejectsPrefilledCollectorsTransactionally(t *testing.T) {
+	tests := []struct {
+		name      string
+		collector func(t *testing.T) Collector
+	}{
+		{name: "counter", collector: func(t *testing.T) Collector {
+			collector := NewCounterCollector("counter", nil)
+			if err := collector.tryAdd("counter_one_total", 1); err != nil {
+				t.Fatal(err)
+			}
+			if err := collector.tryAdd("counter_two_total", 2); err != nil {
+				t.Fatal(err)
+			}
+			return collector
+		}},
+		{name: "labeled", collector: func(t *testing.T) Collector {
+			collector := NewLabeledCounterCollector("labeled", nil)
+			collector.SetTTL(0)
+			if err := collector.tryInc("requests_total", "route", "/one"); err != nil {
+				t.Fatal(err)
+			}
+			if err := collector.tryInc("requests_total", "route", "/two"); err != nil {
+				t.Fatal(err)
+			}
+			return collector
+		}},
+		{name: "histogram", collector: func(t *testing.T) Collector {
+			collector := NewHistogramCollector("histogram", nil)
+			if err := collector.tryRegisterHistogram("latency_one_seconds", []float64{1}); err != nil {
+				t.Fatal(err)
+			}
+			if err := collector.tryRegisterHistogram("latency_two_seconds", []float64{1}); err != nil {
+				t.Fatal(err)
+			}
+			return collector
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			mgr, err := NewManager(limitedManagerConfig(&PrometheusExporterConfig{ListenAddress: "127.0.0.1:0", MaxStoredSeries: 1}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			manager := mgr.(*managerImpl)
+			t.Cleanup(manager.Stop)
+			collector := test.collector(t)
+
+			if err := manager.RegisterCollectorChecked(collector); !errors.Is(err, ErrSeriesLimit) {
+				t.Fatalf("checked registration error = %v, want ErrSeriesLimit", err)
+			}
+			assertRejectedCollectorRegistrationUnchanged(t, manager, collector)
+
+			manager.RegisterCollector(collector)
+			if got := manager.internal.collectorRegistrationErrors.Load(); got != 1 {
+				t.Fatalf("void registration errors = %d, want 1", got)
+			}
+			assertRejectedCollectorRegistrationUnchanged(t, manager, collector)
+		})
+	}
+}
+
+func TestManagerRegistrationPreflightRejectsExistingLabeledSchemaAndLimits(t *testing.T) {
+	tests := []struct {
+		name   string
+		config func(*Config, *PrometheusExporterConfig)
+		labels []string
+		want   error
+	}{
+		{name: "store bytes", config: func(_ *Config, exporter *PrometheusExporterConfig) { exporter.MaxEstimatedStoreBytes = 1 }, labels: []string{"route", "/v1"}, want: ErrSeriesLimit},
+		{name: "label count", config: func(_ *Config, exporter *PrometheusExporterConfig) { exporter.MaxLabelsPerSeries = 4 }, labels: []string{"route", "/v1", "status", "200"}, want: ErrSeriesLimit},
+		{name: "label bytes", config: func(_ *Config, exporter *PrometheusExporterConfig) { exporter.MaxLabelBytesPerSeries = 1 }, labels: []string{"route", "/v1"}, want: ErrSeriesLimit},
+		{name: "manager custom label", config: func(config *Config, _ *PrometheusExporterConfig) {
+			config.CustomLabels = map[string]string{"route": "manager"}
+		}, labels: []string{"route", "/v1"}, want: ErrLabelConflict},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			exporter := &PrometheusExporterConfig{ListenAddress: "127.0.0.1:0", MaxStoredSeries: 100}
+			config := limitedManagerConfig(exporter)
+			test.config(&config, exporter)
+			mgr, err := NewManager(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			manager := mgr.(*managerImpl)
+			t.Cleanup(manager.Stop)
+			collector := NewLabeledCounterCollector("labeled", nil)
+			collector.SetTTL(0)
+			if err := collector.tryInc("requests_total", test.labels...); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := manager.RegisterCollectorChecked(collector); !errors.Is(err, test.want) {
+				t.Fatalf("registration error = %v, want %v", err, test.want)
+			}
+			assertRejectedCollectorRegistrationUnchanged(t, manager, collector)
+		})
+	}
+}
+
+func TestPushManagerRegistrationsUnionAndReleaseLabelSchemas(t *testing.T) {
+	newPush := func(t *testing.T, labels map[string]string) *managerImpl {
+		t.Helper()
+		config := limitedManagerConfig(nil)
+		config.CustomLabels = labels
+		manager, err := NewManager(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return manager.(*managerImpl)
+	}
+	first := newPush(t, map[string]string{"first_manager": "one"})
+	second := newPush(t, map[string]string{"second_manager": "two"})
+	collector := NewLabeledCounterCollector("shared", nil)
+	collector.SetTTL(0)
+	if err := first.RegisterCollectorChecked(collector); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.RegisterCollectorChecked(collector); err != nil {
+		t.Fatal(err)
+	}
+	if err := collector.tryInc("first_conflict_total", "first_manager", "business"); !errors.Is(err, ErrLabelConflict) {
+		t.Fatalf("first manager label error = %v, want ErrLabelConflict", err)
+	}
+	if err := collector.tryInc("second_conflict_total", "second_manager", "business"); !errors.Is(err, ErrLabelConflict) {
+		t.Fatalf("second manager label error = %v, want ErrLabelConflict", err)
+	}
+
+	first.Stop()
+	if err := collector.tryInc("first_released_total", "first_manager", "business"); err != nil {
+		t.Fatalf("released first manager label rejected: %v", err)
+	}
+	if err := collector.tryInc("second_still_owned_total", "second_manager", "business"); !errors.Is(err, ErrLabelConflict) {
+		t.Fatalf("remaining second manager label error = %v, want ErrLabelConflict", err)
+	}
+
+	second.Stop()
+	if err := collector.tryInc("second_released_total", "second_manager", "business"); err != nil {
+		t.Fatalf("released second manager label rejected: %v", err)
+	}
+}
+
+func TestPushManagerRegistrationPreflightRejectsExistingLabelSchema(t *testing.T) {
+	config := limitedManagerConfig(nil)
+	config.CustomLabels = map[string]string{"route": "manager"}
+	mgr, err := NewManager(config)
 	if err != nil {
 		t.Fatal(err)
 	}
-	impl := mgr.(*managerImpl)
+	manager := mgr.(*managerImpl)
+	t.Cleanup(manager.Stop)
+	collector := NewLabeledCounterCollector("labeled", nil)
+	collector.SetTTL(0)
+	if err := collector.tryInc("requests_total", "route", "/v1"); err != nil {
+		t.Fatal(err)
+	}
 
-	counters := NewCounterCollector("counter", nil)
-	_ = counters.tryAdd("counter_one_total", 1)
-	_ = counters.tryAdd("counter_two_total", 2)
-	labeled := NewLabeledCounterCollector("labeled", nil)
-	_ = labeled.tryInc("requests_total", "route", "/one")
-	_ = labeled.tryInc("requests_total", "route", "/two")
-	histograms := NewHistogramCollector("histogram", nil)
-	_ = histograms.tryRegisterHistogram("latency_one_seconds", []float64{1})
-	_ = histograms.tryRegisterHistogram("latency_two_seconds", []float64{1})
+	if err := manager.RegisterCollectorChecked(collector); !errors.Is(err, ErrLabelConflict) {
+		t.Fatalf("registration error = %v, want ErrLabelConflict", err)
+	}
+	assertRejectedCollectorRegistrationUnchanged(t, manager, collector)
+}
 
-	mgr.RegisterCollector(counters)
-	mgr.RegisterCollector(labeled)
-	mgr.RegisterCollector(histograms)
-	if got := impl.limiter.series.Load(); got != 6 {
-		t.Fatalf("accounted pre-populated series = %d, want 6", got)
+func TestPushManagerRegistrationReleaseDropsTokenAndLabelSchemaReferences(t *testing.T) {
+	collector := NewLabeledCounterCollector("shared", nil)
+	collector.SetTTL(0)
+	token := func() weak.Pointer[collectorRegistrationToken] {
+		config := limitedManagerConfig(nil)
+		config.CustomLabels = map[string]string{"manager_schema": "owned"}
+		mgr, err := NewManager(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manager := mgr.(*managerImpl)
+		if err := manager.RegisterCollectorChecked(collector); err != nil {
+			t.Fatal(err)
+		}
+		tracked := weak.Make(manager.registrationToken)
+		manager.Stop()
+		return tracked
+	}()
+
+	collector.admissionMu.Lock()
+	if collectorHasRegistrations(&collector.registrations) || collector.registrations.labelRefs != nil {
+		collector.admissionMu.Unlock()
+		t.Fatal("stopped manager registration schema remains attached")
 	}
-	if len(counters.Collect()) != 2 || len(labeled.Collect()) != 2 || len(histograms.histograms) != 2 {
-		t.Fatal("registration silently evicted pre-populated data")
+	collector.admissionMu.Unlock()
+	if err := collector.tryInc("released_total", "manager_schema", "business"); err != nil {
+		t.Fatalf("released manager label rejected: %v", err)
 	}
-	if err := counters.tryAdd("counter_three_total", 3); !errors.Is(err, ErrSeriesLimit) {
-		t.Fatalf("counter admission error = %v, want ErrSeriesLimit", err)
+	for i := 0; i < 10 && token.Value() != nil; i++ {
+		runtime.GC()
+		runtime.Gosched()
 	}
-	if err := labeled.tryInc("requests_total", "route", "/three"); !errors.Is(err, ErrSeriesLimit) {
-		t.Fatalf("labeled admission error = %v, want ErrSeriesLimit", err)
+	if token.Value() != nil {
+		t.Fatal("collector retained stopped manager registration token")
 	}
-	if err := histograms.tryRegisterHistogram("latency_three_seconds", []float64{1}); !errors.Is(err, ErrSeriesLimit) {
-		t.Fatalf("histogram admission error = %v, want ErrSeriesLimit", err)
-	}
-	if err := counters.tryAdd("counter_one_total", 1); err != nil {
-		t.Fatalf("existing counter update after over-cap attachment: %v", err)
-	}
+	runtime.KeepAlive(collector)
 }
 
 func TestManagerLimiterRejectsLabeledCollectorReattachmentAndPreservesOwner(t *testing.T) {
@@ -1152,6 +1312,57 @@ func runConcurrent(t *testing.T, operation func() error) {
 		if err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func assertRejectedCollectorRegistrationUnchanged(t *testing.T, manager *managerImpl, collector Collector) {
+	t.Helper()
+	if got := len(manager.collectors); got != 0 {
+		t.Fatalf("manager collectors after rejected registration = %d, want 0", got)
+	}
+	if manager.limiter != nil {
+		assertLimiterEmpty(t, manager.limiter)
+	}
+	assertReservation := func(reservation seriesReservation) {
+		t.Helper()
+		if reservation.active || reservation.owner != nil || reservation.bytes != 0 {
+			t.Fatalf("reservation changed after rejected registration: %+v", reservation)
+		}
+	}
+	switch collector := collector.(type) {
+	case *CounterCollector:
+		collector.mutex.RLock()
+		defer collector.mutex.RUnlock()
+		if collector.limiter != nil || collectorHasRegistrations(&collector.registrations) {
+			t.Fatal("counter ownership changed after rejected registration")
+		}
+		for _, counter := range collector.counters {
+			assertReservation(counter.reservation)
+		}
+	case *LabeledCounterCollector:
+		collector.mutex.RLock()
+		defer collector.mutex.RUnlock()
+		if collector.limiter != nil || collectorHasRegistrations(&collector.registrations) {
+			t.Fatal("labeled ownership changed after rejected registration")
+		}
+		for _, entries := range collector.values {
+			for _, bucket := range entries {
+				for _, value := range bucket {
+					assertReservation(value.reservation)
+				}
+			}
+		}
+	case *HistogramCollector:
+		collector.mutex.RLock()
+		defer collector.mutex.RUnlock()
+		if collector.limiter != nil || collectorHasRegistrations(&collector.registrations) {
+			t.Fatal("histogram ownership changed after rejected registration")
+		}
+		for _, histogram := range collector.histograms {
+			assertReservation(histogram.reservation)
+		}
+	default:
+		t.Fatalf("unsupported collector type %T", collector)
 	}
 }
 

@@ -56,7 +56,10 @@ func (h *HistogramCollector) setSeriesLimiter(limiter *seriesLimiter) error {
 	if h.limiter != nil || collectorHasRegistrations(&h.registrations) {
 		return ErrCollectorLimiterConflict
 	}
-	h.attachSeriesLimiterLocked(limiter)
+	if err := limiter.reserveBatch(h.reservationPlansLocked()); err != nil {
+		return err
+	}
+	h.limiter = limiter
 	return nil
 }
 
@@ -66,13 +69,22 @@ func (h *HistogramCollector) registerManager(token *collectorRegistrationToken, 
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
 
-	already, err := registerCollectorBinding(&h.registrations, token, h.limiter, limiter)
+	already, err := checkCollectorBinding(&h.registrations, token, h.limiter, limiter)
 	if err != nil || already {
 		return already, err
 	}
-	if token.limited {
-		h.attachSeriesLimiterLocked(limiter)
+	for name := range h.histograms {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return false, err
+		}
 	}
+	if token.limited {
+		if err := limiter.reserveBatch(h.reservationPlansLocked()); err != nil {
+			return false, err
+		}
+		h.limiter = limiter
+	}
+	commitCollectorBinding(&h.registrations, token)
 	return false, nil
 }
 
@@ -93,13 +105,14 @@ func (h *HistogramCollector) unregisterManager(token *collectorRegistrationToken
 	releaseMovedReservations(moved)
 }
 
-func (h *HistogramCollector) attachSeriesLimiterLocked(limiter *seriesLimiter) {
-	h.limiter = limiter
+func (h *HistogramCollector) reservationPlansLocked() []seriesReservationPlan {
+	plans := make([]seriesReservationPlan, 0, len(h.histograms))
 	for name, histogram := range h.histograms {
 		if !histogram.reservation.active {
-			histogram.reservation = limiter.forceAccount(name, nil)
+			plans = append(plans, seriesReservationPlan{target: &histogram.reservation, name: name})
 		}
 	}
+	return plans
 }
 
 func (h *HistogramCollector) validateBusinessFamilies() error {

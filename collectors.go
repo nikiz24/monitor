@@ -71,7 +71,10 @@ func (c *CounterCollector) setSeriesLimiter(limiter *seriesLimiter) error {
 	if c.limiter != nil || collectorHasRegistrations(&c.registrations) {
 		return ErrCollectorLimiterConflict
 	}
-	c.attachSeriesLimiterLocked(limiter)
+	if err := limiter.reserveBatch(c.reservationPlansLocked()); err != nil {
+		return err
+	}
+	c.limiter = limiter
 	return nil
 }
 
@@ -81,13 +84,22 @@ func (c *CounterCollector) registerManager(token *collectorRegistrationToken, li
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 
-	already, err := registerCollectorBinding(&c.registrations, token, c.limiter, limiter)
+	already, err := checkCollectorBinding(&c.registrations, token, c.limiter, limiter)
 	if err != nil || already {
 		return already, err
 	}
-	if token.limited {
-		c.attachSeriesLimiterLocked(limiter)
+	for name := range c.counters {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return false, err
+		}
 	}
+	if token.limited {
+		if err := limiter.reserveBatch(c.reservationPlansLocked()); err != nil {
+			return false, err
+		}
+		c.limiter = limiter
+	}
+	commitCollectorBinding(&c.registrations, token)
 	return false, nil
 }
 
@@ -108,13 +120,14 @@ func (c *CounterCollector) unregisterManager(token *collectorRegistrationToken) 
 	releaseMovedReservations(moved)
 }
 
-func (c *CounterCollector) attachSeriesLimiterLocked(limiter *seriesLimiter) {
-	c.limiter = limiter
+func (c *CounterCollector) reservationPlansLocked() []seriesReservationPlan {
+	plans := make([]seriesReservationPlan, 0, len(c.counters))
 	for name, counter := range c.counters {
 		if !counter.reservation.active {
-			counter.reservation = limiter.forceAccount(name, nil)
+			plans = append(plans, seriesReservationPlan{target: &counter.reservation, name: name})
 		}
 	}
+	return plans
 }
 
 func (c *CounterCollector) validateBusinessFamilies() error {
@@ -426,7 +439,10 @@ func (c *LabeledCounterCollector) setSeriesLimiter(limiter *seriesLimiter) error
 	if c.limiter != nil || collectorHasRegistrations(&c.registrations) {
 		return ErrCollectorLimiterConflict
 	}
-	c.attachSeriesLimiterLocked(limiter)
+	if err := limiter.reserveBatch(c.reservationPlansLocked()); err != nil {
+		return err
+	}
+	c.limiter = limiter
 	return nil
 }
 
@@ -436,13 +452,29 @@ func (c *LabeledCounterCollector) registerManager(token *collectorRegistrationTo
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 
-	already, err := registerCollectorBinding(&c.registrations, token, c.limiter, limiter)
+	already, err := checkCollectorBinding(&c.registrations, token, c.limiter, limiter)
 	if err != nil || already {
 		return already, err
 	}
-	if token.limited {
-		c.attachSeriesLimiterLocked(limiter)
+	for name, entries := range c.values {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return false, err
+		}
+		for _, bucket := range entries {
+			for _, valueEntry := range bucket {
+				if err := validateTokenLabelPairs(valueEntry.labelPairs, token); err != nil {
+					return false, err
+				}
+			}
+		}
 	}
+	if token.limited {
+		if err := limiter.reserveBatch(c.reservationPlansLocked()); err != nil {
+			return false, err
+		}
+		c.limiter = limiter
+	}
+	commitCollectorBinding(&c.registrations, token)
 	return false, nil
 }
 
@@ -467,17 +499,22 @@ func (c *LabeledCounterCollector) unregisterManager(token *collectorRegistration
 	releaseMovedReservations(moved)
 }
 
-func (c *LabeledCounterCollector) attachSeriesLimiterLocked(limiter *seriesLimiter) {
-	c.limiter = limiter
+func (c *LabeledCounterCollector) reservationPlansLocked() []seriesReservationPlan {
+	plans := make([]seriesReservationPlan, 0, c.valueCountLocked())
 	for _, entries := range c.values {
 		for _, bucket := range entries {
 			for _, valueEntry := range bucket {
 				if !valueEntry.reservation.active {
-					valueEntry.reservation = limiter.forceAccount(valueEntry.metricName, valueEntry.labelPairs)
+					plans = append(plans, seriesReservationPlan{
+						target:        &valueEntry.reservation,
+						name:          valueEntry.metricName,
+						businessPairs: valueEntry.labelPairs,
+					})
 				}
 			}
 		}
 	}
+	return plans
 }
 
 func (c *LabeledCounterCollector) validateBusinessFamilies() error {
@@ -541,6 +578,9 @@ func (c *LabeledCounterCollector) tryUpdate(metricName string, value float64, me
 		return err
 	}
 	if err := validateLabelPairs(labels, c.customLabels); err != nil {
+		return err
+	}
+	if err := validateRegistrationLabelPairs(labels, c.registrations.labelRefs); err != nil {
 		return err
 	}
 

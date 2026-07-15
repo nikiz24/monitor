@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -49,12 +50,20 @@ type businessFamilyValidator interface {
 }
 
 type collectorRegistrationToken struct {
-	limited bool
+	limited    bool
+	labelNames []string
 }
 
 type collectorRegistrations struct {
-	limited *collectorRegistrationToken
-	push    map[*collectorRegistrationToken]struct{}
+	limited   *collectorRegistrationToken
+	push      map[*collectorRegistrationToken]struct{}
+	labelRefs map[string]int
+}
+
+type seriesReservationPlan struct {
+	target        *seriesReservation
+	name          string
+	businessPairs []string
 }
 
 type admissionCleanupCollector interface {
@@ -62,18 +71,40 @@ type admissionCleanupCollector interface {
 }
 
 func (l *seriesLimiter) reserve(name string, businessPairs []string) (seriesReservation, error) {
-	charge, labelCount, labelBytes := l.seriesCharge(name, businessPairs)
-	if l.maxLabels > 0 && labelCount > l.maxLabels ||
-		l.maxLabelBytes > 0 && labelBytes > int64(l.maxLabelBytes) {
-		return seriesReservation{}, ErrSeriesLimit
+	reservation := seriesReservation{}
+	err := l.reserveBatch([]seriesReservationPlan{{
+		target:        &reservation,
+		name:          name,
+		businessPairs: businessPairs,
+	}})
+	return reservation, err
+}
+
+func (l *seriesLimiter) reserveBatch(plans []seriesReservationPlan) error {
+	if len(plans) == 0 {
+		return nil
 	}
+	charges := make([]int64, len(plans))
+	var totalCharge int64
+	for i, plan := range plans {
+		charge, labelCount, labelBytes := l.seriesCharge(plan.name, plan.businessPairs)
+		if plan.target == nil || plan.target.active ||
+			l.maxLabels > 0 && labelCount > l.maxLabels ||
+			l.maxLabelBytes > 0 && labelBytes > int64(l.maxLabelBytes) ||
+			charge > 0 && totalCharge > (1<<63-1)-charge {
+			return ErrSeriesLimit
+		}
+		charges[i] = charge
+		totalCharge += charge
+	}
+	seriesCharge := int64(len(plans))
 
 	cleaned := false
 	for {
 		l.mu.Lock()
 		currentSeries := l.series.Load()
 		currentBytes := l.bytes.Load()
-		if !cleaned && l.underPressure(currentSeries, currentBytes, charge) {
+		if !cleaned && l.underPressure(currentSeries, currentBytes, seriesCharge, totalCharge) {
 			now := l.currentTime()
 			if l.lastPressureCleanup.IsZero() || now.Sub(l.lastPressureCleanup) >= time.Minute {
 				l.lastPressureCleanup = now
@@ -84,29 +115,23 @@ func (l *seriesLimiter) reserve(name string, businessPairs []string) (seriesRese
 			}
 		}
 
-		if !l.overLimit(currentSeries, currentBytes, charge) {
-			l.series.Add(1)
-			l.bytes.Add(charge)
+		if !l.overLimit(currentSeries, currentBytes, seriesCharge, totalCharge) {
+			l.series.Add(seriesCharge)
+			l.bytes.Add(totalCharge)
+			for i, plan := range plans {
+				*plan.target = seriesReservation{bytes: charges[i], active: true, owner: l}
+			}
 			l.mu.Unlock()
-			return seriesReservation{bytes: charge, active: true, owner: l}, nil
+			return nil
 		}
 		l.mu.Unlock()
 
 		if cleaned {
-			return seriesReservation{}, ErrSeriesLimit
+			return ErrSeriesLimit
 		}
 		l.runCleanup()
 		cleaned = true
 	}
-}
-
-func (l *seriesLimiter) forceAccount(name string, businessPairs []string) seriesReservation {
-	charge, _, _ := l.seriesCharge(name, businessPairs)
-	l.mu.Lock()
-	l.series.Add(1)
-	l.bytes.Add(charge)
-	l.mu.Unlock()
-	return seriesReservation{bytes: charge, active: true, owner: l}
 }
 
 func (l *seriesLimiter) release(reservation *seriesReservation) {
@@ -132,7 +157,7 @@ func releaseSeriesReservation(reservation *seriesReservation) {
 	}
 }
 
-func registerCollectorBinding(registrations *collectorRegistrations, token *collectorRegistrationToken, current, requested *seriesLimiter) (bool, error) {
+func checkCollectorBinding(registrations *collectorRegistrations, token *collectorRegistrationToken, current, requested *seriesLimiter) (bool, error) {
 	if token.limited {
 		if registrations.limited == token {
 			return true, nil
@@ -140,7 +165,6 @@ func registerCollectorBinding(registrations *collectorRegistrations, token *coll
 		if registrations.limited != nil || len(registrations.push) != 0 || requested == nil || current != nil && current != requested {
 			return false, ErrCollectorLimiterConflict
 		}
-		registrations.limited = token
 		return false, nil
 	}
 
@@ -150,11 +174,27 @@ func registerCollectorBinding(registrations *collectorRegistrations, token *coll
 	if registrations.limited != nil || current != nil {
 		return false, ErrCollectorLimiterConflict
 	}
-	if registrations.push == nil {
-		registrations.push = make(map[*collectorRegistrationToken]struct{})
-	}
-	registrations.push[token] = struct{}{}
 	return false, nil
+}
+
+func commitCollectorBinding(registrations *collectorRegistrations, token *collectorRegistrationToken) {
+	if token.limited {
+		registrations.limited = token
+	} else {
+		if registrations.push == nil {
+			registrations.push = make(map[*collectorRegistrationToken]struct{})
+		}
+		registrations.push[token] = struct{}{}
+	}
+	if len(token.labelNames) == 0 {
+		return
+	}
+	if registrations.labelRefs == nil {
+		registrations.labelRefs = make(map[string]int, len(token.labelNames))
+	}
+	for _, name := range token.labelNames {
+		registrations.labelRefs[name]++
+	}
 }
 
 func unregisterCollectorBinding(registrations *collectorRegistrations, token *collectorRegistrationToken) bool {
@@ -163,13 +203,51 @@ func unregisterCollectorBinding(registrations *collectorRegistrations, token *co
 			return false
 		}
 		registrations.limited = nil
+		releaseCollectorLabelRefs(registrations, token)
 		return true
+	}
+	if _, exists := registrations.push[token]; !exists {
+		return false
 	}
 	delete(registrations.push, token)
 	if len(registrations.push) == 0 {
 		registrations.push = nil
 	}
+	releaseCollectorLabelRefs(registrations, token)
 	return false
+}
+
+func releaseCollectorLabelRefs(registrations *collectorRegistrations, token *collectorRegistrationToken) {
+	for _, name := range token.labelNames {
+		if registrations.labelRefs[name] <= 1 {
+			delete(registrations.labelRefs, name)
+		} else {
+			registrations.labelRefs[name]--
+		}
+	}
+	if len(registrations.labelRefs) == 0 {
+		registrations.labelRefs = nil
+	}
+}
+
+func validateRegistrationLabelPairs(pairs []string, labelNames map[string]int) error {
+	for i := 0; i+1 < len(pairs); i += 2 {
+		if labelNames[pairs[i]] != 0 {
+			return fmt.Errorf("%w: label %q conflicts with manager common label", ErrLabelConflict, pairs[i])
+		}
+	}
+	return nil
+}
+
+func validateTokenLabelPairs(pairs []string, token *collectorRegistrationToken) error {
+	for i := 0; i+1 < len(pairs); i += 2 {
+		for _, name := range token.labelNames {
+			if pairs[i] == name {
+				return fmt.Errorf("%w: label %q conflicts with manager common label", ErrLabelConflict, pairs[i])
+			}
+		}
+	}
+	return nil
 }
 
 func collectorHasRegistrations(registrations *collectorRegistrations) bool {
@@ -206,12 +284,12 @@ func (l *seriesLimiter) seriesCharge(name string, businessPairs []string) (int64
 	return charge, labelCount, labelBytes
 }
 
-func (l *seriesLimiter) underPressure(currentSeries, currentBytes, charge int64) bool {
-	return reachesPressure(currentSeries, 1, l.maxSeries) || reachesPressure(currentBytes, charge, l.maxBytes)
+func (l *seriesLimiter) underPressure(currentSeries, currentBytes, seriesCharge, byteCharge int64) bool {
+	return reachesPressure(currentSeries, seriesCharge, l.maxSeries) || reachesPressure(currentBytes, byteCharge, l.maxBytes)
 }
 
-func (l *seriesLimiter) overLimit(currentSeries, currentBytes, charge int64) bool {
-	return exceedsLimit(currentSeries, 1, l.maxSeries) || exceedsLimit(currentBytes, charge, l.maxBytes)
+func (l *seriesLimiter) overLimit(currentSeries, currentBytes, seriesCharge, byteCharge int64) bool {
+	return exceedsLimit(currentSeries, seriesCharge, l.maxSeries) || exceedsLimit(currentBytes, byteCharge, l.maxBytes)
 }
 
 func reachesPressure(current, added, limit int64) bool {
