@@ -203,6 +203,23 @@ func TestBuiltInCollectorsRejectReservedExistingFastUpdates(t *testing.T) {
 	}
 }
 
+func TestCounterTryAddValidatesReservedNameBeforeNegativeDelta(t *testing.T) {
+	counters := NewCounterCollector("counter", nil)
+	if err := counters.tryAdd(internalMetricSnapshotBuilds, -1); !errors.Is(err, ErrReservedMetricName) {
+		t.Fatalf("reserved negative add error = %v, want ErrReservedMetricName", err)
+	}
+	if len(counters.counters) != 0 || len(counters.types) != 0 {
+		t.Fatalf("reserved negative add mutated collector: %#v/%#v", counters.counters, counters.types)
+	}
+
+	if err := counters.tryAdd("requests_total", -1); !errors.Is(err, ErrNonMonotonicCounter) {
+		t.Fatalf("ordinary negative add error = %v, want ErrNonMonotonicCounter", err)
+	}
+	if len(counters.counters) != 0 || len(counters.types) != 0 {
+		t.Fatalf("ordinary negative add mutated collector: %#v/%#v", counters.counters, counters.types)
+	}
+}
+
 func TestGlobalBuiltInAPIsRejectReservedFamiliesAndReportVoidErrors(t *testing.T) {
 	initValidationTestManager(t, nil, nil, nil)
 	impl := getGlobalManager().(*managerImpl)

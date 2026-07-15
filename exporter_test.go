@@ -581,6 +581,64 @@ func TestExporterWriteFailureReportsAsynchronouslyWithoutChangingHealth(t *testi
 	}
 }
 
+func TestExporterShortWriteReportsAsynchronouslyWithoutChangingHealth(t *testing.T) {
+	callbackErrors := make(chan error, 1)
+	dispatcher := newExporterErrorDispatcher(func(err error) {
+		callbackErrors <- err
+	})
+	defer dispatcher.Stop()
+	manager := &managerImpl{
+		config:         Config{},
+		exporterConfig: &PrometheusExporterConfig{},
+		exporterErrors: dispatcher,
+		internal:       &internalMetrics{},
+	}
+	cache := newSnapshotCache(time.Hour, func(context.Context) (*snapshot, error) {
+		return nil, errors.New("unexpected cache build")
+	})
+	defer cache.Close()
+	_ = publishWeakTrackedOutputSnapshot(t, cache)
+	exporter := &exporterServer{
+		config:        PrometheusExporterConfig{Path: "/metrics"},
+		cache:         cache,
+		semaphore:     make(chan struct{}, 1),
+		internal:      manager.internal,
+		onOutputError: manager.reportExporterOutputError,
+	}
+	exporter.listening.Store(true)
+	manager.exporter = exporter
+
+	writer := &failingResponseWriter{header: make(http.Header)}
+	exporter.ServeHTTP(writer, httptest.NewRequest(http.MethodGet, "http://example.test/metrics", nil))
+
+	select {
+	case err := <-callbackErrors:
+		if !errors.Is(err, io.ErrShortWrite) {
+			t.Fatalf("ErrorHandler error = %v, want io.ErrShortWrite", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("short write error was not delivered")
+	}
+	if writer.status != http.StatusOK {
+		t.Fatalf("committed status = %d, want 200", writer.status)
+	}
+	if got := manager.internal.exporterRequests[exporter200].Load(); got != 1 {
+		t.Fatalf("200 count = %d, want 1", got)
+	}
+	if got := manager.internal.exporterRequests[exporter500].Load(); got != 0 {
+		t.Fatalf("500 count = %d, want 0", got)
+	}
+	if got := manager.internal.metricErrors[errorSnapshot].Load(); got != 1 {
+		t.Fatalf("snapshot error count = %d, want 1", got)
+	}
+	if exporter.inFlight.Load() != 0 || manager.internal.exporterInFlight.Load() != 0 {
+		t.Fatalf("in-flight values = %d/%d, want 0/0", exporter.inFlight.Load(), manager.internal.exporterInFlight.Load())
+	}
+	if err := manager.healthCheck(); err != nil {
+		t.Fatalf("short write changed health: %v", err)
+	}
+}
+
 func TestExporterOutputErrorHandlerCanStopManagerReentrantly(t *testing.T) {
 	sentinel := errors.New("reentrant writer failure")
 	callbackDone := make(chan struct{})

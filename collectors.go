@@ -169,6 +169,9 @@ func (c *CounterCollector) tryDec(name string) error {
 }
 
 func (c *CounterCollector) tryAdd(name string, delta int64) error {
+	if err := validateBusinessMetricFamily(name); err != nil {
+		return err
+	}
 	if delta < 0 {
 		return fmt.Errorf("%w: negative delta %d for %q", ErrNonMonotonicCounter, delta, name)
 	}
