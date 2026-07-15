@@ -250,13 +250,8 @@ func HealthCheck() error {
 		return fmt.Errorf("monitor system not initialized")
 	}
 	if impl, ok := manager.(*managerImpl); ok {
-		if err := impl.exporterHealth(); err != nil {
-			return err
-		}
+		return impl.healthCheck()
 	}
-
-	// Try to get a simple metric to verify the system is working
-	_ = GetCounter("monitor_heartbeat")
 	return nil
 }
 
@@ -285,31 +280,17 @@ func RefreshConnection() error {
 
 // GetStatus returns the current status of the monitoring system
 func GetStatus() map[string]interface{} {
-	status := map[string]interface{}{"exporter_enabled": false}
-
 	manager := getGlobalManager()
 	if manager == nil {
-		status["initialized"] = false
-		status["error"] = "monitor system not initialized"
-		return status
+		return map[string]interface{}{
+			"initialized": false,
+			"error":       "monitor system not initialized",
+		}
 	}
-
-	status["initialized"] = true
-	counters := getGlobalCounters()
-	status["counters_available"] = counters != nil
-	status["histograms_available"] = getGlobalHistograms() != nil
-	status["labeled_counters_available"] = getGlobalLabeledCounters() != nil
 	if impl, ok := manager.(*managerImpl); ok {
-		impl.addExporterStatus(status)
+		return impl.status()
 	}
-
-	// Get some basic metrics for health check
-	if counters != nil {
-		status["total_connections"] = GetCounter("total_connections")
-		status["heartbeat"] = GetCounter("monitor_heartbeat")
-	}
-
-	return status
+	return map[string]interface{}{"initialized": true}
 }
 
 // ForceWrite immediately writes all current metrics to the remote endpoint

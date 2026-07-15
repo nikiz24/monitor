@@ -1130,8 +1130,8 @@ func TestExporterUnexpectedServeFailureMarksHealthWithoutStoppingRemoteWrite(t *
 func TestExporterStatusDisabledPreStartListeningCachedAndPostStop(t *testing.T) {
 	Shutdown()
 	status := GetStatus()
-	if status["exporter_enabled"] != false {
-		t.Fatalf("uninitialized exporter_enabled = %#v, want false", status["exporter_enabled"])
+	if status["initialized"] != false || status["error"] == "" {
+		t.Fatalf("uninitialized status = %#v", status)
 	}
 
 	disabled, err := NewManager(exporterManagerConfig(nil))

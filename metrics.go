@@ -234,16 +234,21 @@ func NewManager(config Config) (Manager, error) {
 			now:           time.Now,
 		}
 		mgr.snapshotCache = newSnapshotCache(exporterConfig.SnapshotCacheTTL, func(ctx context.Context) (*snapshot, error) {
-			built, err := mgr.buildSnapshot(ctx)
+			built, err := mgr.buildSnapshotUnrecorded(ctx)
 			if err != nil {
+				mgr.internal.recordSnapshotEncoding(0, 0, err)
 				return nil, err
 			}
 			if err := encodeExposition(built, exporterConfig.MaxSnapshotBytes); err != nil {
+				mgr.internal.recordSnapshotEncoding(0, 0, err)
 				return nil, err
 			}
+			mgr.internal.recordSnapshotEncoding(int64(len(built.textPayload)), int64(len(built.gzipPayload)), nil)
 			return built, nil
 		})
+		mgr.snapshotCache.onRequest = mgr.internal.recordCacheRequest
 		mgr.snapshotCache.onBuildError = mgr.reportExporterSnapshotError
+		mgr.snapshotCache.onBuildResult = mgr.internal.recordSnapshotBuild
 	}
 	mgr.client = mgr.newRemoteWriteClient()
 	return mgr, nil
@@ -456,7 +461,15 @@ func (m *managerImpl) GetMetrics() []Metric {
 	return metrics
 }
 
-func (m *managerImpl) buildSnapshot(ctx context.Context) (*snapshot, error) {
+func (m *managerImpl) buildSnapshot(ctx context.Context) (built *snapshot, err error) {
+	started := time.Now()
+	defer func() {
+		m.internal.recordSnapshotBuild(built, err, time.Since(started))
+	}()
+	return m.buildSnapshotUnrecorded(ctx)
+}
+
+func (m *managerImpl) buildSnapshotUnrecorded(ctx context.Context) (*snapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -484,6 +497,9 @@ func (m *managerImpl) buildSnapshot(ctx context.Context) (*snapshot, error) {
 	})
 	if err != nil {
 		return nil, err
+	}
+	if err := m.internal.CollectTo(internalSnapshotAppender{builder: builder}); err != nil {
+		return nil, fmt.Errorf("collector %q: %w", m.internal.Name(), err)
 	}
 
 	for _, collector := range collectors {

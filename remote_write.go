@@ -84,6 +84,11 @@ func (m *managerImpl) writeSnapshot(ctx context.Context, snapshot *snapshot) err
 }
 
 func (m *managerImpl) sendRemoteWriteBatch(ctx context.Context, series []promwrite.TimeSeries) error {
+	result := remoteWriteFailure
+	defer func() {
+		m.internal.recordRemoteWriteBatch(result, len(series))
+	}()
+
 	client := m.getClient()
 	if client == nil {
 		return fmt.Errorf("no remote write client configured")
@@ -112,6 +117,7 @@ func (m *managerImpl) sendRemoteWriteBatch(ctx context.Context, series []promwri
 			return fmt.Errorf("writing time series failed after dns refresh: %w", retryErr)
 		}
 	}
+	result = remoteWriteSuccess
 	return nil
 }
 

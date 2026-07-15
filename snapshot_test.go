@@ -111,6 +111,30 @@ func sampleLabels(s *snapshot, sample snapshotSample) []snapshotLabel {
 	return s.Labels[start : start+int(sample.LabelCount)]
 }
 
+func businessSnapshotFamilies(value *snapshot) []snapshotFamily {
+	result := make([]snapshotFamily, 0, len(value.Families))
+	for _, family := range value.Families {
+		if strings.Contains(family.Name, "_monitor_") {
+			continue
+		}
+		result = append(result, family)
+	}
+	return result
+}
+
+func snapshotFamilySamples(value *snapshot, family snapshotFamily) []snapshotSample {
+	start := int(family.SampleStart)
+	return value.Samples[start : start+int(family.SampleCount)]
+}
+
+func businessSnapshotSampleCount(value *snapshot) int {
+	total := 0
+	for _, family := range businessSnapshotFamilies(value) {
+		total += int(family.SampleCount)
+	}
+	return total
+}
+
 func testClassicHistogram(finiteBucketCount int, terminalInfinity bool) *dto.Histogram {
 	sampleCount := uint64(finiteBucketCount)
 	if terminalInfinity {
@@ -1564,8 +1588,8 @@ func TestBuildSnapshotUsesFastPathLegacyFallbackAndReleasesManagerLock(t *testin
 	if fastCalls.Load() != 1 || legacyCalls.Load() != 0 {
 		t.Fatalf("fast calls=%d legacy Collect calls=%d", fastCalls.Load(), legacyCalls.Load())
 	}
-	if len(s.Families) != 2 {
-		t.Fatalf("families = %#v, want fast and legacy", s.Families)
+	if families := businessSnapshotFamilies(s); len(families) != 2 {
+		t.Fatalf("business families = %#v, want fast and legacy", families)
 	}
 	manager.mutex.RLock()
 	collectorCount := len(manager.collectors)
@@ -1591,12 +1615,13 @@ func TestBuildSnapshotUsesSingleCaptureTimeAndCopiesLegacyMap(t *testing.T) {
 	if s.CapturedAt.Before(before) || s.CapturedAt.After(after) {
 		t.Fatalf("CapturedAt %v outside build interval [%v,%v]", s.CapturedAt, before, after)
 	}
-	if len(s.Families) != 2 || len(s.Samples) != 2 {
+	businessFamilies := businessSnapshotFamilies(s)
+	if len(businessFamilies) != 2 || businessSnapshotSampleCount(s) != 2 {
 		t.Fatalf("snapshot families=%#v samples=%#v", s.Families, s.Samples)
 	}
-	for i, family := range s.Families {
+	for _, family := range businessFamilies {
 		if family.Name == "app_test_requests_total" {
-			if got := sampleLabels(s, s.Samples[i])[0].Value; got != "/v1" {
+			if got := sampleLabels(s, snapshotFamilySamples(s, family)[0])[0].Value; got != "/v1" {
 				t.Fatalf("legacy map mutated snapshot: %q", got)
 			}
 		}
@@ -1617,7 +1642,12 @@ func TestBuildSnapshotPushOnlyAllowsLargeLegacyLabelSet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("large push-only label set rejected: %v", err)
 	}
-	if len(s.Samples) != 1 || int(s.Samples[0].LabelCount) != labelCount {
+	families := businessSnapshotFamilies(s)
+	if len(families) != 1 {
+		t.Fatalf("business families=%#v, want value", families)
+	}
+	samples := snapshotFamilySamples(s, families[0])
+	if len(samples) != 1 || int(samples[0].LabelCount) != labelCount {
 		t.Fatalf("snapshot samples=%#v, want one sample with %d labels", s.Samples, labelCount)
 	}
 }
@@ -1643,13 +1673,15 @@ func TestBuildSnapshotAdaptsCompleteLegacyHistogramLabelSets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(s.Families) != 2 || s.Families[0].Name != "app_test_latency" || s.Families[1].Name != "app_test_size" || len(s.Samples) != 3 {
+	families := businessSnapshotFamilies(s)
+	if len(families) != 2 || families[0].Name != "app_test_latency" || families[1].Name != "app_test_size" || businessSnapshotSampleCount(s) != 3 {
 		t.Fatalf("snapshot families=%#v samples=%#v", s.Families, s.Samples)
 	}
-	if got := []uint64{s.Samples[0].Histogram.GetSampleCount(), s.Samples[1].Histogram.GetSampleCount()}; !reflect.DeepEqual(got, []uint64{2, 3}) {
+	latencySamples := snapshotFamilySamples(s, families[0])
+	if got := []uint64{latencySamples[0].Histogram.GetSampleCount(), latencySamples[1].Histogram.GetSampleCount()}; !reflect.DeepEqual(got, []uint64{2, 3}) {
 		t.Fatalf("histogram counts = %v, want [2 3]", got)
 	}
-	if got := s.Samples[0].Histogram.Bucket; len(got) != 2 || got[0].GetUpperBound() != 1 || got[1].GetUpperBound() != 2 {
+	if got := latencySamples[0].Histogram.Bucket; len(got) != 2 || got[0].GetUpperBound() != 1 || got[1].GetUpperBound() != 2 {
 		t.Fatalf("finite buckets = %#v", got)
 	}
 }
@@ -1825,7 +1857,7 @@ func TestBuildSnapshotUsesExporterLabelLimits(t *testing.T) {
 			if !errors.Is(err, tt.want) {
 				t.Fatalf("error = %v, want %v", err, tt.want)
 			}
-			if tt.want == nil && (snapshot == nil || len(snapshot.Samples) != 1) {
+			if tt.want == nil && (snapshot == nil || businessSnapshotSampleCount(snapshot) != 1) {
 				t.Fatalf("snapshot = %#v, want one sample", snapshot)
 			}
 		})

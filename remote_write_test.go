@@ -40,18 +40,28 @@ func TestRemoteWriteBatchesSnapshotDeterministically(t *testing.T) {
 	}
 
 	requests := recorder.Requests()
-	if got := requestSeriesCounts(requests); !reflect.DeepEqual(got, []int{2, 2, 1}) {
-		t.Fatalf("request series counts = %v, want [2 2 1]", got)
+	total := internalMetricSeriesCount + 5
+	if got, want := requestSeriesCounts(requests), expectedBatchSeriesCounts(total, 2); !reflect.DeepEqual(got, want) {
+		t.Fatalf("request series counts = %v, want %v", got, want)
 	}
 	if recorder.MaxActive() != 1 {
 		t.Fatalf("maximum concurrent requests = %d, want 1", recorder.MaxActive())
 	}
-	for index, series := range flattenRemoteWriteRequests(requests) {
+	var business []prompb.TimeSeries
+	for _, series := range flattenRemoteWriteRequests(requests) {
 		labels := protoLabels(series.Labels)
-		if got, want := labels["id"], strconv.Itoa(index); got != want {
-			t.Fatalf("series %d id = %q, want %q", index, got, want)
+		if _, ok := labels["id"]; ok {
+			business = append(business, series)
 		}
 		assertProtoLabelsSorted(t, series.Labels)
+	}
+	if len(business) != 5 {
+		t.Fatalf("business series = %d, want 5", len(business))
+	}
+	for index, series := range business {
+		if got, want := protoLabels(series.Labels)["id"], strconv.Itoa(index); got != want {
+			t.Fatalf("business series %d id = %q, want %q", index, got, want)
+		}
 	}
 }
 
@@ -71,8 +81,17 @@ func TestPushOnlyKeepsSingleRequestAndNoSnapshotCache(t *testing.T) {
 	if len(requests) != 1 {
 		t.Fatalf("push-only requests = %d, want 1", len(requests))
 	}
-	if got := len(requests[0].Timeseries); got != 20_001 {
-		t.Fatalf("push-only request series = %d, want 20001", got)
+	if got, want := len(requests[0].Timeseries), internalMetricSeriesCount+20_001; got != want {
+		t.Fatalf("push-only request series = %d, want %d", got, want)
+	}
+	business := 0
+	for _, series := range requests[0].Timeseries {
+		if _, ok := protoLabels(series.Labels)["id"]; ok {
+			business++
+		}
+	}
+	if business != 20_001 {
+		t.Fatalf("push-only business series = %d, want 20001", business)
 	}
 }
 
@@ -223,7 +242,7 @@ func TestRemoteWriteUsesUncachedSnapshotWhenPullGenerationsAreBusy(t *testing.T)
 
 func TestRemoteWriteStopsAfterFailedBatch(t *testing.T) {
 	recorder := newRemoteWriteRecorder(t, func(request int, _ *prompb.WriteRequest) int {
-		if request == 1 || request == 2 {
+		if request == 15 || request == 16 {
 			return http.StatusInternalServerError
 		}
 		return http.StatusNoContent
@@ -237,11 +256,11 @@ func TestRemoteWriteStopsAfterFailedBatch(t *testing.T) {
 		t.Fatalf("writeMetrics error = %v, want remoteWritePartialError", err)
 	}
 	want := remoteWritePartialError{
-		Accepted:    2,
-		Total:       5,
-		FailedBatch: 1,
-		FailedStart: 2,
-		FailedEnd:   4,
+		Accepted:    internalMetricSeriesCount + 2,
+		Total:       internalMetricSeriesCount + 5,
+		FailedBatch: 15,
+		FailedStart: internalMetricSeriesCount + 2,
+		FailedEnd:   internalMetricSeriesCount + 4,
 	}
 	if partial.Accepted != want.Accepted || partial.Total != want.Total || partial.FailedBatch != want.FailedBatch ||
 		partial.FailedStart != want.FailedStart || partial.FailedEnd != want.FailedEnd || partial.Err == nil {
@@ -252,13 +271,13 @@ func TestRemoteWriteStopsAfterFailedBatch(t *testing.T) {
 		t.Fatalf("partial error does not unwrap to promwrite.WriteError: %v", partial)
 	}
 	requests := recorder.Requests()
-	if len(requests) != 3 {
-		t.Fatalf("requests = %d, want success + failure + one retry", len(requests))
+	if len(requests) != 17 {
+		t.Fatalf("requests = %d, want 15 successes + failure + one retry", len(requests))
 	}
-	if got := requestSeriesIDs(requests[1]); !reflect.DeepEqual(got, []string{"2", "3"}) {
+	if got := requestSeriesIDs(requests[15]); !reflect.DeepEqual(got, []string{"2", "3"}) {
 		t.Fatalf("failed batch ids = %v, want [2 3]", got)
 	}
-	if got := requestSeriesIDs(requests[2]); !reflect.DeepEqual(got, []string{"2", "3"}) {
+	if got := requestSeriesIDs(requests[16]); !reflect.DeepEqual(got, []string{"2", "3"}) {
 		t.Fatalf("retried batch ids = %v, want [2 3]", got)
 	}
 }
@@ -886,6 +905,16 @@ func requestSeriesCounts(requests []*prompb.WriteRequest) []int {
 	result := make([]int, len(requests))
 	for index, request := range requests {
 		result[index] = len(request.Timeseries)
+	}
+	return result
+}
+
+func expectedBatchSeriesCounts(total, batchSize int) []int {
+	result := make([]int, 0, (total+batchSize-1)/batchSize)
+	for total > 0 {
+		current := min(total, batchSize)
+		result = append(result, current)
+		total -= current
 	}
 	return result
 }

@@ -65,6 +65,7 @@ type snapshotCache struct {
 	now                func() time.Time
 	onRequest          func(cacheConsumer, cacheResult)
 	onBuildError       func(error)
+	onBuildResult      func(*snapshot, error, time.Duration)
 	buildGate          sync.RWMutex
 	builds             sync.WaitGroup
 	closed             bool // guarded by buildGate
@@ -113,11 +114,16 @@ func (c *snapshotCache) Get(ctx context.Context, consumer cacheConsumer) (*cache
 		}
 		c.builds.Add(1)
 		onBuildError := c.onBuildError
+		onBuildResult := c.onBuildResult
 		c.buildGate.RUnlock()
 		defer c.builds.Done()
 
+		started := time.Now()
 		built, err := c.build(c.ctx)
 		if err != nil {
+			if onBuildResult != nil {
+				onBuildResult(built, err, time.Since(started))
+			}
 			if onBuildError != nil {
 				onBuildError(err)
 			}
@@ -126,14 +132,22 @@ func (c *snapshotCache) Get(ctx context.Context, consumer cacheConsumer) (*cache
 		published, err := c.publish(built)
 		if errors.Is(err, ErrRetiredPayloadBusy) {
 			publishErr := &snapshotPublishError{snapshot: built, cause: err}
+			if onBuildResult != nil {
+				onBuildResult(built, publishErr, time.Since(started))
+			}
 			if onBuildError != nil {
 				// Never hand the rejected snapshot to an asynchronous reporter.
 				onBuildError(publishErr.cause)
 			}
 			return nil, publishErr
 		}
-		if err != nil && onBuildError != nil {
-			onBuildError(err)
+		if onBuildResult != nil {
+			onBuildResult(built, err, time.Since(started))
+		}
+		if err != nil {
+			if onBuildError != nil {
+				onBuildError(err)
+			}
 		}
 		return published, err
 	})
@@ -280,6 +294,7 @@ func (c *snapshotCache) Close() {
 	c.build = nil
 	c.onRequest = nil
 	c.onBuildError = nil
+	c.onBuildResult = nil
 	c.now = time.Now
 	c.buildGate.Unlock()
 }

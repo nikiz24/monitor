@@ -61,6 +61,20 @@ type snapshot struct {
 	gzipPayload []byte
 }
 
+func snapshotSeriesCount(value *snapshot) int {
+	if value == nil {
+		return 0
+	}
+	return len(value.Samples)
+}
+
+func snapshotCanonicalBytes(value *snapshot) int64 {
+	if value == nil {
+		return 0
+	}
+	return value.EstimatedBytes
+}
+
 type snapshotBuildConfig struct {
 	capturedAt    time.Time
 	namespace     string
@@ -92,6 +106,31 @@ type snapshotPairAppender interface {
 // collectors can request allocation based on already validated topology.
 type snapshotCapacityAppender interface {
 	reserveSnapshotCapacity(snapshotCapacityHint) error
+}
+
+// internalSnapshotAppender exempts fixed SDK-owned labels from limits intended
+// for caller-controlled business labels. The underlying builder still charges
+// every self-series against the snapshot byte budget.
+type internalSnapshotAppender struct {
+	builder *snapshotBuilder
+}
+
+func (a internalSnapshotAppender) AppendScalar(name string, metricType MetricType, value float64, labels []SnapshotLabel) error {
+	maxLabels, maxLabelBytes := a.builder.maxLabels, a.builder.maxLabelBytes
+	a.builder.maxLabels, a.builder.maxLabelBytes = 0, 0
+	defer func() {
+		a.builder.maxLabels, a.builder.maxLabelBytes = maxLabels, maxLabelBytes
+	}()
+	return a.builder.AppendScalar(name, metricType, value, labels)
+}
+
+func (a internalSnapshotAppender) AppendHistogram(name string, histogram *dto.Histogram, labels []SnapshotLabel) error {
+	maxLabels, maxLabelBytes := a.builder.maxLabels, a.builder.maxLabelBytes
+	a.builder.maxLabels, a.builder.maxLabelBytes = 0, 0
+	defer func() {
+		a.builder.maxLabels, a.builder.maxLabelBytes = maxLabels, maxLabelBytes
+	}()
+	return a.builder.AppendHistogram(name, histogram, labels)
 }
 
 type snapshotCapacityHint struct {

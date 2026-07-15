@@ -24,6 +24,7 @@ type exporterServer struct {
 	listener  net.Listener
 	cache     *snapshotCache
 	semaphore chan struct{}
+	internal  *internalMetrics
 
 	listening atomic.Bool
 	inFlight  atomic.Int64
@@ -46,11 +47,13 @@ type exporterBeforeWrite struct {
 func (e *exporterServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != e.config.Path {
 		http.NotFound(w, r)
+		e.recordRequest(exporter404)
 		return
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
 		w.WriteHeader(http.StatusMethodNotAllowed)
+		e.recordRequest(exporter405)
 		return
 	}
 
@@ -59,10 +62,15 @@ func (e *exporterServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer func() { <-e.semaphore }()
 	default:
 		http.Error(w, "too many concurrent scrapes", http.StatusServiceUnavailable)
+		e.recordRequest(exporter503)
 		return
 	}
 	e.inFlight.Add(1)
 	defer e.inFlight.Add(-1)
+	if e.internal != nil {
+		e.internal.addExporterInFlight(1)
+		defer e.internal.addExporterInFlight(-1)
+	}
 
 	useGzip := acceptsGzip(r.Header)
 	payload, release, err := e.cache.AcquirePayload(r.Context(), useGzip)
@@ -72,6 +80,11 @@ func (e *exporterServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusServiceUnavailable
 		}
 		http.Error(w, err.Error(), status)
+		if status == http.StatusServiceUnavailable {
+			e.recordRequest(exporter503)
+		} else {
+			e.recordRequest(exporter500)
+		}
 		return
 	}
 	defer release()
@@ -83,12 +96,20 @@ func (e *exporterServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Encoding", "gzip")
 	}
 	if r.Method == http.MethodHead {
+		e.recordRequest(exporter200)
 		return
 	}
 	if hook := e.beforeWrite.Load(); hook != nil && hook.fn != nil {
 		hook.fn()
 	}
 	_, _ = w.Write(payload)
+	e.recordRequest(exporter200)
+}
+
+func (e *exporterServer) recordRequest(code exporterCode) {
+	if e.internal != nil {
+		e.internal.recordExporterRequest(code)
+	}
 }
 
 func (e *exporterServer) URL() string {
@@ -247,8 +268,9 @@ func (d *exporterErrorDispatcher) Stop() {
 }
 
 type exactExporterPathHandler struct {
-	path string
-	next http.Handler
+	path     string
+	next     http.Handler
+	internal *internalMetrics
 }
 
 func (h exactExporterPathHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -261,6 +283,9 @@ func (h exactExporterPathHandler) ServeHTTP(w http.ResponseWriter, r *http.Reque
 	}
 	if rawPath != h.path {
 		http.NotFound(w, r)
+		if h.internal != nil {
+			h.internal.recordExporterRequest(exporter404)
+		}
 		return
 	}
 	h.next.ServeHTTP(w, r)
@@ -324,12 +349,13 @@ func (m *managerImpl) startExporter() error {
 		listener:  listener,
 		cache:     m.snapshotCache,
 		semaphore: make(chan struct{}, m.exporterConfig.MaxConcurrentScrapes),
+		internal:  m.internal,
 		onError:   m.reportExporterLifecycleError,
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/", exporter)
 	exporter.server = &http.Server{
-		Handler:           exactExporterPathHandler{path: exporter.config.Path, next: mux},
+		Handler:           exactExporterPathHandler{path: exporter.config.Path, next: mux, internal: m.internal},
 		ReadHeaderTimeout: m.exporterConfig.ReadHeaderTimeout,
 		WriteTimeout:      m.exporterConfig.WriteTimeout,
 		IdleTimeout:       m.exporterConfig.IdleTimeout,
@@ -391,9 +417,37 @@ func (m *managerImpl) exporterHealth() error {
 	return fmt.Errorf("Prometheus exporter is not listening")
 }
 
+func (m *managerImpl) healthCheck() error {
+	return m.exporterHealth()
+}
+
+func (m *managerImpl) status() map[string]interface{} {
+	status := map[string]interface{}{
+		"initialized":                true,
+		"counters_available":         getGlobalCounters() != nil,
+		"histograms_available":       getGlobalHistograms() != nil,
+		"labeled_counters_available": getGlobalLabeledCounters() != nil,
+	}
+	m.addExporterStatus(status)
+	if counters := getGlobalCounters(); counters != nil {
+		status["total_connections"] = counters.Get("total_connections")
+		status["heartbeat"] = counters.Get("monitor_heartbeat")
+	}
+	return status
+}
+
 func (m *managerImpl) addExporterStatus(status map[string]interface{}) {
 	enabled := m.exporterConfig != nil
 	status["exporter_enabled"] = enabled
+	status["exporter_listening"] = false
+	status["exporter_address"] = ""
+	status["exporter_path"] = ""
+	status["snapshot_cached"] = false
+	status["snapshot_age"] = ""
+	status["stored_series"] = int64(0)
+	status["estimated_store_bytes"] = int64(0)
+	status["last_exporter_error"] = ""
+	status["last_exporter_error_time"] = ""
 	if !enabled {
 		return
 	}
@@ -402,12 +456,7 @@ func (m *managerImpl) addExporterStatus(status map[string]interface{}) {
 	exporter := m.exporter
 	startupErr := m.lastExporterErr
 	m.lifecycleMu.Unlock()
-	status["exporter_listening"] = false
-	status["exporter_address"] = ""
 	status["exporter_path"] = m.exporterConfig.Path
-	status["snapshot_cached"] = false
-	status["stored_series"] = int64(0)
-	status["estimated_store_bytes"] = int64(0)
 	if m.snapshotCache != nil {
 		if current := m.snapshotCache.current.Load(); current != nil {
 			status["snapshot_cached"] = true
