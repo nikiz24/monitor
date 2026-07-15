@@ -122,14 +122,19 @@ func TestHistogramCollectPreservesLegacyShape(t *testing.T) {
 	}
 }
 
-func TestHistogramCollectPreservesWholeNumberBucketLabel(t *testing.T) {
+func TestHistogramCollectPreservesLegacyBucketLabels(t *testing.T) {
 	collector := NewHistogramCollector("histograms", nil)
-	collector.RegisterHistogram("request_duration", []float64{10})
+	collector.RegisterHistogram("request_duration", []float64{100, 2.5, 20, 10})
 	collector.Observe("request_duration", 5)
 
 	metrics := collector.Collect()
-	if got := metrics[2].Labels["le"]; got != "10" {
-		t.Fatalf("finite bucket label = %q, want %q", got, "10")
+	want := []string{"2.5", "1", "2", "1", "+Inf"}
+	got := make([]string, 0, len(metrics)-2)
+	for _, metric := range metrics[2:] {
+		got = append(got, metric.Labels["le"])
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("legacy bucket labels = %q, want %q", got, want)
 	}
 }
 

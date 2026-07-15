@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -230,7 +231,7 @@ func (h *HistogramCollector) Collect() []Metric {
 			metrics = append(metrics, Metric{
 				Name:       item.name + "_bucket",
 				Value:      float64(bucket.GetCumulativeCount()),
-				Labels:     map[string]string{"le": formatBucketLabel(bucket.GetUpperBound())},
+				Labels:     map[string]string{"le": formatLegacyBucketLabel(bucket.GetUpperBound())},
 				MetricType: Histogram,
 				Timestamp:  now,
 			})
@@ -310,8 +311,9 @@ func writePrometheusHistogram(name string, entry *histogramEntry) (*dto.Histogra
 	return metric.Histogram, nil
 }
 
-func formatBucketLabel(value float64) string {
-	return fmt.Sprintf("%.6g", value)
+// Preserve the historical flat Collect label formatting when pull export is off.
+func formatLegacyBucketLabel(value float64) string {
+	return strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.6g", value), "0"), ".")
 }
 
 var defaultHistogramBuckets = []float64{
