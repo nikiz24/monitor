@@ -1101,6 +1101,61 @@ func TestExpositionMetadataWriterPropagatesShortWriteAndError(t *testing.T) {
 	}
 }
 
+func TestExpositionMetadataWriterRetriesAcceptedPrefixWithoutLoss(t *testing.T) {
+	firstErr := errors.New("blocked")
+	secondErr := errors.New("still blocked")
+	sink := &retryMetadataSink{steps: []metadataWriteStep{
+		{limit: 0, err: firstErr},
+		{limit: 1},
+		{limit: 1, err: secondErr},
+		{limit: -1},
+		{limit: -1},
+	}}
+	writer := &expositionMetadataWriter{writer: sink}
+	writer.beginChunk(true)
+	if n, err := writer.Write([]byte("# H")); err != nil || n != 3 {
+		t.Fatalf("prefix Write = %d/%v, want 3/nil", n, err)
+	}
+
+	payload := []byte("X sample\n")
+	for index, wantErr := range []error{firstErr, io.ErrShortWrite, secondErr} {
+		n, err := writer.Write(payload)
+		if n != 0 || !errors.Is(err, wantErr) {
+			t.Fatalf("retry %d = %d/%v, want 0/%v", index, n, err, wantErr)
+		}
+	}
+	if n, err := writer.Write(payload); err != nil || n != len(payload) {
+		t.Fatalf("successful retry = %d/%v, want %d/nil", n, err, len(payload))
+	}
+	if got, want := string(sink.payload), "# HX sample\n"; got != want {
+		t.Fatalf("retried output = %q, want %q", got, want)
+	}
+}
+
+func TestExpositionMetadataWriterRetriesCurrentPayloadFromReturnedOffset(t *testing.T) {
+	sink := &retryMetadataSink{steps: []metadataWriteStep{
+		{limit: -1},
+		{limit: 2},
+		{limit: -1},
+	}}
+	writer := &expositionMetadataWriter{writer: sink}
+	writer.beginChunk(true)
+	if n, err := writer.Write([]byte("# H")); err != nil || n != 3 {
+		t.Fatalf("prefix Write = %d/%v, want 3/nil", n, err)
+	}
+	payload := []byte("X sample\n")
+	n, err := writer.Write(payload)
+	if n != 2 || !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("partial current Write = %d/%v, want 2/io.ErrShortWrite", n, err)
+	}
+	if retryN, retryErr := writer.Write(payload[n:]); retryErr != nil || retryN != len(payload)-n {
+		t.Fatalf("current retry = %d/%v, want %d/nil", retryN, retryErr, len(payload)-n)
+	}
+	if got, want := string(sink.payload), "# HX sample\n"; got != want {
+		t.Fatalf("offset retry output = %q, want %q", got, want)
+	}
+}
+
 type limitedMetadataSink struct {
 	limit   int
 	err     error
@@ -1111,6 +1166,30 @@ func (w *limitedMetadataSink) Write(payload []byte) (int, error) {
 	written := min(w.limit, len(payload))
 	w.payload = append(w.payload, payload[:written]...)
 	return written, w.err
+}
+
+type metadataWriteStep struct {
+	limit int
+	err   error
+}
+
+type retryMetadataSink struct {
+	steps   []metadataWriteStep
+	payload []byte
+}
+
+func (w *retryMetadataSink) Write(payload []byte) (int, error) {
+	if len(w.steps) == 0 {
+		panic("unexpected metadata sink write")
+	}
+	step := w.steps[0]
+	w.steps = w.steps[1:]
+	written := len(payload)
+	if step.limit >= 0 {
+		written = min(written, step.limit)
+	}
+	w.payload = append(w.payload, payload[:written]...)
+	return written, step.err
 }
 
 func TestEncodeExpositionClearsWorkspaceAfterEncoderError(t *testing.T) {

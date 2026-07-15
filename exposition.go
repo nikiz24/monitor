@@ -111,16 +111,25 @@ type expositionMetadataWriter struct {
 	droppingMetadataLine bool
 	prefix               [len("# HELP ")]byte
 	prefixLength         int
+	prefixOffset         int
+	pendingPrefix        bool
 }
 
 func (w *expositionMetadataWriter) beginChunk(dropMetadata bool) {
 	w.filterMetadata = dropMetadata
 	w.droppingMetadataLine = false
 	w.prefixLength = 0
+	w.prefixOffset = 0
+	w.pendingPrefix = false
 }
 
 func (w *expositionMetadataWriter) Write(payload []byte) (int, error) {
 	consumed := 0
+	if w.pendingPrefix {
+		if err := w.flushPendingPrefix(); err != nil {
+			return 0, err
+		}
+	}
 	bufferedBeforeCall := w.prefixLength
 	for consumed < len(payload) {
 		if !w.filterMetadata {
@@ -156,19 +165,35 @@ func (w *expositionMetadataWriter) Write(payload []byte) (int, error) {
 			continue
 		}
 
-		prefixLength := w.prefixLength
-		prefixCurrentBytes := prefixLength - bufferedBeforeCall
-		written, err := writeExpositionPayload(w.writer, w.prefix[:prefixLength])
-		currentWritten := min(max(written-bufferedBeforeCall, 0), prefixCurrentBytes)
+		prefixCurrentBytes := w.prefixLength - bufferedBeforeCall
 		currentConsumedBeforePrefix := consumed - prefixCurrentBytes
-		w.prefixLength = 0
-		w.filterMetadata = false
-		if err != nil {
-			return currentConsumedBeforePrefix + currentWritten, err
+		if bufferedBeforeCall > 0 {
+			w.prefixLength = bufferedBeforeCall
+			w.prefixOffset = 0
+			w.pendingPrefix = true
+			if err := w.flushPendingPrefix(); err != nil {
+				return currentConsumedBeforePrefix, err
+			}
+		} else {
+			w.prefixLength = 0
+			w.filterMetadata = false
 		}
+		consumed = currentConsumedBeforePrefix
 		bufferedBeforeCall = 0
 	}
 	return len(payload), nil
+}
+
+func (w *expositionMetadataWriter) flushPendingPrefix() error {
+	written, err := writeExpositionPayload(w.writer, w.prefix[w.prefixOffset:w.prefixLength])
+	w.prefixOffset += written
+	if w.prefixOffset == w.prefixLength {
+		w.prefixLength = 0
+		w.prefixOffset = 0
+		w.pendingPrefix = false
+		w.filterMetadata = false
+	}
+	return err
 }
 
 func expositionMetadataPrefix(prefix []byte) (possible, complete bool) {
