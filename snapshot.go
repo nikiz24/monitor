@@ -133,6 +133,44 @@ func (a internalSnapshotAppender) AppendHistogram(name string, histogram *dto.Hi
 	return a.builder.AppendHistogram(name, histogram, labels)
 }
 
+// businessSnapshotAppender prevents caller-owned collectors from adding or
+// extending SDK-owned metric families while preserving private fast paths.
+type businessSnapshotAppender struct {
+	builder *snapshotBuilder
+}
+
+func (a businessSnapshotAppender) AppendScalar(name string, metricType MetricType, value float64, labels []SnapshotLabel) error {
+	if err := validateBusinessMetricFamily(name); err != nil {
+		return err
+	}
+	return a.builder.AppendScalar(name, metricType, value, labels)
+}
+
+func (a businessSnapshotAppender) AppendHistogram(name string, histogram *dto.Histogram, labels []SnapshotLabel) error {
+	if err := validateBusinessMetricFamily(name); err != nil {
+		return err
+	}
+	return a.builder.AppendHistogram(name, histogram, labels)
+}
+
+func (a businessSnapshotAppender) appendScalarPairs(name string, metricType MetricType, value float64, labelPairs []string) error {
+	if err := validateBusinessMetricFamily(name); err != nil {
+		return err
+	}
+	return a.builder.appendScalarPairs(name, metricType, value, labelPairs)
+}
+
+func (a businessSnapshotAppender) reserveSnapshotCapacity(hint snapshotCapacityHint) error {
+	return a.builder.reserveSnapshotCapacity(hint)
+}
+
+func validateBusinessMetricFamily(name string) error {
+	if isInternalMetricFamily(name) {
+		return fmt.Errorf("%w: metric %q is reserved for monitor self-metrics", ErrReservedMetricName, name)
+	}
+	return nil
+}
+
 type snapshotCapacityHint struct {
 	sampleCount         int
 	labelCount          int
@@ -1297,7 +1335,7 @@ func copySnapshotHistogram(histogram *dto.Histogram, bucketCount int) *dto.Histo
 	return copy
 }
 
-func adaptLegacyMetrics(ctx context.Context, builder *snapshotBuilder, metrics []Metric) error {
+func adaptLegacyMetrics(ctx context.Context, app SnapshotAppender, metrics []Metric) error {
 	groups := make(map[string]*legacyHistogramGroup)
 	orderedGroups := make([]*legacyHistogramGroup, 0)
 	for _, metric := range metrics {
@@ -1307,7 +1345,7 @@ func adaptLegacyMetrics(ctx context.Context, builder *snapshotBuilder, metrics [
 		switch metric.MetricType {
 		case Counter, Gauge:
 			labels := snapshotLabelsFromMap(metric.Labels)
-			if err := builder.AppendScalar(metric.Name, metric.MetricType, metric.Value, labels); err != nil {
+			if err := app.AppendScalar(metric.Name, metric.MetricType, metric.Value, labels); err != nil {
 				return err
 			}
 		case Summary:
@@ -1340,7 +1378,7 @@ func adaptLegacyMetrics(ctx context.Context, builder *snapshotBuilder, metrics [
 		if err != nil {
 			return err
 		}
-		if err := builder.AppendHistogram(group.baseName, histogram, group.labels); err != nil {
+		if err := app.AppendHistogram(group.baseName, histogram, group.labels); err != nil {
 			return err
 		}
 	}

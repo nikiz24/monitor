@@ -114,7 +114,8 @@ func sampleLabels(s *snapshot, sample snapshotSample) []snapshotLabel {
 func businessSnapshotFamilies(value *snapshot) []snapshotFamily {
 	result := make([]snapshotFamily, 0, len(value.Families))
 	for _, family := range value.Families {
-		if strings.Contains(family.Name, "_monitor_") {
+		baseName := strings.TrimPrefix(family.Name, "app_test_")
+		if isInternalMetricFamily(baseName) {
 			continue
 		}
 		result = append(result, family)
@@ -1749,6 +1750,68 @@ func TestBuildSnapshotRejectsDuplicateCollectorsAndSummary(t *testing.T) {
 	}
 }
 
+func TestBusinessCollectorsCannotInjectInternalMetricFamilies(t *testing.T) {
+	for _, path := range []string{"fast", "pair", "legacy"} {
+		for _, result := range []string{"success", "business-value"} {
+			t.Run(path+"/"+result, func(t *testing.T) {
+				var collector Collector
+				switch path {
+				case "fast":
+					collector = snapshotStaticCollector{name: path, collectTo: func(app SnapshotAppender) error {
+						return app.AppendScalar(internalMetricSnapshotBuilds, Counter, 1, []SnapshotLabel{{Name: "result", Value: result}})
+					}}
+				case "pair":
+					pairs := NewLabeledCounterCollector(path, nil)
+					if err := pairs.tryInc(internalMetricSnapshotBuilds, "result", result); err != nil {
+						t.Fatal(err)
+					}
+					collector = pairs
+				case "legacy":
+					collector = snapshotLegacyCollector{name: path, metrics: []Metric{{
+						Name:       internalMetricSnapshotBuilds,
+						Value:      1,
+						Labels:     map[string]string{"result": result},
+						MetricType: Counter,
+					}}}
+				}
+				manager := newSnapshotOnlyManager(t, collector)
+				if built, err := manager.buildSnapshot(context.Background()); built != nil || !errors.Is(err, ErrReservedMetricName) {
+					t.Fatalf("snapshot/error = %#v/%v, want nil ErrReservedMetricName", built, err)
+				}
+			})
+		}
+	}
+}
+
+func TestBusinessCollectorsAllowAdjacentInternalMetricNames(t *testing.T) {
+	name := internalMetricSnapshotBuilds + "_business"
+	collectors := []Collector{
+		snapshotStaticCollector{name: "fast", collectTo: func(app SnapshotAppender) error {
+			return app.AppendScalar(name, Counter, 1, []SnapshotLabel{{Name: "result", Value: "success"}})
+		}},
+		snapshotLegacyCollector{name: "legacy", metrics: []Metric{{
+			Name:       name + "_legacy",
+			Value:      1,
+			Labels:     map[string]string{"reason": "business"},
+			MetricType: Counter,
+		}}},
+	}
+	pairs := NewLabeledCounterCollector("pair", nil)
+	if err := pairs.tryInc(name+"_pair", "kind", "business"); err != nil {
+		t.Fatal(err)
+	}
+	collectors = append(collectors, pairs)
+
+	manager := newSnapshotOnlyManager(t, collectors...)
+	built, err := manager.buildSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := businessSnapshotSampleCount(built); got != 3 {
+		t.Fatalf("adjacent business series = %d, want 3", got)
+	}
+}
+
 func TestBuildSnapshotReturnsContextCancellationBeforeAndDuringBuild(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -1784,22 +1847,64 @@ func TestBuildSnapshotReturnsContextCancellationBeforeAndDuringBuild(t *testing.
 	}
 }
 
-func TestBuildSnapshotUsesExporterByteLimit(t *testing.T) {
-	manager, err := NewManager(Config{
-		Namespace:   "app",
-		Subsystem:   "test",
-		ServiceName: "svc",
-		InstanceIP:  "127.0.0.1",
-		PrometheusExporter: &PrometheusExporterConfig{
-			ListenAddress:    "127.0.0.1:0",
-			MaxSnapshotBytes: 1,
-		},
-	})
+func TestBuildSnapshotUsesExactExporterByteLimitIncludingInternalMetrics(t *testing.T) {
+	const highBudget = int64(64 << 20)
+	newManager := func(maxBytes int64, business bool) *managerImpl {
+		manager, err := NewManager(Config{
+			Namespace:   "app",
+			Subsystem:   "test",
+			ServiceName: "svc",
+			InstanceIP:  "127.0.0.1",
+			PrometheusExporter: &PrometheusExporterConfig{
+				ListenAddress:    "127.0.0.1:0",
+				MaxSnapshotBytes: maxBytes,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		impl := manager.(*managerImpl)
+		t.Cleanup(impl.Stop)
+		if business {
+			impl.RegisterCollector(snapshotStaticCollector{name: "business", collectTo: func(app SnapshotAppender) error {
+				return app.AppendScalar("business_value", Gauge, 1, []SnapshotLabel{{Name: "result", Value: "business"}})
+			}})
+		}
+		return impl
+	}
+
+	internalOnly, err := newManager(highBudget, false).buildSnapshotUnrecorded(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s, err := manager.(*managerImpl).buildSnapshot(context.Background()); s != nil || !errors.Is(err, ErrSnapshotLimit) {
-		t.Fatalf("snapshot=%v error=%v, want nil ErrSnapshotLimit", s, err)
+	internalPlan, err := planExposition(internalOnly, highBudget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withBusiness, err := newManager(highBudget, true).buildSnapshotUnrecorded(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fullPlan, err := planExposition(withBusiness, highBudget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withBusiness.EstimatedBytes <= internalOnly.EstimatedBytes || fullPlan.requiredBytes <= internalPlan.requiredBytes {
+		t.Fatalf("internal/full estimates = %d/%d, required = %d/%d",
+			internalOnly.EstimatedBytes, withBusiness.EstimatedBytes, internalPlan.requiredBytes, fullPlan.requiredBytes)
+	}
+
+	exact := newManager(fullPlan.requiredBytes, true)
+	exactSnapshot, err := exact.snapshotCache.Get(context.Background(), cachePull)
+	if err != nil {
+		t.Fatalf("exact budget %d rejected: %v", fullPlan.requiredBytes, err)
+	}
+	if exactSnapshot.EstimatedBytes != withBusiness.EstimatedBytes {
+		t.Fatalf("exact/high canonical estimates = %d/%d", exactSnapshot.EstimatedBytes, withBusiness.EstimatedBytes)
+	}
+	over := newManager(fullPlan.requiredBytes-1, true)
+	if _, err := over.snapshotCache.Get(context.Background(), cachePull); !errors.Is(err, ErrSnapshotLimit) {
+		t.Fatalf("budget %d error = %v, want ErrSnapshotLimit", fullPlan.requiredBytes-1, err)
 	}
 }
 

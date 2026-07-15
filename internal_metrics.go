@@ -64,6 +64,70 @@ const (
 	droppedSeriesReasonCount
 )
 
+const (
+	internalMetricSnapshotBuilds       = "monitor_snapshot_builds_total"
+	internalMetricSnapshotDuration     = "monitor_snapshot_build_duration_seconds"
+	internalMetricSnapshotSeries       = "monitor_snapshot_series"
+	internalMetricSnapshotBytes        = "monitor_snapshot_bytes"
+	internalMetricCacheRequests        = "monitor_snapshot_cache_requests_total"
+	internalMetricExporterRequests     = "monitor_exporter_requests_total"
+	internalMetricExporterInFlight     = "monitor_exporter_requests_in_flight"
+	internalMetricErrors               = "monitor_metric_errors_total"
+	internalMetricDroppedSeries        = "monitor_dropped_series_total"
+	internalMetricRemoteWriteBatches   = "monitor_remote_write_batches_total"
+	internalMetricRemoteWriteBatchSize = "monitor_remote_write_batch_series"
+
+	internalMetricLabelResult   = "result"
+	internalMetricLabelKind     = "kind"
+	internalMetricLabelConsumer = "consumer"
+	internalMetricLabelCode     = "code"
+	internalMetricLabelReason   = "reason"
+)
+
+var internalMetricFamilyNames = [...]string{
+	internalMetricSnapshotBuilds,
+	internalMetricSnapshotDuration,
+	internalMetricSnapshotSeries,
+	internalMetricSnapshotBytes,
+	internalMetricCacheRequests,
+	internalMetricExporterRequests,
+	internalMetricExporterInFlight,
+	internalMetricErrors,
+	internalMetricDroppedSeries,
+	internalMetricRemoteWriteBatches,
+	internalMetricRemoteWriteBatchSize,
+}
+
+var internalMetricLabelNames = [...]string{
+	internalMetricLabelResult,
+	internalMetricLabelKind,
+	internalMetricLabelConsumer,
+	internalMetricLabelCode,
+	internalMetricLabelReason,
+}
+
+var internalMetricFamilySet = func() map[string]struct{} {
+	result := make(map[string]struct{}, len(internalMetricFamilyNames))
+	for _, name := range internalMetricFamilyNames {
+		result[name] = struct{}{}
+	}
+	return result
+}()
+
+func isInternalMetricFamily(name string) bool {
+	_, exists := internalMetricFamilySet[name]
+	return exists
+}
+
+func isInternalMetricLabelName(name string) bool {
+	for _, internalName := range internalMetricLabelNames {
+		if name == internalName {
+			return true
+		}
+	}
+	return false
+}
+
 const internalMetricSeriesCount = int(snapshotResultCount) + 2 + int(snapshotByteKindCount) +
 	int(cacheConsumerCount)*int(cacheResultCount) + int(exporterCodeCount) + 1 +
 	int(metricErrorReasonCount) + int(droppedSeriesReasonCount) +
@@ -71,46 +135,46 @@ const internalMetricSeriesCount = int(snapshotResultCount) + 2 + int(snapshotByt
 
 var (
 	internalSnapshotResultLabels = [snapshotResultCount][1]SnapshotLabel{
-		{{Name: "result", Value: "success"}},
-		{{Name: "result", Value: "validation_failure"}},
-		{{Name: "result", Value: "limit_failure"}},
+		{{Name: internalMetricLabelResult, Value: "success"}},
+		{{Name: internalMetricLabelResult, Value: "validation_failure"}},
+		{{Name: internalMetricLabelResult, Value: "limit_failure"}},
 	}
 	internalSnapshotByteKindLabels = [snapshotByteKindCount][1]SnapshotLabel{
-		{{Name: "kind", Value: "canonical"}},
-		{{Name: "kind", Value: "text"}},
-		{{Name: "kind", Value: "gzip"}},
+		{{Name: internalMetricLabelKind, Value: "canonical"}},
+		{{Name: internalMetricLabelKind, Value: "text"}},
+		{{Name: internalMetricLabelKind, Value: "gzip"}},
 	}
 	internalCacheRequestLabels = [cacheConsumerCount][cacheResultCount][2]SnapshotLabel{
 		{
-			{{Name: "consumer", Value: "push"}, {Name: "result", Value: "hit"}},
-			{{Name: "consumer", Value: "push"}, {Name: "result", Value: "miss"}},
+			{{Name: internalMetricLabelConsumer, Value: "push"}, {Name: internalMetricLabelResult, Value: "hit"}},
+			{{Name: internalMetricLabelConsumer, Value: "push"}, {Name: internalMetricLabelResult, Value: "miss"}},
 		},
 		{
-			{{Name: "consumer", Value: "pull"}, {Name: "result", Value: "hit"}},
-			{{Name: "consumer", Value: "pull"}, {Name: "result", Value: "miss"}},
+			{{Name: internalMetricLabelConsumer, Value: "pull"}, {Name: internalMetricLabelResult, Value: "hit"}},
+			{{Name: internalMetricLabelConsumer, Value: "pull"}, {Name: internalMetricLabelResult, Value: "miss"}},
 		},
 	}
 	internalExporterCodeLabels = [exporterCodeCount][1]SnapshotLabel{
-		{{Name: "code", Value: "200"}},
-		{{Name: "code", Value: "404"}},
-		{{Name: "code", Value: "405"}},
-		{{Name: "code", Value: "500"}},
-		{{Name: "code", Value: "503"}},
+		{{Name: internalMetricLabelCode, Value: "200"}},
+		{{Name: internalMetricLabelCode, Value: "404"}},
+		{{Name: internalMetricLabelCode, Value: "405"}},
+		{{Name: internalMetricLabelCode, Value: "500"}},
+		{{Name: internalMetricLabelCode, Value: "503"}},
 	}
 	internalMetricErrorReasonLabels = [metricErrorReasonCount][1]SnapshotLabel{
-		{{Name: "reason", Value: "invalid_name"}},
-		{{Name: "reason", Value: "invalid_labels"}},
-		{{Name: "reason", Value: "label_conflict"}},
-		{{Name: "reason", Value: "non_monotonic_counter"}},
-		{{Name: "reason", Value: "snapshot"}},
-		{{Name: "reason", Value: "series_limit"}},
+		{{Name: internalMetricLabelReason, Value: "invalid_name"}},
+		{{Name: internalMetricLabelReason, Value: "invalid_labels"}},
+		{{Name: internalMetricLabelReason, Value: "label_conflict"}},
+		{{Name: internalMetricLabelReason, Value: "non_monotonic_counter"}},
+		{{Name: internalMetricLabelReason, Value: "snapshot"}},
+		{{Name: internalMetricLabelReason, Value: "series_limit"}},
 	}
 	internalDroppedSeriesReasonLabels = [droppedSeriesReasonCount][1]SnapshotLabel{
-		{{Name: "reason", Value: "series_limit"}},
+		{{Name: internalMetricLabelReason, Value: "series_limit"}},
 	}
 	internalRemoteWriteResultLabels = [remoteWriteResultCount][1]SnapshotLabel{
-		{{Name: "result", Value: "success"}},
-		{{Name: "result", Value: "failure"}},
+		{{Name: internalMetricLabelResult, Value: "success"}},
+		{{Name: internalMetricLabelResult, Value: "failure"}},
 	}
 )
 
@@ -141,61 +205,61 @@ func (*internalMetrics) Collect() []Metric { return nil }
 
 func (m *internalMetrics) CollectTo(app SnapshotAppender) error {
 	for result := snapshotResult(0); result < snapshotResultCount; result++ {
-		if err := app.AppendScalar("monitor_snapshot_builds_total", Counter,
+		if err := app.AppendScalar(internalMetricSnapshotBuilds, Counter,
 			float64(m.snapshotBuilds[result].Load()), internalSnapshotResultLabels[result][:]); err != nil {
 			return err
 		}
 	}
-	if err := app.AppendScalar("monitor_snapshot_build_duration_seconds", Gauge,
+	if err := app.AppendScalar(internalMetricSnapshotDuration, Gauge,
 		float64(m.snapshotDurationNanos.Load())/float64(time.Second), nil); err != nil {
 		return err
 	}
-	if err := app.AppendScalar("monitor_snapshot_series", Gauge, float64(m.snapshotSeries.Load()), nil); err != nil {
+	if err := app.AppendScalar(internalMetricSnapshotSeries, Gauge, float64(m.snapshotSeries.Load()), nil); err != nil {
 		return err
 	}
 	for kind := snapshotByteKind(0); kind < snapshotByteKindCount; kind++ {
-		if err := app.AppendScalar("monitor_snapshot_bytes", Gauge,
+		if err := app.AppendScalar(internalMetricSnapshotBytes, Gauge,
 			float64(m.snapshotBytes[kind].Load()), internalSnapshotByteKindLabels[kind][:]); err != nil {
 			return err
 		}
 	}
 	for consumer := cacheConsumer(0); consumer < cacheConsumerCount; consumer++ {
 		for result := cacheResult(0); result < cacheResultCount; result++ {
-			if err := app.AppendScalar("monitor_snapshot_cache_requests_total", Counter,
+			if err := app.AppendScalar(internalMetricCacheRequests, Counter,
 				float64(m.cacheRequests[consumer][result].Load()), internalCacheRequestLabels[consumer][result][:]); err != nil {
 				return err
 			}
 		}
 	}
 	for code := exporterCode(0); code < exporterCodeCount; code++ {
-		if err := app.AppendScalar("monitor_exporter_requests_total", Counter,
+		if err := app.AppendScalar(internalMetricExporterRequests, Counter,
 			float64(m.exporterRequests[code].Load()), internalExporterCodeLabels[code][:]); err != nil {
 			return err
 		}
 	}
-	if err := app.AppendScalar("monitor_exporter_requests_in_flight", Gauge,
+	if err := app.AppendScalar(internalMetricExporterInFlight, Gauge,
 		float64(m.exporterInFlight.Load()), nil); err != nil {
 		return err
 	}
 	for reason := metricErrorReason(0); reason < metricErrorReasonCount; reason++ {
-		if err := app.AppendScalar("monitor_metric_errors_total", Counter,
+		if err := app.AppendScalar(internalMetricErrors, Counter,
 			float64(m.metricErrors[reason].Load()), internalMetricErrorReasonLabels[reason][:]); err != nil {
 			return err
 		}
 	}
 	for reason := droppedSeriesReason(0); reason < droppedSeriesReasonCount; reason++ {
-		if err := app.AppendScalar("monitor_dropped_series_total", Counter,
+		if err := app.AppendScalar(internalMetricDroppedSeries, Counter,
 			float64(m.droppedSeries.Load()), internalDroppedSeriesReasonLabels[reason][:]); err != nil {
 			return err
 		}
 	}
 	for result := remoteWriteResult(0); result < remoteWriteResultCount; result++ {
-		if err := app.AppendScalar("monitor_remote_write_batches_total", Counter,
+		if err := app.AppendScalar(internalMetricRemoteWriteBatches, Counter,
 			float64(m.remoteWriteBatches[result].Load()), internalRemoteWriteResultLabels[result][:]); err != nil {
 			return err
 		}
 	}
-	return app.AppendScalar("monitor_remote_write_batch_series", Gauge,
+	return app.AppendScalar(internalMetricRemoteWriteBatchSize, Gauge,
 		float64(m.remoteWriteBatchSeries.Load()), nil)
 }
 

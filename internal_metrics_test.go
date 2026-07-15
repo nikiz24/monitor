@@ -51,6 +51,113 @@ func TestInternalMetricsUseOnlyFixedLabelValues(t *testing.T) {
 	}
 }
 
+func TestInternalMetricFamilyAllowlistMatchesCollectedFamilies(t *testing.T) {
+	wantNames := [11]string{
+		"monitor_snapshot_builds_total",
+		"monitor_snapshot_build_duration_seconds",
+		"monitor_snapshot_series",
+		"monitor_snapshot_bytes",
+		"monitor_snapshot_cache_requests_total",
+		"monitor_exporter_requests_total",
+		"monitor_exporter_requests_in_flight",
+		"monitor_metric_errors_total",
+		"monitor_dropped_series_total",
+		"monitor_remote_write_batches_total",
+		"monitor_remote_write_batch_series",
+	}
+	if !reflect.DeepEqual(internalMetricFamilyNames, wantNames) {
+		t.Fatalf("internal family allowlist = %#v, want %#v", internalMetricFamilyNames, wantNames)
+	}
+	seen := make(map[string]struct{}, len(internalMetricFamilyNames))
+	for _, name := range internalMetricFamilyNames {
+		if !isInternalMetricFamily(name) {
+			t.Fatalf("allowlisted family %q was not recognized", name)
+		}
+		if _, duplicate := seen[name]; duplicate {
+			t.Fatalf("duplicate internal family %q", name)
+		}
+		seen[name] = struct{}{}
+	}
+
+	metrics := &internalMetrics{}
+	builder, err := newSnapshotBuilder(snapshotBuildConfig{
+		capturedAt: time.Now(),
+		namespace:  "app",
+		subsystem:  "test",
+		maxBytes:   4 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := metrics.CollectTo(builder); err != nil {
+		t.Fatal(err)
+	}
+	built, err := builder.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := len(built.Families), len(internalMetricFamilyNames); got != want {
+		t.Fatalf("collected family count = %d, want %d", got, want)
+	}
+	if got, want := len(built.Samples), internalMetricSeriesCount; got != want {
+		t.Fatalf("collected series count = %d, want %d", got, want)
+	}
+	for _, family := range built.Families {
+		baseName := strings.TrimPrefix(family.Name, "app_test_")
+		if _, ok := seen[baseName]; !ok {
+			t.Fatalf("collected family %q missing from allowlist", baseName)
+		}
+	}
+	if isInternalMetricFamily("monitor_snapshot_builds_total_business") || isInternalMetricFamily("business_monitor_snapshot_builds_total") {
+		t.Fatal("adjacent business family was treated as internal")
+	}
+}
+
+func TestInternalMetricLabelAllowlistAndAllowedCommonLabels(t *testing.T) {
+	wantNames := [5]string{"result", "kind", "consumer", "code", "reason"}
+	if internalMetricLabelNames != wantNames {
+		t.Fatalf("internal label allowlist = %#v, want %#v", internalMetricLabelNames, wantNames)
+	}
+	for _, name := range internalMetricLabelNames {
+		if !isInternalMetricLabelName(name) {
+			t.Fatalf("allowlisted internal label %q was not recognized", name)
+		}
+	}
+
+	manager, err := NewManager(Config{
+		Namespace:    "app",
+		Subsystem:    "test",
+		ServiceName:  "svc",
+		InstanceIP:   "127.0.0.1",
+		CustomLabels: map[string]string{"region": "west"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	impl := manager.(*managerImpl)
+	defer impl.Stop()
+	built, err := impl.buildSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := encodeExposition(built, 8<<20); err != nil {
+		t.Fatal(err)
+	}
+	family := parseExposition(t, built.textPayload)["app_test_"+internalMetricSnapshotBuilds]
+	if family == nil || len(family.Metric) != int(snapshotResultCount) {
+		t.Fatalf("snapshot build family = %#v", family)
+	}
+	for _, metric := range family.Metric {
+		labels := make(map[string]string, len(metric.Label))
+		for _, label := range metric.Label {
+			labels[label.GetName()] = label.GetValue()
+		}
+		if labels["region"] != "west" {
+			t.Fatalf("self metric labels = %#v, want region=west", labels)
+		}
+	}
+}
+
 func TestInternalMetricRecordersAreZeroAllocation(t *testing.T) {
 	metrics := &internalMetrics{}
 	allocations := testing.AllocsPerRun(1000, func() {

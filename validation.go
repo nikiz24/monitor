@@ -11,6 +11,7 @@ var (
 	ErrInvalidMetricName   = errors.New("invalid prometheus metric name")
 	ErrInvalidLabels       = errors.New("invalid prometheus labels")
 	ErrLabelConflict       = errors.New("prometheus label conflict")
+	ErrReservedMetricName  = errors.New("reserved monitor metric name")
 	ErrNonMonotonicCounter = errors.New("non-monotonic counter operation")
 )
 
@@ -34,6 +35,9 @@ func validateCustomLabels(labels map[string]string) error {
 	for name, value := range labels {
 		if isReservedLabel(name) {
 			return fmt.Errorf("%w: custom label %q is reserved", ErrLabelConflict, name)
+		}
+		if isInternalMetricLabelName(name) {
+			return fmt.Errorf("%w: custom label %q is reserved for monitor self-metrics", ErrLabelConflict, name)
 		}
 		if !validPrometheusName(name, false) {
 			return fmt.Errorf("%w: invalid custom label name %q", ErrInvalidLabels, name)

@@ -501,17 +501,18 @@ func (m *managerImpl) buildSnapshotUnrecorded(ctx context.Context) (*snapshot, e
 	if err := m.internal.CollectTo(internalSnapshotAppender{builder: builder}); err != nil {
 		return nil, fmt.Errorf("collector %q: %w", m.internal.Name(), err)
 	}
+	businessAppender := businessSnapshotAppender{builder: builder}
 
 	for _, collector := range collectors {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		if fast, ok := collector.(SnapshotCollector); ok {
-			if err := fast.CollectTo(builder); err != nil {
+			if err := fast.CollectTo(businessAppender); err != nil {
 				return nil, fmt.Errorf("collector %q: %w", collector.Name(), err)
 			}
 		} else {
-			if err := adaptLegacyMetrics(ctx, builder, collector.Collect()); err != nil {
+			if err := adaptLegacyMetrics(ctx, businessAppender, collector.Collect()); err != nil {
 				return nil, fmt.Errorf("collector %q: %w", collector.Name(), err)
 			}
 		}

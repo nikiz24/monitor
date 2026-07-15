@@ -3,6 +3,7 @@ package monitor
 import (
 	"errors"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -91,6 +92,32 @@ func TestValidateCustomLabelsRejectsReservedInvalidAndNonUTF8(t *testing.T) {
 				t.Fatalf("validateCustomLabels(%#v) error = %v, want %v", tt.labels, err, tt.want)
 			}
 		})
+	}
+}
+
+func TestNewManagerRejectsInternalMetricCommonLabelNames(t *testing.T) {
+	for _, exporterEnabled := range []bool{false, true} {
+		for _, name := range internalMetricLabelNames {
+			t.Run(name+map[bool]string{false: "/push-only", true: "/exporter"}[exporterEnabled], func(t *testing.T) {
+				config := validationTestConfig()
+				config.CustomLabels = map[string]string{name: "business-value"}
+				if exporterEnabled {
+					config.PrometheusExporter = &PrometheusExporterConfig{ListenAddress: "127.0.0.1:0"}
+				}
+				_, err := NewManager(config)
+				if !errors.Is(err, ErrLabelConflict) || !strings.Contains(err.Error(), "monitor self-metrics") {
+					t.Fatalf("NewManager error = %v, want clear ErrLabelConflict", err)
+				}
+			})
+		}
+	}
+}
+
+func TestInternalMetricLabelNamesRemainValidBusinessSpecificLabels(t *testing.T) {
+	for _, name := range internalMetricLabelNames {
+		if err := validateLabelPairs([]string{name, "business-value"}, nil); err != nil {
+			t.Fatalf("business-specific label %q rejected: %v", name, err)
+		}
 	}
 }
 
