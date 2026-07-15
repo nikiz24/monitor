@@ -486,28 +486,57 @@ func TestSnapshotCacheExplicitExpiryMakesUnleasedCurrentCollectible(t *testing.T
 	cache.Close()
 }
 
-func TestSnapshotCacheRetiredSnapshotLivesOnlyUntilFinalRelease(t *testing.T) {
-	cache := newSnapshotCache(time.Hour, nil)
-	weakSnapshot, payload, release := publishAcquireAndExpireWeakSnapshot(t, cache)
-	forceTwoGCs()
-	if weakSnapshot.Value() == nil {
-		t.Fatal("active response release did not retain retired snapshot")
-	}
-	runtime.KeepAlive(payload)
-	runtime.KeepAlive(release)
+func TestSnapshotCacheLeaseRetainsOnlySelectedPayload(t *testing.T) {
+	for _, gzip := range []bool{false, true} {
+		name := "text"
+		if gzip {
+			name = "gzip"
+		}
+		t.Run(name, func(t *testing.T) {
+			cache := newSnapshotCache(time.Hour, nil)
+			lease := publishAcquireAndRetireWeakPayload(t, cache, gzip, false)
+			forceTwoGCs()
+			assertLeaseRetainsOnlySelectedPayload(t, lease, gzip)
 
-	release()
-	release()
-	release = nil
-	payload = nil
+			lease.release()
+			lease.release()
+			lease.release = nil
+			lease.payload = nil
+			forceTwoGCs()
+			if !lease.refs.selected(gzip).cleared() {
+				t.Fatal("selected payload backing remains reachable after final release and caller drop")
+			}
+			if lease.refs.lease.Value() != nil {
+				t.Fatal("lease state remains reachable after final release and closure drop")
+			}
+			if got := cache.retiredGenerations; got != 0 {
+				t.Fatalf("retired generations = %d, want 0", got)
+			}
+			cache.Close()
+		})
+	}
+}
+
+func TestSnapshotCacheCloseWithActiveLeaseRetainsOnlySelectedPayload(t *testing.T) {
+	cache := newSnapshotCache(time.Hour, nil)
+	lease := publishAcquireAndRetireWeakPayload(t, cache, true, true)
 	forceTwoGCs()
-	if weakSnapshot.Value() != nil {
-		t.Fatal("retired snapshot remains reachable after idempotent final release")
+	assertLeaseRetainsOnlySelectedPayload(t, lease, true)
+
+	lease.release()
+	lease.release()
+	lease.release = nil
+	lease.payload = nil
+	forceTwoGCs()
+	if !lease.refs.gzip.cleared() {
+		t.Fatal("selected gzip backing remains reachable after final release and caller drop")
+	}
+	if lease.refs.lease.Value() != nil {
+		t.Fatal("lease state remains reachable after final release and closure drop")
 	}
 	if got := cache.retiredGenerations; got != 0 {
 		t.Fatalf("retired generations = %d, want 0", got)
 	}
-	cache.Close()
 }
 
 func TestSnapshotCacheCloseReleasesCurrentPayloadAndCanonicalArena(t *testing.T) {
@@ -524,6 +553,33 @@ func TestSnapshotCacheCloseReleasesCurrentPayloadAndCanonicalArena(t *testing.T)
 	if weakArena.Value() != nil {
 		t.Fatal("Close retained current canonical label arena")
 	}
+}
+
+func TestSnapshotCacheCloseClearsManagerOwningClosuresWithActiveLease(t *testing.T) {
+	cache, weakBuild, weakRequest, weakNow := newSnapshotCacheWithWeakClosureMarkers()
+	entry, err := cache.publish(&snapshot{textPayload: []byte("still valid")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, release, err := cache.acquirePayload(entry, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache.Close()
+	forceTwoGCs()
+	if weakBuild.Value() != nil {
+		t.Fatal("Close retained state captured by the cache build closure")
+	}
+	if weakRequest.Value() != nil {
+		t.Fatal("Close retained state captured by the cache request callback")
+	}
+	if weakNow.Value() != nil {
+		t.Fatal("Close retained state captured by the cache clock callback")
+	}
+	if string(payload) != "still valid" {
+		t.Fatalf("selected payload changed after Close: %q", payload)
+	}
+	release()
 }
 
 func TestSnapshotCacheFailedThirdPublicationIsCollectibleAndNotCached(t *testing.T) {
@@ -688,20 +744,139 @@ func publishAndExpireWeakSnapshot(t *testing.T, cache *snapshotCache) weak.Point
 	return weakSnapshot
 }
 
-func publishAcquireAndExpireWeakSnapshot(t *testing.T, cache *snapshotCache) (weak.Pointer[snapshot], []byte, func()) {
+type weakPayloadBacking struct {
+	pointer weak.Pointer[byte]
+}
+
+func (b weakPayloadBacking) cleared() bool { return b.pointer.Value() == nil }
+
+type weakSnapshotPayloadRefs struct {
+	snapshot  weak.Pointer[snapshot]
+	lease     weak.Pointer[snapshotLease]
+	canonical weak.Pointer[snapshotFamily]
+	arena     weak.Pointer[byte]
+	text      weakPayloadBacking
+	gzip      weakPayloadBacking
+}
+
+func (r weakSnapshotPayloadRefs) selected(gzip bool) weakPayloadBacking {
+	if gzip {
+		return r.gzip
+	}
+	return r.text
+}
+
+func (r weakSnapshotPayloadRefs) nonSelected(gzip bool) weakPayloadBacking {
+	if gzip {
+		return r.text
+	}
+	return r.gzip
+}
+
+type activeWeakPayloadLease struct {
+	refs    weakSnapshotPayloadRefs
+	payload []byte
+	release func()
+}
+
+func publishAcquireAndRetireWeakPayload(t *testing.T, cache *snapshotCache, gzip, closeCache bool) activeWeakPayloadLease {
 	t.Helper()
-	built := &snapshot{textPayload: make([]byte, 1<<20)}
-	weakSnapshot := weak.Make(built)
+	families := make([]snapshotFamily, 16_384)
+	families[0].Name = "independent-canonical-backing"
+	arenaSource := make([]byte, 1<<20)
+	arenaSource[0] = 'a'
+	arena := string(arenaSource)
+	textPayload := make([]byte, 1<<20)
+	textPayload[0] = 't'
+	gzipPayload := make([]byte, 1<<20)
+	gzipPayload[0] = 'g'
+	built := &snapshot{
+		Families:    families,
+		labelArena:  arena,
+		textPayload: textPayload,
+		gzipPayload: gzipPayload,
+	}
 	entry, err := cache.publish(built)
 	if err != nil {
 		t.Fatal(err)
 	}
-	payload, release, err := cache.acquirePayload(entry, false)
+	refs := weakSnapshotPayloadRefs{
+		snapshot:  weak.Make(built),
+		lease:     weak.Make(entry.snapshotLease),
+		canonical: weak.Make(unsafe.SliceData(families)),
+		arena:     weak.Make(unsafe.StringData(arena)),
+		text:      weakPayloadBacking{pointer: weak.Make(unsafe.SliceData(textPayload))},
+		gzip:      weakPayloadBacking{pointer: weak.Make(unsafe.SliceData(gzipPayload))},
+	}
+	payload, release, err := cache.acquirePayload(entry, gzip)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cache.expire(entry.generation)
-	return weakSnapshot, payload, release
+	if closeCache {
+		cache.Close()
+	} else {
+		cache.expire(entry.generation)
+	}
+	return activeWeakPayloadLease{refs: refs, payload: payload, release: release}
+}
+
+func assertLeaseRetainsOnlySelectedPayload(t *testing.T, lease activeWeakPayloadLease, gzip bool) {
+	t.Helper()
+	if lease.refs.snapshot.Value() != nil {
+		t.Fatal("active response lease retained the retired snapshot")
+	}
+	if lease.refs.canonical.Value() != nil {
+		t.Fatal("active response lease retained canonical family backing")
+	}
+	if lease.refs.arena.Value() != nil {
+		t.Fatal("active response lease retained label arena backing")
+	}
+	if !lease.refs.nonSelected(gzip).cleared() {
+		t.Fatal("active response lease retained non-selected payload backing")
+	}
+	if lease.refs.selected(gzip).cleared() {
+		t.Fatal("caller-selected payload backing was collected while response still owns it")
+	}
+	want := byte('t')
+	if gzip {
+		want = 'g'
+	}
+	if len(lease.payload) == 0 {
+		t.Fatal("selected payload became empty")
+	}
+	if lease.payload[0] != want {
+		t.Fatalf("selected payload became invalid: first byte = %q, want %q", lease.payload[0], want)
+	}
+	runtime.KeepAlive(lease.payload)
+	runtime.KeepAlive(lease.release)
+	if lease.refs.lease.Value() == nil {
+		t.Fatal("active release closure did not retain lease state")
+	}
+}
+
+type snapshotCacheClosureMarker struct {
+	data [1 << 20]byte
+}
+
+func newSnapshotCacheWithWeakClosureMarkers() (*snapshotCache, weak.Pointer[snapshotCacheClosureMarker], weak.Pointer[snapshotCacheClosureMarker], weak.Pointer[snapshotCacheClosureMarker]) {
+	buildMarker := &snapshotCacheClosureMarker{}
+	requestMarker := &snapshotCacheClosureMarker{}
+	nowMarker := &snapshotCacheClosureMarker{}
+	weakBuild := weak.Make(buildMarker)
+	weakRequest := weak.Make(requestMarker)
+	weakNow := weak.Make(nowMarker)
+	cache := newSnapshotCache(time.Hour, func(context.Context) (*snapshot, error) {
+		runtime.KeepAlive(buildMarker)
+		return &snapshot{}, nil
+	})
+	cache.onRequest = func(cacheConsumer, cacheResult) {
+		runtime.KeepAlive(requestMarker)
+	}
+	cache.now = func() time.Time {
+		runtime.KeepAlive(nowMarker)
+		return time.Now()
+	}
+	return cache, weakBuild, weakRequest, weakNow
 }
 
 func publishWeakSnapshotWithArena(t *testing.T, cache *snapshotCache) (weak.Pointer[snapshot], weak.Pointer[byte], weak.Pointer[byte]) {

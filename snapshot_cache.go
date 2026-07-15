@@ -41,8 +41,12 @@ const (
 
 type cachedSnapshot struct {
 	*snapshot
-	generation     uint64
-	expiresAt      time.Time
+	*snapshotLease
+	generation uint64
+	expiresAt  time.Time
+}
+
+type snapshotLease struct {
 	activePayloads atomic.Int32
 	retired        bool // guarded by the owning snapshotCache.mu
 }
@@ -81,15 +85,16 @@ func (c *snapshotCache) Get(ctx context.Context, consumer cacheConsumer) (*cache
 	closed := c.closed
 	current := c.current.Load()
 	fresh := !closed && current != nil && c.now().Before(current.expiresAt)
+	onRequest := c.onRequest
 	c.buildGate.RUnlock()
 	if fresh {
-		if c.onRequest != nil {
-			c.onRequest(consumer, cacheHit)
+		if onRequest != nil {
+			onRequest(consumer, cacheHit)
 		}
 		return current, nil
 	}
-	if c.onRequest != nil {
-		c.onRequest(consumer, cacheMiss)
+	if onRequest != nil {
+		onRequest(consumer, cacheMiss)
 	}
 	if closed {
 		return nil, context.Canceled
@@ -142,7 +147,7 @@ func (c *snapshotCache) publish(built *snapshot) (*cachedSnapshot, error) {
 	defer c.mu.Unlock()
 	current := c.current.Load()
 	retained := c.retiredGenerations
-	if current != nil && current.activePayloads.Load() > 0 {
+	if current != nil && current.snapshotLease.activePayloads.Load() > 0 {
 		retained++
 	}
 	if retained+1 > 2 {
@@ -150,12 +155,13 @@ func (c *snapshotCache) publish(built *snapshot) (*cachedSnapshot, error) {
 	}
 
 	entry := &cachedSnapshot{
-		snapshot:   built,
-		generation: c.nextGeneration.Add(1),
-		expiresAt:  c.now().Add(c.ttl),
+		snapshot:      built,
+		snapshotLease: &snapshotLease{},
+		generation:    c.nextGeneration.Add(1),
+		expiresAt:     c.now().Add(c.ttl),
 	}
 	if current != nil {
-		c.retireLocked(current)
+		c.retireLocked(current.snapshotLease)
 	}
 	c.current.Store(entry)
 	if c.timer != nil {
@@ -182,14 +188,14 @@ func (c *snapshotCache) expire(generation uint64) {
 		c.timer.Stop()
 		c.timer = nil
 	}
-	c.retireLocked(current)
+	c.retireLocked(current.snapshotLease)
 }
 
-func (c *snapshotCache) retireLocked(entry *cachedSnapshot) {
-	if entry.activePayloads.Load() == 0 || entry.retired {
+func (c *snapshotCache) retireLocked(lease *snapshotLease) {
+	if lease.activePayloads.Load() == 0 || lease.retired {
 		return
 	}
-	entry.retired = true
+	lease.retired = true
 	c.retiredGenerations++
 }
 
@@ -215,7 +221,8 @@ func (c *snapshotCache) acquirePayload(entry *cachedSnapshot, gzip bool) ([]byte
 	if entry == nil || c.current.Load() != entry || !c.now().Before(entry.expiresAt) {
 		return nil, nil, errSnapshotUnavailable
 	}
-	entry.activePayloads.Add(1)
+	lease := entry.snapshotLease
+	lease.activePayloads.Add(1)
 	payload := entry.textPayload
 	if gzip {
 		payload = entry.gzipPayload
@@ -223,12 +230,12 @@ func (c *snapshotCache) acquirePayload(entry *cachedSnapshot, gzip bool) ([]byte
 	var once sync.Once
 	release := func() {
 		once.Do(func() {
-			if entry.activePayloads.Add(-1) != 0 {
+			if lease.activePayloads.Add(-1) != 0 {
 				return
 			}
 			c.mu.Lock()
-			if entry.retired {
-				entry.retired = false
+			if lease.retired {
+				lease.retired = false
 				c.retiredGenerations--
 			}
 			c.mu.Unlock()
@@ -251,8 +258,14 @@ func (c *snapshotCache) Close() {
 		c.timer = nil
 	}
 	if current := c.current.Load(); current != nil && c.current.CompareAndSwap(current, nil) {
-		c.retireLocked(current)
+		c.retireLocked(current.snapshotLease)
 	}
 	c.mu.Unlock()
 	c.builds.Wait()
+
+	c.buildGate.Lock()
+	c.build = nil
+	c.onRequest = nil
+	c.now = time.Now
+	c.buildGate.Unlock()
 }
