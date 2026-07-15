@@ -929,6 +929,9 @@ func (b *snapshotBuilder) prepareFamily(name string, metricType MetricType) (pre
 		}
 		return preparedFamily{id: familyID, name: family.name, metricType: family.metricType}, nil
 	}
+	if err := b.validateHistogramFamilySchema(name, metricType); err != nil {
+		return preparedFamily{}, err
+	}
 	if uint64(len(b.families)) == uint64(math.MaxUint32) {
 		return preparedFamily{}, ErrSnapshotLimit
 	}
@@ -956,6 +959,24 @@ func (b *snapshotBuilder) prepareFamily(name string, metricType MetricType) (pre
 		return preparedFamily{}, err
 	}
 	return preparedFamily{id: uint32(len(b.families)), name: qualifiedName, metricType: metricType, isNew: true}, nil
+}
+
+func (b *snapshotBuilder) validateHistogramFamilySchema(name string, metricType MetricType) error {
+	for _, suffix := range [...]string{"_bucket", "_sum", "_count"} {
+		if metricType == Histogram {
+			derived := name + suffix
+			if _, exists := b.familyIDs[derived]; exists {
+				return fmt.Errorf("%w: histogram family %q expands to explicit family %q", ErrMetricTypeConflict, name, derived)
+			}
+		}
+		if strings.HasSuffix(name, suffix) {
+			base := strings.TrimSuffix(name, suffix)
+			if familyID, exists := b.familyIDs[base]; exists && b.families[familyID].metricType == Histogram {
+				return fmt.Errorf("%w: explicit family %q conflicts with histogram family %q", ErrMetricTypeConflict, name, base)
+			}
+		}
+	}
+	return nil
 }
 
 func (b *snapshotBuilder) prepareCharge(family preparedFamily, labelCount int, labelBytes, dtoBytes int64) (int64, error) {

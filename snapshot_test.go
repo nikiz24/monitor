@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"reflect"
 	"runtime"
@@ -584,6 +585,44 @@ func TestSnapshotBuilderRejectsFamilyTypeConflictAndSummary(t *testing.T) {
 	}
 	if err := b.AppendScalar("histogram", Histogram, 1, nil); !errors.Is(err, ErrMalformedHistogram) {
 		t.Fatalf("flat histogram error = %v, want ErrMalformedHistogram", err)
+	}
+}
+
+func TestSnapshotBuilderRejectsHistogramDerivedFamilyConflicts(t *testing.T) {
+	for _, suffix := range []string{"bucket", "sum", "count"} {
+		for _, explicitType := range []MetricType{Gauge, Histogram} {
+			for _, histogramFirst := range []bool{false, true} {
+				name := fmt.Sprintf("%s_explicit_%d_histogram_first_%t", suffix, explicitType, histogramFirst)
+				t.Run(name, func(t *testing.T) {
+					b := newTestSnapshotBuilder(t)
+					appendFamily := func(family string, metricType MetricType) error {
+						if metricType == Histogram {
+							return b.AppendHistogram(family, testClassicHistogram(1, false), nil)
+						}
+						return b.AppendScalar(family, metricType, 1, nil)
+					}
+
+					firstName, firstType := "latency_"+suffix, explicitType
+					secondName, secondType := "latency", Histogram
+					if histogramFirst {
+						firstName, firstType, secondName, secondType = secondName, secondType, firstName, firstType
+					}
+					if err := appendFamily(firstName, firstType); err != nil {
+						t.Fatalf("first Append(%q, %d) error = %v", firstName, firstType, err)
+					}
+					if err := appendFamily(secondName, secondType); !errors.Is(err, ErrMetricTypeConflict) {
+						t.Fatalf("second Append(%q, %d) error = %v, want ErrMetricTypeConflict", secondName, secondType, err)
+					}
+					built, err := b.Finish()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got := len(built.Families); got != 1 {
+						t.Fatalf("families after rejected append = %d, want 1", got)
+					}
+				})
+			}
+		}
 	}
 }
 

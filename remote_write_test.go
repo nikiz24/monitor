@@ -161,6 +161,51 @@ func TestRemoteWriteBatchLimitCountsExpandedHistogramSeries(t *testing.T) {
 	}
 }
 
+func TestHistogramDerivedFamilyConflictsProduceNoPullOrRemoteWritePayload(t *testing.T) {
+	for _, suffix := range []string{"bucket", "sum", "count"} {
+		for _, histogramFirst := range []bool{false, true} {
+			name := fmt.Sprintf("%s_histogram_first_%t", suffix, histogramFirst)
+			t.Run(name, func(t *testing.T) {
+				recorder := newRemoteWriteRecorder(t, nil)
+				defer recorder.Close()
+				manager := newRemoteWriteManager(t, recorder.URL(), 100, nil)
+				histogram := &snapshotSchemaCollector{name: "histogram", family: "latency", metricType: Histogram}
+				explicit := &snapshotSchemaCollector{name: "explicit", family: "latency_" + suffix, metricType: Gauge}
+				collectors := []Collector{explicit, histogram}
+				if histogramFirst {
+					collectors[0], collectors[1] = collectors[1], collectors[0]
+				}
+				for _, collector := range collectors {
+					if err := manager.RegisterCollectorChecked(collector); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				payload, release, err := manager.snapshotCache.AcquirePayload(context.Background(), false)
+				if release != nil {
+					release()
+				}
+				if !errors.Is(err, ErrMetricTypeConflict) {
+					t.Fatalf("pull payload error = %v, want ErrMetricTypeConflict", err)
+				}
+				if payload != nil {
+					t.Fatalf("pull payload after conflict = %q, want nil", payload)
+				}
+				if current := manager.snapshotCache.current.Load(); current != nil {
+					t.Fatalf("conflicting snapshot was published as generation %d", current.generation)
+				}
+
+				if err := manager.writeMetrics(); !errors.Is(err, ErrMetricTypeConflict) {
+					t.Fatalf("writeMetrics error = %v, want ErrMetricTypeConflict", err)
+				}
+				if got := len(recorder.Requests()); got != 0 {
+					t.Fatalf("Remote Write requests after conflict = %d, want 0", got)
+				}
+			})
+		}
+	}
+}
+
 func TestRemoteWriteUsesUncachedSnapshotWhenPullGenerationsAreBusy(t *testing.T) {
 	recorder := newRemoteWriteRecorder(t, nil)
 	defer recorder.Close()
@@ -644,6 +689,22 @@ func TestRangeRemoteSeriesStopsWithoutMaterializingRemainingSeries(t *testing.T)
 
 type sequenceSnapshotCollector struct {
 	count int
+}
+
+type snapshotSchemaCollector struct {
+	name       string
+	family     string
+	metricType MetricType
+}
+
+func (c *snapshotSchemaCollector) Name() string    { return c.name }
+func (*snapshotSchemaCollector) Collect() []Metric { return nil }
+
+func (c *snapshotSchemaCollector) CollectTo(app SnapshotAppender) error {
+	if c.metricType == Histogram {
+		return app.AppendHistogram(c.family, testClassicHistogram(1, false), nil)
+	}
+	return app.AppendScalar(c.family, c.metricType, 1, nil)
 }
 
 func (*sequenceSnapshotCollector) Name() string      { return "sequence" }
