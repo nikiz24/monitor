@@ -64,6 +64,36 @@ func TestPrometheusExporterConfigRejectsInvalidPath(t *testing.T) {
 	}
 }
 
+func TestPrometheusExporterConfigRequiresCanonicalLiteralRawPath(t *testing.T) {
+	for _, invalidPath := range []string{
+		"/metrics%2Ftenant",
+		"/métrics",
+		"/metrics tenant",
+		"/metrics?tenant=one",
+		"/metrics#fragment",
+		"/metrics\tcontrol",
+	} {
+		t.Run(invalidPath, func(t *testing.T) {
+			cfg := &PrometheusExporterConfig{ListenAddress: "127.0.0.1:0", Path: invalidPath}
+			if _, err := normalizeExporterConfig(cfg); err == nil {
+				t.Fatalf("normalizeExporterConfig accepted unreachable raw path %q", invalidPath)
+			}
+		})
+	}
+
+	for _, validPath := range []string{"/metrics/v1", "/metrics-v1._~"} {
+		t.Run(validPath, func(t *testing.T) {
+			cfg, err := normalizeExporterConfig(&PrometheusExporterConfig{ListenAddress: "127.0.0.1:0", Path: validPath})
+			if err != nil {
+				t.Fatalf("normalizeExporterConfig rejected canonical literal path %q: %v", validPath, err)
+			}
+			if cfg.Path != validPath {
+				t.Fatalf("normalized path = %q, want %q", cfg.Path, validPath)
+			}
+		})
+	}
+}
+
 func TestNewManagerKeepsPrometheusExporterDisabledByDefault(t *testing.T) {
 	mgr, err := NewManager(Config{ServiceName: "test", InstanceIP: "127.0.0.1"})
 	if err != nil {

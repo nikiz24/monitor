@@ -1239,6 +1239,25 @@ func TestExporterRejectsNonExactRawRequestPathsWithoutRedirect(t *testing.T) {
 	}
 }
 
+func TestExporterServesCanonicalCustomASCIIPathOverRealSocket(t *testing.T) {
+	const customPath = "/internal/metrics-v1._~"
+	mgr := newStartedExporterManager(t, PrometheusExporterConfig{
+		ListenAddress: "127.0.0.1:0",
+		Path:          customPath,
+	})
+	defer mgr.Stop()
+	exporter := mgr.(*managerImpl).exporter
+
+	response := doRawExporterRequest(t, exporter.listener.Addr().String(), customPath+"?probe=1")
+	if response.status != http.StatusOK {
+		t.Fatalf("custom path status = %d, want 200; body=%q", response.status, response.body)
+	}
+	wrongPath := doRawExporterRequest(t, exporter.listener.Addr().String(), "/metrics")
+	if wrongPath.status != http.StatusNotFound || wrongPath.header.Get("Location") != "" {
+		t.Fatalf("default path response = status %d Location %q, want 404 without redirect", wrongPath.status, wrongPath.header.Get("Location"))
+	}
+}
+
 func TestExporterRepeatedStartIsConcurrentAndIdempotent(t *testing.T) {
 	mgr := newStartedExporterManager(t, PrometheusExporterConfig{ListenAddress: "127.0.0.1:0"})
 	defer mgr.Stop()

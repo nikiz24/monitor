@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"fmt"
+	"net/url"
 	"path"
 	"strings"
 	"time"
@@ -38,8 +39,12 @@ func normalizeExporterConfig(config *PrometheusExporterConfig) (PrometheusExport
 
 	if normalized.Path == "" {
 		normalized.Path = "/metrics"
-	} else if !path.IsAbs(normalized.Path) || path.Clean(normalized.Path) != normalized.Path {
+	}
+	if !path.IsAbs(normalized.Path) || path.Clean(normalized.Path) != normalized.Path {
 		return PrometheusExporterConfig{}, fmt.Errorf("prometheus exporter path must be absolute and clean")
+	}
+	if (&url.URL{Path: normalized.Path}).EscapedPath() != normalized.Path {
+		return PrometheusExporterConfig{}, fmt.Errorf("prometheus exporter path must be a canonical literal ASCII path")
 	}
 
 	if normalized.SnapshotCacheTTL < 0 {
