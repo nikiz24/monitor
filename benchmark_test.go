@@ -1,8 +1,12 @@
 package monitor
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -10,6 +14,149 @@ import (
 )
 
 var benchmarkLabeledSnapshotSink *snapshot
+
+func BenchmarkSnapshot100000Series(b *testing.B) {
+	manager, _ := newTask12ExporterManager100000Series(b, 128<<20)
+	b.Cleanup(manager.Stop)
+
+	b.Run("CanonicalColdBuild", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			built, err := manager.buildSnapshotUnrecorded(context.Background())
+			if err != nil {
+				b.Fatal(err)
+			}
+			if got, want := len(built.Samples), 100_000+internalMetricSeriesCount; got != want {
+				b.Fatalf("snapshot series = %d, want %d", got, want)
+			}
+			benchmarkLabeledSnapshotSink = built
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(benchmarkLabeledSnapshotSink.EstimatedBytes), "canonical_B")
+	})
+
+	cold, err := manager.buildSnapshotUnrecorded(context.Background())
+	if err != nil {
+		b.Fatal(err)
+	}
+	plan, err := planExposition(cold, manager.exporterConfig.MaxSnapshotBytes)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := encodeExposition(cold, manager.exporterConfig.MaxSnapshotBytes); err != nil {
+		b.Fatal(err)
+	}
+	identityBytes := len(cold.textPayload)
+	gzipBytes := len(cold.gzipPayload)
+	actualRetainedBytes := cold.EstimatedBytes + int64(cap(cold.textPayload)) + int64(cap(cold.gzipPayload))
+	cold.textPayload = nil
+	cold.gzipPayload = nil
+
+	b.Run("ExpositionIdentityAndGzipFromColdSnapshot", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			cold.textPayload = nil
+			cold.gzipPayload = nil
+			if err := encodeExposition(cold, manager.exporterConfig.MaxSnapshotBytes); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.StopTimer()
+		benchmarkLabeledSnapshotSink = cold
+		b.ReportMetric(float64(identityBytes), "identity_B")
+		b.ReportMetric(float64(gzipBytes), "gzip_B")
+		b.ReportMetric(float64(actualRetainedBytes), "actual_retained_B")
+		b.ReportMetric(float64(plan.requiredBytes), "planned_peak_B")
+	})
+
+	b.Run("CombinedBuildAndExposition", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			built, err := manager.buildSnapshotUnrecorded(context.Background())
+			if err != nil {
+				b.Fatal(err)
+			}
+			if err := encodeExposition(built, manager.exporterConfig.MaxSnapshotBytes); err != nil {
+				b.Fatal(err)
+			}
+			benchmarkLabeledSnapshotSink = built
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(plan.requiredBytes), "planned_peak_B")
+	})
+}
+
+func BenchmarkCachedExporter100000Series(b *testing.B) {
+	manager, _ := newTask12ExporterManager100000Series(b, 128<<20)
+	b.Cleanup(manager.Stop)
+	cold, err := manager.buildSnapshotUnrecorded(context.Background())
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	var collectorCalls atomic.Int64
+	var protocolEncodes atomic.Int64
+	var cacheHits atomic.Int64
+	cache := newSnapshotCache(time.Hour, func(context.Context) (*snapshot, error) {
+		collectorCalls.Add(1)
+		protocolEncodes.Add(1)
+		if err := encodeExposition(cold, 128<<20); err != nil {
+			return nil, err
+		}
+		return cold, nil
+	})
+	b.Cleanup(cache.Close)
+	cache.onRequest = func(_ cacheConsumer, result cacheResult) {
+		if result == cacheHit {
+			cacheHits.Add(1)
+		}
+	}
+
+	warmPayload, releaseWarm, err := cache.AcquirePayload(context.Background(), true)
+	if err != nil {
+		b.Fatal(err)
+	}
+	releaseWarm()
+	if collectorCalls.Load() != 1 || protocolEncodes.Load() != 1 {
+		b.Fatalf("warm collector/encode calls = %d/%d, want 1/1", collectorCalls.Load(), protocolEncodes.Load())
+	}
+	cacheHits.Store(0)
+
+	exporter := &exporterServer{
+		config:    PrometheusExporterConfig{Path: "/metrics"},
+		cache:     cache,
+		semaphore: make(chan struct{}, 4),
+	}
+	request := httptest.NewRequest(http.MethodGet, "http://example.test/metrics", nil)
+	request.Header.Set("Accept-Encoding", "gzip")
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		recorder := httptest.NewRecorder()
+		exporter.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusOK || recorder.Header().Get("Content-Encoding") != "gzip" {
+			b.Fatalf("cached response = %d/%q", recorder.Code, recorder.Header().Get("Content-Encoding"))
+		}
+	}
+	b.StopTimer()
+	if got := collectorCalls.Load(); got != 1 {
+		b.Fatalf("cached scrapes called collector %d times, want only the warm build", got)
+	}
+	if got := protocolEncodes.Load(); got != 1 {
+		b.Fatalf("cached scrapes encoded protocols %d times, want only the warm encode", got)
+	}
+	if got := cacheHits.Load(); got != int64(b.N) {
+		b.Fatalf("cache hits = %d, want %d", got, b.N)
+	}
+	b.ReportMetric(float64(len(warmPayload)), "response_B")
+	b.ReportMetric(float64(cacheHits.Load())/float64(b.N), "cache_hits/op")
+	b.ReportMetric(float64(collectorCalls.Load()), "collector_calls_total")
+	b.ReportMetric(float64(protocolEncodes.Load()), "protocol_encodes_total")
+}
 
 func BenchmarkLabeledCounterIncExistingSeries(b *testing.B) {
 	collector := NewLabeledCounterCollector("bench", nil)

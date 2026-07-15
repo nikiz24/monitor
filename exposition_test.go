@@ -60,8 +60,8 @@ func TestEncodeExpositionScalarRoundTrip(t *testing.T) {
 	if err := encodeExposition(snapshot, 16<<20); err != nil {
 		t.Fatal(err)
 	}
-	if int64(cap(snapshot.textPayload)) != plan.textCapacity || int64(cap(snapshot.gzipPayload)) != plan.gzipCapacity {
-		t.Fatalf("retained capacities = %d/%d, planned %d/%d", cap(snapshot.textPayload), cap(snapshot.gzipPayload), plan.textCapacity, plan.gzipCapacity)
+	if int64(cap(snapshot.textPayload)) != plan.textCapacity || cap(snapshot.gzipPayload) != len(snapshot.gzipPayload) || int64(cap(snapshot.gzipPayload)) > plan.gzipCapacity {
+		t.Fatalf("retained capacities = %d/%d, planned text/gzip maxima %d/%d", cap(snapshot.textPayload), cap(snapshot.gzipPayload), plan.textCapacity, plan.gzipCapacity)
 	}
 	retained := snapshot.EstimatedBytes + int64(cap(snapshot.textPayload)) + int64(cap(snapshot.gzipPayload))
 	if retained > plan.requiredBytes {
@@ -102,6 +102,16 @@ func TestEncodeExpositionScalarRoundTrip(t *testing.T) {
 	}
 	if !bytes.Equal(uncompressed, snapshot.textPayload) {
 		t.Fatal("gzip payload does not decompress byte-for-byte to text")
+	}
+}
+
+func TestEncodeExpositionRetainsExactGzipCapacity(t *testing.T) {
+	snapshot := directScalarExpositionSnapshot()
+	if err := encodeExposition(snapshot, 16<<20); err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.gzipPayload) == 0 || cap(snapshot.gzipPayload) != len(snapshot.gzipPayload) {
+		t.Fatalf("gzip len/cap = %d/%d, want a non-empty exact-cap retained payload", len(snapshot.gzipPayload), cap(snapshot.gzipPayload))
 	}
 }
 
@@ -596,6 +606,9 @@ func TestEncodeExpositionBudgetBoundaryUsesBackingCapacity(t *testing.T) {
 	if int64(cap(snapshot.textPayload)) != plan.textCapacity || int64(cap(snapshot.gzipPayload)) != plan.gzipCapacity {
 		t.Fatalf("retained capacities = %d/%d, planned = %d/%d", cap(snapshot.textPayload), cap(snapshot.gzipPayload), plan.textCapacity, plan.gzipCapacity)
 	}
+	if cap(snapshot.gzipPayload) == len(snapshot.gzipPayload) {
+		t.Fatalf("exact-budget encode unexpectedly compacted gzip len/cap %d/%d", len(snapshot.gzipPayload), cap(snapshot.gzipPayload))
+	}
 	t.Logf("exact budget=%d retained=%d text=%d/%d gzip=%d/%d dto_working=%d", plan.requiredBytes, retained,
 		len(snapshot.textPayload), cap(snapshot.textPayload), len(snapshot.gzipPayload), cap(snapshot.gzipPayload), plan.dtoWorkingBytes)
 	if err := encodeExposition(snapshot, plan.requiredBytes-1); !errors.Is(err, ErrSnapshotLimit) {
@@ -690,8 +703,8 @@ func replaceLargeExpositionPayloads(t *testing.T) (*snapshot, weak.Pointer[byte]
 	if err := encodeExposition(snapshot, 16<<20); err != nil {
 		t.Fatal(err)
 	}
-	if cap(snapshot.textPayload) <= 1<<20 || cap(snapshot.gzipPayload) <= 1<<20 {
-		t.Fatalf("payload capacities = %d/%d, want both larger than 1 MiB", cap(snapshot.textPayload), cap(snapshot.gzipPayload))
+	if cap(snapshot.textPayload) <= 1<<20 || cap(snapshot.gzipPayload) != len(snapshot.gzipPayload) {
+		t.Fatalf("payload capacities = %d/%d, want large identity and exact gzip", cap(snapshot.textPayload), cap(snapshot.gzipPayload))
 	}
 	oldText := weak.Make(unsafe.SliceData(snapshot.textPayload))
 	oldGzip := weak.Make(unsafe.SliceData(snapshot.gzipPayload))
@@ -923,9 +936,10 @@ func TestEncodeExpositionReusesWorkspaceAcrossMixedFamilies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if plan.dtoWorkspace.metricCapacity != 2 || plan.dtoWorkspace.labelPairCapacity != 4 ||
+	if plan.dtoWorkspace.metricCapacity != 2 || plan.dtoWorkspace.labelPairCapacity != 3 ||
+		plan.dtoWorkspace.labelPointerCapacity != 4 ||
 		plan.dtoWorkspace.counterCapacity != 2 || plan.dtoWorkspace.gaugeCapacity != 1 {
-		t.Fatalf("workspace plan = %#v, want metrics=2 labels=4 counters=2 gauges=1", plan.dtoWorkspace)
+		t.Fatalf("workspace plan = %#v, want metrics=2 label_pairs=3 label_pointers=4 counters=2 gauges=1", plan.dtoWorkspace)
 	}
 	workspace := newFamilyDTOWorkspace(plan.dtoWorkspace)
 	checker := &mixedFamilyCheckingEncoder{t: t, wantTypes: []dto.MetricType{
@@ -967,6 +981,56 @@ func TestEncodeExpositionReusesWorkspaceAcrossMixedFamilies(t *testing.T) {
 		t.Fatalf("histogram leaked workspace state: %#v", histogram)
 	}
 	assertScalarFamily(t, families["app_reuse_d_gauge"], dto.MetricType_GAUGE, 9, map[string]string{"common": "shared"})
+}
+
+func TestFamilyDTOWorkspaceSharesCommonLabelPairsAcrossSamples(t *testing.T) {
+	snapshot := mixedFamilyExpositionSnapshot(t)
+	plan, err := planExposition(snapshot, 16<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := plan.dtoWorkspace.labelPairCapacity, 3; got != want {
+		t.Fatalf("label pair struct capacity = %d, want %d with one shared common pair", got, want)
+	}
+	workspace := newFamilyDTOWorkspace(plan.dtoWorkspace)
+	family, err := snapshotFamilyDTO(&workspace, snapshot, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(family.Metric) != 2 || len(family.Metric[0].Label) != 2 || len(family.Metric[1].Label) != 2 {
+		t.Fatalf("unexpected family label topology: %#v", family.Metric)
+	}
+	if family.Metric[0].Label[0] != family.Metric[1].Label[0] {
+		t.Fatal("common label pair was duplicated across samples")
+	}
+}
+
+func TestExpositionWorkspaceChunksLargeMetricFamilyWithoutRepeatingMetadata(t *testing.T) {
+	collector := newTask5LabeledCounterCollector(10_001)
+	snapshot, err := buildTask5LabeledCounterSnapshot(collector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := planExposition(snapshot, 128<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := plan.dtoWorkspace.metricCapacity, 10_000; got != want {
+		t.Fatalf("metric workspace capacity = %d, want bounded chunk %d", got, want)
+	}
+	if got, want := plan.dtoWorkspace.labelPairCapacity, 30_000; got != want {
+		t.Fatalf("label pair workspace capacity = %d, want bounded chunk %d", got, want)
+	}
+	if err := encodeExposition(snapshot, 128<<20); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(snapshot.textPayload), "# TYPE bench_snapshot_requests_total counter\n"); got != 1 {
+		t.Fatalf("TYPE metadata lines = %d, want 1", got)
+	}
+	families := parseExposition(t, snapshot.textPayload)
+	if got := len(families["bench_snapshot_requests_total"].Metric); got != 10_001 {
+		t.Fatalf("parsed samples = %d, want 10001", got)
+	}
 }
 
 func TestEncodeExpositionClearsWorkspaceAfterEncoderError(t *testing.T) {
