@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"reflect"
@@ -794,6 +795,340 @@ func BenchmarkEncodeExposition100000Series(b *testing.B) {
 		}
 	}
 	benchmarkExpositionSnapshotSink = snapshot
+}
+
+func TestEncodeExposition100000FamiliesAllocationBudget(t *testing.T) {
+	const maxBytes = int64(128 << 20)
+	snapshot := syntheticManyFamilySnapshot(t, 100_000)
+	plan, err := planExposition(snapshot, maxBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.requiredBytes > maxBytes {
+		t.Fatalf("planned construction peak = %d, max = %d", plan.requiredBytes, maxBytes)
+	}
+
+	allocs := float64(-1)
+	if !raceInstrumentedBuild() {
+		allocs = testing.AllocsPerRun(1, func() {
+			if err := encodeExposition(snapshot, maxBytes); err != nil {
+				panic(err)
+			}
+		})
+		if allocs > 1_000 {
+			t.Fatalf("100K one-sample families allocated %.0f objects, want at most 1000 with reusable DTO workspace", allocs)
+		}
+	}
+
+	snapshot.textPayload = nil
+	snapshot.gzipPayload = nil
+	previousGCPercent := debug.SetGCPercent(100)
+	defer debug.SetGCPercent(previousGCPercent)
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	if err := encodeExposition(snapshot, maxBytes); err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&after)
+	totalAllocated := after.TotalAlloc - before.TotalAlloc
+	gcCycles := after.NumGC - before.NumGC
+	retained := snapshot.EstimatedBytes + int64(cap(snapshot.textPayload)) + int64(cap(snapshot.gzipPayload))
+	if retained > maxBytes || plan.requiredBytes > maxBytes {
+		t.Fatalf("100K families retained/peak = %d/%d, max = %d", retained, plan.requiredBytes, maxBytes)
+	}
+	if totalAllocated > uint64(maxBytes) {
+		t.Fatalf("100K families TotalAlloc = %d, max evidence threshold = %d", totalAllocated, maxBytes)
+	}
+	if !raceInstrumentedBuild() && gcCycles > 1 {
+		t.Fatalf("100K families triggered %d GC cycles during encoding, want at most 1", gcCycles)
+	}
+	t.Logf("100K families: canonical=%d text=%d/%d gzip=%d/%d retained=%d planned_peak=%d dto_working=%d allocations=%.0f TotalAlloc=%d GC=%d",
+		snapshot.EstimatedBytes, len(snapshot.textPayload), cap(snapshot.textPayload), len(snapshot.gzipPayload), cap(snapshot.gzipPayload), retained,
+		plan.requiredBytes, plan.dtoWorkingBytes, allocs, totalAllocated, gcCycles)
+
+	first := syntheticManyFamilySnapshot(t, 100)
+	second := syntheticManyFamilySnapshot(t, 100)
+	if err := encodeExposition(first, maxBytes); err != nil {
+		t.Fatal(err)
+	}
+	if err := encodeExposition(second, maxBytes); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(first.textPayload, second.textPayload) || !bytes.Equal(first.gzipPayload, second.gzipPayload) {
+		t.Fatal("equivalent many-family snapshots encoded non-deterministically")
+	}
+	if families := parseExposition(t, first.textPayload); len(families) != 100 {
+		t.Fatalf("parsed %d families, want 100", len(families))
+	}
+	runtime.KeepAlive(snapshot)
+}
+
+func raceInstrumentedBuild() bool {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return false
+	}
+	for _, setting := range info.Settings {
+		if setting.Key == "-race" {
+			return setting.Value == "true"
+		}
+	}
+	return false
+}
+
+func syntheticManyFamilySnapshot(t testing.TB, families int) *snapshot {
+	t.Helper()
+	result := &snapshot{
+		Families:       make([]snapshotFamily, families),
+		Samples:        make([]snapshotSample, families),
+		EstimatedBytes: snapshotBaseEstimate,
+	}
+	for index := range families {
+		name := fmt.Sprintf("family_%06d", index)
+		result.Families[index] = snapshotFamily{
+			Name:        name,
+			MetricType:  Gauge,
+			SampleStart: uint32(index),
+			SampleCount: 1,
+		}
+		result.Samples[index].Value = float64(index)
+		familyBytes, ok := addEstimate(snapshotFamilyEstimate+snapshotSampleEstimate, int64(len(name)))
+		if !ok {
+			t.Fatal(ErrSnapshotLimit)
+		}
+		result.EstimatedBytes, ok = addEstimate(result.EstimatedBytes, familyBytes)
+		if !ok {
+			t.Fatal(ErrSnapshotLimit)
+		}
+	}
+	return result
+}
+
+func BenchmarkEncodeExposition100000Families(b *testing.B) {
+	snapshot := syntheticManyFamilySnapshot(b, 100_000)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if err := encodeExposition(snapshot, 128<<20); err != nil {
+			b.Fatal(err)
+		}
+	}
+	benchmarkExpositionSnapshotSink = snapshot
+}
+
+func TestEncodeExpositionReusesWorkspaceAcrossMixedFamilies(t *testing.T) {
+	snapshot := mixedFamilyExpositionSnapshot(t)
+	plan, err := planExposition(snapshot, 16<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.dtoWorkspace.metricCapacity != 2 || plan.dtoWorkspace.labelPairCapacity != 4 ||
+		plan.dtoWorkspace.counterCapacity != 2 || plan.dtoWorkspace.gaugeCapacity != 1 {
+		t.Fatalf("workspace plan = %#v, want metrics=2 labels=4 counters=2 gauges=1", plan.dtoWorkspace)
+	}
+	workspace := newFamilyDTOWorkspace(plan.dtoWorkspace)
+	checker := &mixedFamilyCheckingEncoder{t: t, wantTypes: []dto.MetricType{
+		dto.MetricType_COUNTER,
+		dto.MetricType_GAUGE,
+		dto.MetricType_HISTOGRAM,
+		dto.MetricType_GAUGE,
+	}}
+	for familyIndex := range snapshot.Families {
+		if err := encodeSnapshotFamily(checker, &workspace, snapshot, familyIndex); err != nil {
+			t.Fatal(err)
+		}
+		assertFamilyDTOWorkspaceCleared(t, &workspace)
+	}
+	if checker.calls != len(snapshot.Families) {
+		t.Fatalf("checked %d families, want %d", checker.calls, len(snapshot.Families))
+	}
+
+	if err := encodeExposition(snapshot, 16<<20); err != nil {
+		t.Fatal(err)
+	}
+	families := parseExposition(t, snapshot.textPayload)
+	counter := families["app_reuse_a_counter"]
+	if counter == nil || counter.GetType() != dto.MetricType_COUNTER || len(counter.Metric) != 2 {
+		t.Fatalf("counter family = %#v", counter)
+	}
+	if counter.Metric[0].GetCounter().GetValue() != 1 || counter.Metric[1].GetCounter().GetValue() != 2 ||
+		!reflect.DeepEqual(labelMap(counter.Metric[0]), map[string]string{"common": "shared", "id": "a"}) ||
+		!reflect.DeepEqual(labelMap(counter.Metric[1]), map[string]string{"common": "shared", "id": "b"}) {
+		t.Fatalf("counter metrics leaked workspace state: %#v", counter.Metric)
+	}
+	assertScalarFamily(t, families["app_reuse_b_gauge"], dto.MetricType_GAUGE, -3.5, map[string]string{
+		"common": "shared",
+		"room":   "lab",
+	})
+	histogram := families["app_reuse_c_histogram"].Metric[0]
+	if histogram.GetHistogram().GetSampleCount() != 2 || histogram.GetHistogram().GetSampleSum() != 3 ||
+		!reflect.DeepEqual(labelMap(histogram), map[string]string{"common": "shared", "kind": "latency"}) {
+		t.Fatalf("histogram leaked workspace state: %#v", histogram)
+	}
+	assertScalarFamily(t, families["app_reuse_d_gauge"], dto.MetricType_GAUGE, 9, map[string]string{"common": "shared"})
+}
+
+func TestEncodeExpositionClearsWorkspaceAfterEncoderError(t *testing.T) {
+	snapshot := mixedFamilyExpositionSnapshot(t)
+	wantErr := errors.New("capture workspace then fail")
+	capturing := &workspaceCapturingErrorEncoder{err: wantErr}
+	ops := defaultExpositionOps
+	ops.newEncoder = func(io.Writer) (expositionEncoder, error) { return capturing, nil }
+	if err := encodeExpositionWithOps(snapshot, 16<<20, ops); !errors.Is(err, wantErr) {
+		t.Fatalf("encode error = %v, want %v", err, wantErr)
+	}
+	if capturing.family == nil || capturing.metric == nil || capturing.label == nil || capturing.counter == nil {
+		t.Fatal("capturing encoder did not observe the first DTO family")
+	}
+	if capturing.family.Name != nil || capturing.family.Help != nil || capturing.family.Type != nil ||
+		capturing.family.Unit != nil || capturing.family.Metric != nil {
+		t.Fatalf("failed Encode retained MetricFamily pointers: %#v", capturing.family)
+	}
+	if len(capturing.metric.Label) != 0 || capturing.metric.Counter != nil || capturing.metric.Gauge != nil ||
+		capturing.metric.Histogram != nil || capturing.metric.Summary != nil || capturing.metric.Untyped != nil ||
+		capturing.metric.TimestampMs != nil {
+		t.Fatalf("failed Encode retained Metric pointers: %#v", capturing.metric)
+	}
+	if capturing.label.Name != nil || capturing.label.Value != nil {
+		t.Fatalf("failed Encode retained LabelPair pointers: %#v", capturing.label)
+	}
+	if capturing.counter.Value != nil {
+		t.Fatalf("failed Encode retained scalar value pointer: %#v", capturing.counter)
+	}
+}
+
+func mixedFamilyExpositionSnapshot(t *testing.T) *snapshot {
+	t.Helper()
+	builder, err := newSnapshotBuilder(snapshotBuildConfig{
+		capturedAt:   time.Unix(1_700_000_000, 0),
+		namespace:    "app",
+		subsystem:    "reuse",
+		commonLabels: []snapshotLabel{{Name: "common", Value: "shared"}},
+		maxBytes:     16 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := builder.AppendScalar("a_counter", Counter, 2, []snapshotLabel{{Name: "id", Value: "b"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := builder.AppendScalar("a_counter", Counter, 1, []snapshotLabel{{Name: "id", Value: "a"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := builder.AppendScalar("b_gauge", Gauge, -3.5, []snapshotLabel{{Name: "room", Value: "lab"}}); err != nil {
+		t.Fatal(err)
+	}
+	count := uint64(2)
+	sum := float64(3)
+	bucketCount := uint64(1)
+	upperBound := float64(1)
+	if err := builder.AppendHistogram("c_histogram", &dto.Histogram{
+		SampleCount: &count,
+		SampleSum:   &sum,
+		Bucket: []*dto.Bucket{{
+			CumulativeCount: &bucketCount,
+			UpperBound:      &upperBound,
+		}},
+	}, []snapshotLabel{{Name: "kind", Value: "latency"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := builder.AppendScalar("d_gauge", Gauge, 9, nil); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := builder.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snapshot
+}
+
+type mixedFamilyCheckingEncoder struct {
+	t         *testing.T
+	wantTypes []dto.MetricType
+	calls     int
+}
+
+func (encoder *mixedFamilyCheckingEncoder) Encode(family *dto.MetricFamily) error {
+	encoder.t.Helper()
+	if encoder.calls >= len(encoder.wantTypes) {
+		encoder.t.Fatalf("unexpected family %q", family.GetName())
+	}
+	if family.GetType() != encoder.wantTypes[encoder.calls] {
+		encoder.t.Fatalf("family %q type = %s, want %s", family.GetName(), family.GetType(), encoder.wantTypes[encoder.calls])
+	}
+	for _, metric := range family.Metric {
+		if metric.TimestampMs != nil {
+			encoder.t.Fatalf("family %q retained timestamp", family.GetName())
+		}
+	}
+	encoder.calls++
+	return nil
+}
+
+func (*mixedFamilyCheckingEncoder) Close() error { return nil }
+
+type workspaceCapturingErrorEncoder struct {
+	err     error
+	family  *dto.MetricFamily
+	metric  *dto.Metric
+	label   *dto.LabelPair
+	counter *dto.Counter
+}
+
+func (encoder *workspaceCapturingErrorEncoder) Encode(family *dto.MetricFamily) error {
+	encoder.family = family
+	encoder.metric = family.Metric[0]
+	encoder.label = family.Metric[0].Label[0]
+	encoder.counter = family.Metric[0].Counter
+	return encoder.err
+}
+
+func (*workspaceCapturingErrorEncoder) Close() error { return nil }
+
+func assertFamilyDTOWorkspaceCleared(t *testing.T, workspace *familyDTOWorkspace) {
+	t.Helper()
+	if workspace.family.Name != nil || workspace.family.Help != nil || workspace.family.Type != nil ||
+		workspace.family.Unit != nil || workspace.family.Metric != nil || workspace.metricType != 0 ||
+		len(workspace.metrics) != 0 || len(workspace.metricPointers) != 0 || len(workspace.labelPairs) != 0 ||
+		len(workspace.labelPointers) != 0 || len(workspace.counters) != 0 || len(workspace.gauges) != 0 {
+		t.Fatalf("workspace live fields were not cleared: %#v", workspace)
+	}
+	for index := range workspace.metrics[:cap(workspace.metrics)] {
+		metric := &workspace.metrics[:cap(workspace.metrics)][index]
+		if len(metric.Label) != 0 || metric.Gauge != nil || metric.Counter != nil || metric.Summary != nil ||
+			metric.Untyped != nil || metric.Histogram != nil || metric.TimestampMs != nil {
+			t.Fatalf("metric backing %d retained pointers: %#v", index, metric)
+		}
+	}
+	for index, metric := range workspace.metricPointers[:cap(workspace.metricPointers)] {
+		if metric != nil {
+			t.Fatalf("metric pointer backing %d retained %p", index, metric)
+		}
+	}
+	for index := range workspace.labelPairs[:cap(workspace.labelPairs)] {
+		label := &workspace.labelPairs[:cap(workspace.labelPairs)][index]
+		if label.Name != nil || label.Value != nil {
+			t.Fatalf("label backing %d retained pointers: %#v", index, label)
+		}
+	}
+	for index, label := range workspace.labelPointers[:cap(workspace.labelPointers)] {
+		if label != nil {
+			t.Fatalf("label pointer backing %d retained %p", index, label)
+		}
+	}
+	for index := range workspace.counters[:cap(workspace.counters)] {
+		counter := &workspace.counters[:cap(workspace.counters)][index]
+		if counter.Value != nil {
+			t.Fatalf("counter backing %d retained value pointer", index)
+		}
+	}
+	for index := range workspace.gauges[:cap(workspace.gauges)] {
+		gauge := &workspace.gauges[:cap(workspace.gauges)][index]
+		if gauge.Value != nil {
+			t.Fatalf("gauge backing %d retained value pointer", index)
+		}
+	}
 }
 
 func TestGzipPayloadCapacityBoundsDefaultWriter(t *testing.T) {

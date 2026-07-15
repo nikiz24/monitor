@@ -70,6 +70,26 @@ type expositionPlan struct {
 	gzipCapacity    int64
 	dtoWorkingBytes int64
 	requiredBytes   int64
+	dtoWorkspace    familyDTOWorkspacePlan
+}
+
+type familyDTOWorkspacePlan struct {
+	metricCapacity    int
+	labelPairCapacity int
+	counterCapacity   int
+	gaugeCapacity     int
+	workingBytes      int64
+}
+
+type familyDTOWorkspace struct {
+	family         dto.MetricFamily
+	metricType     dto.MetricType
+	metrics        []dto.Metric
+	metricPointers []*dto.Metric
+	labelPairs     []dto.LabelPair
+	labelPointers  []*dto.LabelPair
+	counters       []dto.Counter
+	gauges         []dto.Gauge
 }
 
 // fixedPayloadBuffer never grows. Its capacity is charged before allocation,
@@ -136,8 +156,9 @@ func encodeExpositionWithOps(snapshot *snapshot, maxBytes int64, ops expositionO
 	if encoder == nil {
 		return fmt.Errorf("create Prometheus text encoder: nil encoder")
 	}
+	workspace := newFamilyDTOWorkspace(plan.dtoWorkspace)
 	for familyIndex := range snapshot.Families {
-		if err := encodeSnapshotFamily(encoder, snapshot, familyIndex); err != nil {
+		if err := encodeSnapshotFamily(encoder, &workspace, snapshot, familyIndex); err != nil {
 			_ = encoder.Close()
 			return err
 		}
@@ -177,13 +198,17 @@ func encodeExpositionWithOps(snapshot *snapshot, maxBytes int64, ops expositionO
 	return nil
 }
 
-func encodeSnapshotFamily(encoder expositionEncoder, snapshot *snapshot, familyIndex int) error {
-	family, err := snapshotFamilyDTO(snapshot, familyIndex)
+func encodeSnapshotFamily(encoder expositionEncoder, workspace *familyDTOWorkspace, snapshot *snapshot, familyIndex int) error {
+	family, err := snapshotFamilyDTO(workspace, snapshot, familyIndex)
 	if err != nil {
+		workspace.clear()
 		return err
 	}
-	if err := encoder.Encode(family); err != nil {
-		return fmt.Errorf("encode Prometheus family %q: %w", family.GetName(), err)
+	encodeErr := encoder.Encode(family)
+	familyName := family.GetName()
+	workspace.clear()
+	if encodeErr != nil {
+		return fmt.Errorf("encode Prometheus family %q: %w", familyName, encodeErr)
 	}
 	return nil
 }
@@ -192,10 +217,11 @@ func planExposition(snapshot *snapshot, maxBytes int64) (expositionPlan, error) 
 	if maxBytes <= 0 || snapshot.EstimatedBytes < 0 || snapshot.EstimatedBytes > maxBytes {
 		return expositionPlan{}, ErrSnapshotLimit
 	}
-	textCapacity, dtoWorkingBytes, err := validateAndEstimateExposition(snapshot)
+	textCapacity, dtoWorkspace, err := validateAndEstimateExposition(snapshot)
 	if err != nil {
 		return expositionPlan{}, err
 	}
+	dtoWorkingBytes := dtoWorkspace.workingBytes
 	gzipCapacity, ok := gzipPayloadCapacity(textCapacity)
 	if !ok {
 		return expositionPlan{}, ErrSnapshotLimit
@@ -233,43 +259,44 @@ func planExposition(snapshot *snapshot, maxBytes int64) (expositionPlan, error) 
 		gzipCapacity:    gzipCapacity,
 		dtoWorkingBytes: dtoWorkingBytes,
 		requiredBytes:   required,
+		dtoWorkspace:    dtoWorkspace,
 	}, nil
 }
 
-func validateAndEstimateExposition(snapshot *snapshot) (textCapacity, maxDTOBytes int64, err error) {
+func validateAndEstimateExposition(snapshot *snapshot) (textCapacity int64, dtoWorkspace familyDTOWorkspacePlan, err error) {
 	commonBody, commonPairs, err := validateExpositionLabels(snapshot.CommonLabels, true)
 	if err != nil {
-		return 0, 0, err
+		return 0, dtoWorkspace, err
 	}
 	expectedSampleStart := uint64(0)
 	previousFamilyName := ""
 	for familyIndex := range snapshot.Families {
 		family := snapshot.Families[familyIndex]
 		if !validPrometheusName(family.Name, true) {
-			return 0, 0, fmt.Errorf("%w: snapshot family %d name %q", ErrInvalidMetricName, familyIndex, family.Name)
+			return 0, dtoWorkspace, fmt.Errorf("%w: snapshot family %d name %q", ErrInvalidMetricName, familyIndex, family.Name)
 		}
 		if familyIndex > 0 && family.Name <= previousFamilyName {
-			return 0, 0, fmt.Errorf("malformed snapshot: family %q is not in strict name order", family.Name)
+			return 0, dtoWorkspace, fmt.Errorf("malformed snapshot: family %q is not in strict name order", family.Name)
 		}
 		previousFamilyName = family.Name
 		if _, err := dtoType(family.MetricType); err != nil {
-			return 0, 0, err
+			return 0, dtoWorkspace, err
 		}
 		start := uint64(family.SampleStart)
 		count := uint64(family.SampleCount)
 		end := start + count
 		if count == 0 || start != expectedSampleStart || end < start || end > uint64(len(snapshot.Samples)) {
-			return 0, 0, fmt.Errorf("malformed snapshot: family %q sample range [%d,%d) for %d samples", family.Name, start, end, len(snapshot.Samples))
+			return 0, dtoWorkspace, fmt.Errorf("malformed snapshot: family %q sample range [%d,%d) for %d samples", family.Name, start, end, len(snapshot.Samples))
 		}
 		expectedSampleStart = end
 
 		familyText, ok := addEstimate(int64(len("# TYPE ")), int64(len(family.Name)))
 		if !ok {
-			return 0, 0, ErrSnapshotLimit
+			return 0, dtoWorkspace, ErrSnapshotLimit
 		}
 		familyText, ok = addEstimate(familyText, int64(len(" histogram\n")))
 		if !ok {
-			return 0, 0, ErrSnapshotLimit
+			return 0, dtoWorkspace, ErrSnapshotLimit
 		}
 		familyLabelPairs := int64(0)
 		var previousLabels []snapshotLabel
@@ -278,88 +305,100 @@ func validateAndEstimateExposition(snapshot *snapshot) (textCapacity, maxDTOByte
 			labelStart := uint64(sample.LabelStart)
 			labelEnd := labelStart + uint64(sample.LabelCount)
 			if labelEnd < labelStart || labelEnd > uint64(len(snapshot.Labels)) {
-				return 0, 0, fmt.Errorf("malformed snapshot: sample %d label range [%d,%d) for %d labels", sampleIndex, labelStart, labelEnd, len(snapshot.Labels))
+				return 0, dtoWorkspace, fmt.Errorf("malformed snapshot: sample %d label range [%d,%d) for %d labels", sampleIndex, labelStart, labelEnd, len(snapshot.Labels))
 			}
 			labels := snapshot.Labels[labelStart:labelEnd]
 			labelBody, labelPairs, err := validateExpositionLabels(labels, false)
 			if err != nil {
-				return 0, 0, fmt.Errorf("sample %d: %w", sampleIndex, err)
+				return 0, dtoWorkspace, fmt.Errorf("sample %d: %w", sampleIndex, err)
 			}
 			if err := validateCommonLabelConflicts(snapshot.CommonLabels, labels); err != nil {
-				return 0, 0, fmt.Errorf("sample %d: %w", sampleIndex, err)
+				return 0, dtoWorkspace, fmt.Errorf("sample %d: %w", sampleIndex, err)
 			}
 			if sampleIndex > start {
 				order := compareSnapshotLabels(previousLabels, labels)
 				if order == 0 {
-					return 0, 0, fmt.Errorf("%w: family %q sample %d", ErrDuplicateSeries, family.Name, sampleIndex)
+					return 0, dtoWorkspace, fmt.Errorf("%w: family %q sample %d", ErrDuplicateSeries, family.Name, sampleIndex)
 				}
 				if order > 0 {
-					return 0, 0, fmt.Errorf("malformed snapshot: family %q samples are not in label order", family.Name)
+					return 0, dtoWorkspace, fmt.Errorf("malformed snapshot: family %q samples are not in label order", family.Name)
 				}
 			}
 			previousLabels = labels
 
 			combinedBody, ok := addEstimate(commonBody, labelBody)
 			if !ok {
-				return 0, 0, ErrSnapshotLimit
+				return 0, dtoWorkspace, ErrSnapshotLimit
 			}
 			combinedPairs, ok := addEstimate(commonPairs, labelPairs)
 			if !ok {
-				return 0, 0, ErrSnapshotLimit
+				return 0, dtoWorkspace, ErrSnapshotLimit
 			}
 			familyLabelPairs, ok = addEstimate(familyLabelPairs, combinedPairs)
 			if !ok {
-				return 0, 0, ErrSnapshotLimit
+				return 0, dtoWorkspace, ErrSnapshotLimit
 			}
 			baseLabelSection := combinedBody
 			if combinedPairs > 0 {
 				baseLabelSection, ok = addEstimate(baseLabelSection, 1)
 				if !ok {
-					return 0, 0, ErrSnapshotLimit
+					return 0, dtoWorkspace, ErrSnapshotLimit
 				}
 			}
 			switch family.MetricType {
 			case Counter, Gauge:
 				if sample.Histogram != nil {
-					return 0, 0, fmt.Errorf("malformed snapshot: scalar family %q sample %d has histogram data", family.Name, sampleIndex)
+					return 0, dtoWorkspace, fmt.Errorf("malformed snapshot: scalar family %q sample %d has histogram data", family.Name, sampleIndex)
 				}
 				lineBytes, ok := scalarSampleTextCapacity(int64(len(family.Name)), baseLabelSection)
 				if !ok {
-					return 0, 0, ErrSnapshotLimit
+					return 0, dtoWorkspace, ErrSnapshotLimit
 				}
 				familyText, ok = addEstimate(familyText, lineBytes)
 				if !ok {
-					return 0, 0, ErrSnapshotLimit
+					return 0, dtoWorkspace, ErrSnapshotLimit
 				}
 			case Histogram:
 				bucketCount, _, err := validateAndEstimateSnapshotHistogram(sample.Histogram)
 				if err != nil {
-					return 0, 0, fmt.Errorf("family %q sample %d: %w", family.Name, sampleIndex, err)
+					return 0, dtoWorkspace, fmt.Errorf("family %q sample %d: %w", family.Name, sampleIndex, err)
 				}
 				histogramBytes, ok := histogramSampleTextCapacity(int64(len(family.Name)), baseLabelSection, combinedBody, int64(bucketCount))
 				if !ok {
-					return 0, 0, ErrSnapshotLimit
+					return 0, dtoWorkspace, ErrSnapshotLimit
 				}
 				familyText, ok = addEstimate(familyText, histogramBytes)
 				if !ok {
-					return 0, 0, ErrSnapshotLimit
+					return 0, dtoWorkspace, ErrSnapshotLimit
 				}
 			}
 		}
 		textCapacity, ok = addEstimate(textCapacity, familyText)
 		if !ok {
-			return 0, 0, ErrSnapshotLimit
+			return 0, dtoWorkspace, ErrSnapshotLimit
 		}
-		dtoBytes, ok := familyDTOWorkingEstimate(int64(family.SampleCount), familyLabelPairs, family.MetricType)
-		if !ok {
-			return 0, 0, ErrSnapshotLimit
+		if familyLabelPairs > int64(math.MaxInt) {
+			return 0, dtoWorkspace, ErrSnapshotLimit
 		}
-		maxDTOBytes = max(maxDTOBytes, dtoBytes)
+		sampleCount := int(family.SampleCount)
+		dtoWorkspace.metricCapacity = max(dtoWorkspace.metricCapacity, sampleCount)
+		dtoWorkspace.labelPairCapacity = max(dtoWorkspace.labelPairCapacity, int(familyLabelPairs))
+		switch family.MetricType {
+		case Counter:
+			dtoWorkspace.counterCapacity = max(dtoWorkspace.counterCapacity, sampleCount)
+		case Gauge:
+			dtoWorkspace.gaugeCapacity = max(dtoWorkspace.gaugeCapacity, sampleCount)
+		}
 	}
 	if expectedSampleStart != uint64(len(snapshot.Samples)) {
-		return 0, 0, fmt.Errorf("malformed snapshot: families cover %d of %d samples", expectedSampleStart, len(snapshot.Samples))
+		return 0, dtoWorkspace, fmt.Errorf("malformed snapshot: families cover %d of %d samples", expectedSampleStart, len(snapshot.Samples))
 	}
-	return textCapacity, maxDTOBytes, nil
+	workingBytes, ok := familyDTOWorkspaceBytes(dtoWorkspace)
+	if !ok {
+		return 0, dtoWorkspace, ErrSnapshotLimit
+	}
+	dtoWorkspace.workingBytes = workingBytes
+	return textCapacity, dtoWorkspace, nil
 }
 
 func validateExpositionLabels(labels []snapshotLabel, common bool) (bodyBytes, pairCount int64, err error) {
@@ -458,33 +497,61 @@ func histogramSampleTextCapacity(nameBytes, baseLabelSection, labelBody, finiteB
 	return addEstimate(total, countLine)
 }
 
-func familyDTOWorkingEstimate(sampleCount, labelPairCount int64, metricType MetricType) (int64, bool) {
-	bytes := familyDTOAllocationPadding + int64(unsafe.Sizeof(dto.MetricFamily{}))
-	perSample := int64(unsafe.Sizeof((*dto.Metric)(nil))) + int64(unsafe.Sizeof(dto.Metric{}))
-	switch metricType {
-	case Counter:
-		perSample += int64(unsafe.Sizeof(dto.Counter{})) + int64(unsafe.Sizeof(float64(0)))
-	case Gauge:
-		perSample += int64(unsafe.Sizeof(dto.Gauge{})) + int64(unsafe.Sizeof(float64(0)))
-	case Histogram:
-		// Histogram DTOs are immutable canonical storage and are not copied.
-	default:
-		return 0, false
+func familyDTOWorkspaceBytes(plan familyDTOWorkspacePlan) (int64, bool) {
+	bytes := familyDTOAllocationPadding + int64(unsafe.Sizeof(familyDTOWorkspace{}))
+	slabs := []struct {
+		capacity int
+		size     int64
+	}{
+		{capacity: plan.metricCapacity, size: int64(unsafe.Sizeof(dto.Metric{}))},
+		{capacity: plan.metricCapacity, size: int64(unsafe.Sizeof((*dto.Metric)(nil)))},
+		{capacity: plan.labelPairCapacity, size: int64(unsafe.Sizeof(dto.LabelPair{}))},
+		{capacity: plan.labelPairCapacity, size: int64(unsafe.Sizeof((*dto.LabelPair)(nil)))},
+		{capacity: plan.counterCapacity, size: int64(unsafe.Sizeof(dto.Counter{}))},
+		{capacity: plan.gaugeCapacity, size: int64(unsafe.Sizeof(dto.Gauge{}))},
 	}
-	sampleBytes, ok := multiplyEstimate(sampleCount, perSample)
-	if !ok {
-		return 0, false
+	for _, slab := range slabs {
+		if slab.capacity < 0 {
+			return 0, false
+		}
+		slabBytes, ok := multiplyEstimate(int64(slab.capacity), slab.size)
+		if !ok {
+			return 0, false
+		}
+		bytes, ok = addEstimate(bytes, slabBytes)
+		if !ok {
+			return 0, false
+		}
 	}
-	bytes, ok = addEstimate(bytes, sampleBytes)
-	if !ok {
-		return 0, false
+	return bytes, true
+}
+
+func newFamilyDTOWorkspace(plan familyDTOWorkspacePlan) familyDTOWorkspace {
+	return familyDTOWorkspace{
+		metrics:        make([]dto.Metric, 0, plan.metricCapacity),
+		metricPointers: make([]*dto.Metric, 0, plan.metricCapacity),
+		labelPairs:     make([]dto.LabelPair, 0, plan.labelPairCapacity),
+		labelPointers:  make([]*dto.LabelPair, 0, plan.labelPairCapacity),
+		counters:       make([]dto.Counter, 0, plan.counterCapacity),
+		gauges:         make([]dto.Gauge, 0, plan.gaugeCapacity),
 	}
-	perPair := int64(unsafe.Sizeof((*dto.LabelPair)(nil))) + int64(unsafe.Sizeof(dto.LabelPair{}))
-	pairBytes, ok := multiplyEstimate(labelPairCount, perPair)
-	if !ok {
-		return 0, false
-	}
-	return addEstimate(bytes, pairBytes)
+}
+
+func (workspace *familyDTOWorkspace) clear() {
+	clear(workspace.metricPointers)
+	clear(workspace.labelPointers)
+	clear(workspace.metrics)
+	clear(workspace.labelPairs)
+	clear(workspace.counters)
+	clear(workspace.gauges)
+	workspace.family = dto.MetricFamily{}
+	workspace.metricType = 0
+	workspace.metrics = workspace.metrics[:0]
+	workspace.metricPointers = workspace.metricPointers[:0]
+	workspace.labelPairs = workspace.labelPairs[:0]
+	workspace.labelPointers = workspace.labelPointers[:0]
+	workspace.counters = workspace.counters[:0]
+	workspace.gauges = workspace.gauges[:0]
 }
 
 // gzipPayloadCapacity follows Go's compress/flate block selection. A full
@@ -517,7 +584,16 @@ func gzipPayloadCapacity(textCapacity int64) (int64, bool) {
 	return addEstimate(capacity, gzipFramingAllowance)
 }
 
-func snapshotFamilyDTO(snapshot *snapshot, familyIndex int) (*dto.MetricFamily, error) {
+func snapshotFamilyDTO(workspace *familyDTOWorkspace, snapshot *snapshot, familyIndex int) (result *dto.MetricFamily, err error) {
+	if workspace == nil {
+		return nil, fmt.Errorf("convert Prometheus family: nil DTO workspace")
+	}
+	workspace.clear()
+	defer func() {
+		if err != nil {
+			workspace.clear()
+		}
+	}()
 	if snapshot == nil || familyIndex < 0 || familyIndex >= len(snapshot.Families) {
 		return nil, fmt.Errorf("malformed snapshot: family index %d out of range", familyIndex)
 	}
@@ -528,7 +604,7 @@ func snapshotFamilyDTO(snapshot *snapshot, familyIndex int) (*dto.MetricFamily, 
 	}
 	start := int(family.SampleStart)
 	count := int(family.SampleCount)
-	if start < 0 || count <= 0 || start > len(snapshot.Samples)-count {
+	if start < 0 || count <= 0 || start > len(snapshot.Samples)-count || count > cap(workspace.metrics) {
 		return nil, fmt.Errorf("malformed snapshot: family %q sample range", family.Name)
 	}
 	totalLabelPairs := 0
@@ -540,30 +616,39 @@ func snapshotFamilyDTO(snapshot *snapshot, familyIndex int) (*dto.MetricFamily, 
 		}
 		totalLabelPairs += len(snapshot.CommonLabels) + int(sample.LabelCount)
 	}
+	if totalLabelPairs > cap(workspace.labelPairs) {
+		return nil, ErrSnapshotLimit
+	}
 
-	metricFamily := &dto.MetricFamily{Name: &family.Name, Type: &metricType}
-	metrics := make([]dto.Metric, count)
-	metricPointers := make([]*dto.Metric, count)
-	pairs := make([]dto.LabelPair, totalLabelPairs)
-	pairPointers := make([]*dto.LabelPair, totalLabelPairs)
-	values := make([]float64, 0)
-	counters := make([]dto.Counter, 0)
-	gauges := make([]dto.Gauge, 0)
+	workspace.metricType = metricType
+	workspace.metrics = workspace.metrics[:count]
+	workspace.metricPointers = workspace.metricPointers[:count]
+	workspace.labelPairs = workspace.labelPairs[:totalLabelPairs]
+	workspace.labelPointers = workspace.labelPointers[:totalLabelPairs]
 	switch family.MetricType {
 	case Counter:
-		values = make([]float64, count)
-		counters = make([]dto.Counter, count)
+		if count > cap(workspace.counters) {
+			return nil, ErrSnapshotLimit
+		}
+		workspace.counters = workspace.counters[:count]
 	case Gauge:
-		values = make([]float64, count)
-		gauges = make([]dto.Gauge, count)
+		if count > cap(workspace.gauges) {
+			return nil, ErrSnapshotLimit
+		}
+		workspace.gauges = workspace.gauges[:count]
 	case Histogram:
 	default:
 		return nil, fmt.Errorf("unsupported metric type %d", family.MetricType)
 	}
+	workspace.family = dto.MetricFamily{
+		Name:   &family.Name,
+		Type:   &workspace.metricType,
+		Metric: workspace.metricPointers,
+	}
 
 	pairOffset := 0
 	for relativeIndex := 0; relativeIndex < count; relativeIndex++ {
-		sample := snapshot.Samples[start+relativeIndex]
+		sample := &snapshot.Samples[start+relativeIndex]
 		labelStart := int(sample.LabelStart)
 		labelCount := int(sample.LabelCount)
 		if labelStart < 0 || labelCount < 0 || labelStart > len(snapshot.Labels)-labelCount {
@@ -582,30 +667,27 @@ func snapshotFamilyDTO(snapshot *snapshot, familyIndex int) (*dto.MetricFamily, 
 				label = &sampleLabels[sampleLabelIndex]
 				sampleLabelIndex++
 			}
-			pairs[pairOffset] = dto.LabelPair{Name: &label.Name, Value: &label.Value}
-			pairPointers[pairOffset] = &pairs[pairOffset]
+			workspace.labelPairs[pairOffset] = dto.LabelPair{Name: &label.Name, Value: &label.Value}
+			workspace.labelPointers[pairOffset] = &workspace.labelPairs[pairOffset]
 			pairOffset++
 		}
-		metrics[relativeIndex].Label = pairPointers[metricLabelStart:pairOffset:pairOffset]
+		workspace.metrics[relativeIndex].Label = workspace.labelPointers[metricLabelStart:pairOffset:pairOffset]
 		switch family.MetricType {
 		case Counter:
-			values[relativeIndex] = sample.Value
-			counters[relativeIndex].Value = &values[relativeIndex]
-			metrics[relativeIndex].Counter = &counters[relativeIndex]
+			workspace.counters[relativeIndex].Value = &sample.Value
+			workspace.metrics[relativeIndex].Counter = &workspace.counters[relativeIndex]
 		case Gauge:
-			values[relativeIndex] = sample.Value
-			gauges[relativeIndex].Value = &values[relativeIndex]
-			metrics[relativeIndex].Gauge = &gauges[relativeIndex]
+			workspace.gauges[relativeIndex].Value = &sample.Value
+			workspace.metrics[relativeIndex].Gauge = &workspace.gauges[relativeIndex]
 		case Histogram:
 			if sample.Histogram == nil {
 				return nil, fmt.Errorf("malformed snapshot: histogram family %q sample %d is nil", family.Name, start+relativeIndex)
 			}
-			metrics[relativeIndex].Histogram = sample.Histogram
+			workspace.metrics[relativeIndex].Histogram = sample.Histogram
 		}
-		metricPointers[relativeIndex] = &metrics[relativeIndex]
+		workspace.metricPointers[relativeIndex] = &workspace.metrics[relativeIndex]
 	}
-	metricFamily.Metric = metricPointers
-	return metricFamily, nil
+	return &workspace.family, nil
 }
 
 func dtoType(metricType MetricType) (dto.MetricType, error) {
