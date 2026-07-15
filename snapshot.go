@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -300,11 +301,15 @@ func newSnapshotBuilder(config snapshotBuildConfig) (*snapshotBuilder, error) {
 	if overLimit {
 		return nil, ErrSnapshotLimit
 	}
-	commonSliceBytes, ok := multiplyEstimate(int64(len(config.commonLabels)), int64(unsafe.Sizeof(snapshotLabel{})))
+	commonSliceBytes, ok := plannedAllocationBytes(len(config.commonLabels), int64(unsafe.Sizeof(snapshotLabel{})))
 	if !ok {
 		return nil, ErrSnapshotLimit
 	}
-	commonIndexBytes, ok := multiplyEstimate(int64(len(config.commonLabels)), 2*snapshotFamilyIndexCapacityEstimate)
+	commonIndexBytes, ok := plannedAllocationBytes(len(config.commonLabels), snapshotFamilyIndexCapacityEstimate)
+	if !ok {
+		return nil, ErrSnapshotLimit
+	}
+	commonIndexBytes, ok = multiplyEstimate(commonIndexBytes, 2)
 	if !ok {
 		return nil, ErrSnapshotLimit
 	}
@@ -562,14 +567,14 @@ func (b *snapshotBuilder) newCollisionBackingBytes(plan collisionCapacityPlan) (
 	}
 	bytes := int64(0)
 	if plan.indexCapacity != b.collisionIndexCapacity {
-		added, ok := multiplyEstimate(int64(plan.indexCapacity), snapshotSeriesIndexCapacityEstimate)
+		added, ok := plannedAllocationBytes(plan.indexCapacity, snapshotSeriesIndexCapacityEstimate)
 		if !ok {
 			return 0, ErrSnapshotLimit
 		}
 		bytes = added
 	}
 	if plan.bucketCapacity != cap(b.collisionSeries[plan.hash]) {
-		added, ok := multiplyEstimate(int64(plan.bucketCapacity), snapshotCollisionRefCapacityEstimate)
+		added, ok := plannedAllocationBytes(plan.bucketCapacity, snapshotCollisionRefCapacityEstimate)
 		if !ok {
 			return 0, ErrSnapshotLimit
 		}
@@ -618,7 +623,7 @@ func (b *snapshotBuilder) newCapacityBackingBytes(plan snapshotCapacityPlan) (in
 		if !item.changed {
 			continue
 		}
-		added, ok := multiplyEstimate(int64(item.count), item.size)
+		added, ok := plannedAllocationBytes(item.count, item.size)
 		if !ok {
 			return 0, ErrSnapshotLimit
 		}
@@ -781,7 +786,7 @@ func (b *snapshotBuilder) appendScalarPairs(name string, metricType MetricType, 
 		prepared = inlineLabels[:labelCount]
 	} else {
 		var ok bool
-		scratchBytes, ok = multiplyEstimate(int64(labelCount), int64(unsafe.Sizeof(snapshotLabel{})))
+		scratchBytes, ok = plannedAllocationBytes(labelCount, int64(unsafe.Sizeof(snapshotLabel{})))
 		if !ok || b.checkConstructionPeak(charge, scratchBytes) != nil {
 			return ErrSnapshotLimit
 		}
@@ -880,7 +885,7 @@ func (b *snapshotBuilder) appendWithDTO(name string, metricType MetricType, valu
 		prepared = inlineLabels[:len(labels)]
 	} else {
 		var ok bool
-		scratchBytes, ok = multiplyEstimate(int64(len(labels)), int64(unsafe.Sizeof(snapshotLabel{})))
+		scratchBytes, ok = plannedAllocationBytes(len(labels), int64(unsafe.Sizeof(snapshotLabel{})))
 		if !ok || b.checkConstructionPeak(charge, scratchBytes) != nil {
 			return ErrSnapshotLimit
 		}
@@ -937,6 +942,9 @@ func (b *snapshotBuilder) prepareFamily(name string, metricType MetricType) (pre
 	}
 	qualifiedNameBytes, ok = addEstimate(qualifiedNameBytes, 2)
 	if !ok || qualifiedNameBytes > int64(math.MaxInt) {
+		return preparedFamily{}, ErrSnapshotLimit
+	}
+	if _, ok := plannedAllocationBytes(int(qualifiedNameBytes), 1); !ok {
 		return preparedFamily{}, ErrSnapshotLimit
 	}
 	familyLogicalBytes, ok := addEstimate(snapshotFamilyEstimate, qualifiedNameBytes)
@@ -1089,6 +1097,9 @@ func (b *snapshotBuilder) Finish() (*snapshot, error) {
 			return nil, ErrSnapshotLimit
 		}
 	}
+	if _, ok := plannedAllocationBytes(int(labelDataBytes), 1); !ok {
+		return nil, ErrSnapshotLimit
+	}
 	sortKeyBytes := int64(0)
 	for _, sample := range b.samples {
 		sampleKeyBytes, ok := snapshotLabelTupleKeySize(b.sampleLabels(sample))
@@ -1099,6 +1110,9 @@ func (b *snapshotBuilder) Finish() (*snapshot, error) {
 		if !ok || sortKeyBytes > int64(math.MaxInt) || sortKeyBytes > int64(math.MaxUint32) {
 			return nil, ErrSnapshotLimit
 		}
+	}
+	if _, ok := plannedAllocationBytes(int(sortKeyBytes), 1); !ok {
+		return nil, ErrSnapshotLimit
 	}
 	newBackingBytes := int64(0)
 	if labelDataBytes > 0 {
@@ -1118,7 +1132,7 @@ func (b *snapshotBuilder) Finish() (*snapshot, error) {
 			return nil, ErrSnapshotLimit
 		}
 	}
-	resultFamilyBytes, ok := multiplyEstimate(int64(len(b.families)), int64(unsafe.Sizeof(snapshotFamily{})))
+	resultFamilyBytes, ok := plannedAllocationBytes(len(b.families), int64(unsafe.Sizeof(snapshotFamily{})))
 	if !ok {
 		return nil, ErrSnapshotLimit
 	}
@@ -1312,11 +1326,14 @@ func validateAndEstimateSnapshotHistogram(histogram *dto.Histogram) (int, int64,
 }
 
 func estimateSnapshotHistogramBytes(bucketCount int64) (int64, bool) {
+	if bucketCount < 0 || bucketCount > int64(math.MaxInt) {
+		return 0, false
+	}
 	perBucket, ok := addEstimate(snapshotHistogramBucketEstimate, snapshotHistogramBucketPointerEstimate)
 	if !ok {
 		return 0, false
 	}
-	bucketBytes, ok := multiplyEstimate(bucketCount, perBucket)
+	bucketBytes, ok := plannedAllocationBytes(int(bucketCount), perBucket)
 	if !ok {
 		return 0, false
 	}
@@ -1639,4 +1656,32 @@ func multiplyEstimate(value, multiplier int64) (int64, bool) {
 		return 0, false
 	}
 	return value * multiplier, true
+}
+
+func runtimeAllocationLimitBytes() uint64 {
+	if strconv.IntSize == 32 {
+		if runtime.GOARCH == "mips" || runtime.GOARCH == "mipsle" {
+			return (uint64(1) << 31) - 1
+		}
+		return math.MaxUint32
+	}
+	if runtime.GOOS == "ios" && runtime.GOARCH == "arm64" {
+		return uint64(1) << 40
+	}
+	return uint64(1) << 48
+}
+
+func plannedAllocationBytes(count int, elementBytes int64) (int64, bool) {
+	return plannedAllocationBytesWithinLimit(count, elementBytes, runtimeAllocationLimitBytes())
+}
+
+func plannedAllocationBytesWithinLimit(count int, elementBytes int64, exclusiveLimit uint64) (int64, bool) {
+	if count < 0 || elementBytes < 0 {
+		return 0, false
+	}
+	bytes, ok := multiplyEstimate(int64(count), elementBytes)
+	if !ok || uint64(bytes) >= exclusiveLimit {
+		return 0, false
+	}
+	return bytes, true
 }

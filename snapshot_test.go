@@ -1244,6 +1244,80 @@ func TestSnapshotBuilderPrivateCapacityHintRejectsBeforeAllocation(t *testing.T)
 	}
 }
 
+func TestSnapshotCapacityPlansRejectRuntimeUnallocatableBackings(t *testing.T) {
+	runtimeLimit := uint64(1) << 48
+	if strconv.IntSize == 32 {
+		if runtime.GOARCH == "mips" || runtime.GOARCH == "mipsle" {
+			runtimeLimit = (uint64(1) << 31) - 1
+		} else {
+			runtimeLimit = uint64(math.MaxUint32)
+		}
+	} else if runtime.GOOS == "ios" && runtime.GOARCH == "arm64" {
+		runtimeLimit = uint64(1) << 40
+	}
+	unallocatableCapacity := func(elementBytes int64) int {
+		t.Helper()
+		count := runtimeLimit/uint64(elementBytes) + 1
+		if count > uint64(math.MaxInt) {
+			return math.MaxInt
+		}
+		return int(count)
+	}
+
+	b := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) {
+		config.commonLabels = nil
+		config.maxBytes = math.MaxInt64
+	})
+	for _, tt := range []struct {
+		name string
+		plan snapshotCapacityPlan
+	}{
+		{name: "sample slice", plan: snapshotCapacityPlan{sampleCapacity: unallocatableCapacity(int64(unsafe.Sizeof(builderSample{})))}},
+		{name: "label slice", plan: snapshotCapacityPlan{labelCapacity: unallocatableCapacity(int64(unsafe.Sizeof(snapshotLabel{})))}},
+		{name: "family slice", plan: snapshotCapacityPlan{familyCapacity: unallocatableCapacity(int64(unsafe.Sizeof(builderFamily{})))}},
+		{name: "series map", plan: snapshotCapacityPlan{seriesCapacity: unallocatableCapacity(snapshotSeriesIndexCapacityEstimate)}},
+		{name: "family index map", plan: snapshotCapacityPlan{familyIndexCapacity: unallocatableCapacity(snapshotFamilyIndexCapacityEstimate)}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := b.newCapacityBackingBytes(tt.plan); !errors.Is(err, ErrSnapshotLimit) {
+				t.Fatalf("planned backing error = %v, want ErrSnapshotLimit", err)
+			}
+		})
+	}
+
+	for _, tt := range []struct {
+		name string
+		plan collisionCapacityPlan
+	}{
+		{
+			name: "collision index map",
+			plan: collisionCapacityPlan{required: true, indexCapacity: unallocatableCapacity(snapshotSeriesIndexCapacityEstimate)},
+		},
+		{
+			name: "collision bucket slice",
+			plan: collisionCapacityPlan{required: true, bucketCapacity: unallocatableCapacity(snapshotCollisionRefCapacityEstimate)},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := b.newCollisionBackingBytes(tt.plan); !errors.Is(err, ErrSnapshotLimit) {
+				t.Fatalf("planned collision backing error = %v, want ErrSnapshotLimit", err)
+			}
+		})
+	}
+}
+
+func TestPlannedAllocationBytesTreatsRuntimeLimitAsExclusive(t *testing.T) {
+	const limit = uint64(64)
+	if bytes, ok := plannedAllocationBytesWithinLimit(7, 8, limit); !ok || bytes != 56 {
+		t.Fatalf("below-limit allocation = %d/%v, want 56/true", bytes, ok)
+	}
+	for _, count := range []int{8, 9} {
+		if bytes, ok := plannedAllocationBytesWithinLimit(count, 8, limit); ok {
+			t.Fatalf("count %d allocation = %d/true, want rejected at or above limit", count, bytes)
+		}
+	}
+}
+
 func TestSnapshotBuilderPrivateCapacityHintReservesWithoutBypassingValidation(t *testing.T) {
 	b := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) {
 		config.commonLabels = nil

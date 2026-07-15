@@ -134,7 +134,7 @@ func (w *expositionMetadataWriter) Write(payload []byte) (int, error) {
 }
 
 func newFixedPayloadBuffer(capacity int64) (*fixedPayloadBuffer, error) {
-	if capacity < 0 || capacity > int64(math.MaxInt) {
+	if capacity < 0 || capacity > int64(math.MaxInt) || uint64(capacity) >= runtimeAllocationLimitBytes() {
 		return nil, ErrSnapshotLimit
 	}
 	return &fixedPayloadBuffer{backing: make([]byte, int(capacity))}, nil
@@ -595,7 +595,7 @@ func familyDTOWorkspaceBytes(plan familyDTOWorkspacePlan) (int64, bool) {
 		if slab.capacity < 0 {
 			return 0, false
 		}
-		slabBytes, ok := multiplyEstimate(int64(slab.capacity), slab.size)
+		slabBytes, ok := plannedAllocationBytes(slab.capacity, slab.size)
 		if !ok {
 			return 0, false
 		}
