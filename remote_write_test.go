@@ -262,6 +262,88 @@ func TestRemoteWriteStopsAfterFailedBatch(t *testing.T) {
 	}
 }
 
+func TestRemoteWriteContextErrorsSkipDNSRefreshAndRetry(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want error
+	}{
+		{name: "canceled", err: context.Canceled, want: context.Canceled},
+		{name: "wrapped canceled", err: fmt.Errorf("transport canceled: %w", context.Canceled), want: context.Canceled},
+		{name: "deadline exceeded", err: context.DeadlineExceeded, want: context.DeadlineExceeded},
+		{name: "wrapped deadline exceeded", err: fmt.Errorf("transport deadline: %w", context.DeadlineExceeded), want: context.DeadlineExceeded},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			recorder := newRemoteWriteRecorder(t, nil)
+			defer recorder.Close()
+			manager := newPushOnlyRemoteWriteManager(t, recorder.URL(), nil)
+			var transportCalls atomic.Int64
+			initialClient := promwrite.NewClient(recorder.URL(), promwrite.HttpClient(&http.Client{
+				Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+					transportCalls.Add(1)
+					return nil, test.err
+				}),
+			}))
+			manager.setClient(initialClient)
+
+			err := manager.sendRemoteWriteBatch(context.Background(), oneRemoteWriteSeries())
+			if !errors.Is(err, test.want) {
+				t.Fatalf("sendRemoteWriteBatch error = %v, want errors.Is(%v)", err, test.want)
+			}
+			if got := transportCalls.Load(); got != 1 {
+				t.Fatalf("transport calls = %d, want 1 without retry", got)
+			}
+			if got := len(recorder.Requests()); got != 0 {
+				t.Fatalf("refreshed client requests = %d, want 0", got)
+			}
+			if got := manager.getClient(); got != initialClient {
+				t.Fatalf("client was replaced after context error: got %p, want %p", got, initialClient)
+			}
+			manager.dnsMu.Lock()
+			lastResolve := manager.lastResolve
+			manager.dnsMu.Unlock()
+			if !lastResolve.IsZero() {
+				t.Fatalf("context error triggered DNS refresh at %s", lastResolve)
+			}
+		})
+	}
+}
+
+func TestRemoteWriteNetworkErrorStillRefreshesAndRetries(t *testing.T) {
+	recorder := newRemoteWriteRecorder(t, nil)
+	defer recorder.Close()
+	manager := newPushOnlyRemoteWriteManager(t, recorder.URL(), nil)
+	var transportCalls atomic.Int64
+	wantErr := errors.New("connection reset")
+	initialClient := promwrite.NewClient(recorder.URL(), promwrite.HttpClient(&http.Client{
+		Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			transportCalls.Add(1)
+			return nil, wantErr
+		}),
+	}))
+	manager.setClient(initialClient)
+
+	if err := manager.sendRemoteWriteBatch(context.Background(), oneRemoteWriteSeries()); err != nil {
+		t.Fatalf("sendRemoteWriteBatch returned error after DNS retry: %v", err)
+	}
+	if got := transportCalls.Load(); got != 1 {
+		t.Fatalf("initial transport calls = %d, want 1", got)
+	}
+	if got := len(recorder.Requests()); got != 1 {
+		t.Fatalf("refreshed client requests = %d, want 1 retry", got)
+	}
+	if got := manager.getClient(); got == initialClient {
+		t.Fatal("normal network error did not replace the client during DNS refresh")
+	}
+	manager.dnsMu.Lock()
+	lastResolve := manager.lastResolve
+	manager.dnsMu.Unlock()
+	if lastResolve.IsZero() {
+		t.Fatal("normal network error did not refresh DNS")
+	}
+}
+
 func TestRemoteWriteSnapshotUsesOneCapturedAt(t *testing.T) {
 	snapshot := buildRemoteWriteParitySnapshot(t)
 	var series []promwrite.TimeSeries
@@ -676,6 +758,19 @@ func decodeRemoteWriteRequest(request *http.Request) (*prompb.WriteRequest, erro
 		return nil, err
 	}
 	return result, nil
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripperFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return fn(request)
+}
+
+func oneRemoteWriteSeries() []promwrite.TimeSeries {
+	return []promwrite.TimeSeries{{
+		Labels: []promwrite.Label{{Name: "__name__", Value: "app_test_value"}},
+		Sample: promwrite.Sample{Time: time.Unix(1_700_000_000, 0), Value: 1},
+	}}
 }
 
 func requestSeriesCounts(requests []*prompb.WriteRequest) []int {

@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -91,6 +92,9 @@ func (m *managerImpl) sendRemoteWriteBatch(ctx context.Context, series []promwri
 	if _, err := client.Write(ctx, request); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return fmt.Errorf("writing time series failed: %w", ctxErr)
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("writing time series failed: %w", err)
 		}
 		if !m.refreshDNS(true) {
 			return fmt.Errorf("writing time series failed: %w", err)
