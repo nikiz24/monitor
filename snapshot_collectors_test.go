@@ -298,6 +298,25 @@ func TestLabeledCounterCollectToPairPathAvoidsPerSeriesAllocations(t *testing.T)
 	}
 }
 
+func TestManyLabeledCounterCollectorsPairPathAvoidsAllocations(t *testing.T) {
+	collectors := newTask5LabeledCounterCollectors(100, 1_000)
+	appender := &allocationPairAppender{}
+	allocs := testing.AllocsPerRun(3, func() {
+		appender.calls = 0
+		for _, collector := range collectors {
+			if err := collector.CollectTo(appender); err != nil {
+				panic(err)
+			}
+		}
+		if appender.calls != 100_000 {
+			panic("not all series appended")
+		}
+	})
+	if allocs > 8 {
+		t.Fatalf("100-collector pair-path traversal allocated %.0f times, want constant allocations", allocs)
+	}
+}
+
 func TestLabeledCounterColdSnapshot100000AllocationBudget(t *testing.T) {
 	const series = 100_000
 	collector := newTask5LabeledCounterCollector(series)
@@ -369,10 +388,48 @@ func TestLabeledCounterSnapshotStringsSurviveSeriesDeletionAndGC(t *testing.T) {
 	runtime.KeepAlive(result)
 }
 
+func TestSnapshotBuilderRepeatedCollectorHintsAreAmortized(t *testing.T) {
+	const totalSeries = 20_000
+	single := []*LabeledCounterCollector{newTask5LabeledCounterCollectorRange(0, totalSeries)}
+	many := newTask5LabeledCounterCollectors(20, totalSeries/20)
+	large := newTask5LabeledCounterCollectors(100, 1_000)
+
+	singleBytes := measureTask5SnapshotBuildBytes(t, single)
+	manyBytes := measureTask5SnapshotBuildBytes(t, many)
+	if manyBytes > singleBytes*3 {
+		t.Fatalf("many-collector build allocated %d bytes versus single-collector %d; want amortized growth within 3x", manyBytes, singleBytes)
+	}
+	largeBytes := measureTask5SnapshotBuildBytes(t, large)
+	if largeBytes > 64<<20 {
+		t.Fatalf("100K/100-collector build allocated %d bytes, want at most %d", largeBytes, uint64(64<<20))
+	}
+	if largeBytes > manyBytes*6 {
+		t.Fatalf("100K build allocated %d bytes versus 20K build %d; want at most 6x for 5x series", largeBytes, manyBytes)
+	}
+	var result *snapshot
+	largeAllocs := testing.AllocsPerRun(1, func() {
+		var err error
+		result, err = buildTask5LabeledCounterSnapshots(large)
+		if err != nil {
+			panic(err)
+		}
+	})
+	if largeAllocs > 2_048 {
+		t.Fatalf("100K/100-collector build allocated %.0f objects, want at most 2048 with geometric growth", largeAllocs)
+	}
+	t.Logf("snapshot TotalAlloc: 20K one=%d, 20K/20=%d, 100K/100=%d; 100K/100 objects=%.0f", singleBytes, manyBytes, largeBytes, largeAllocs)
+	runtime.KeepAlive(result)
+}
+
 func newTask5LabeledCounterCollector(series int) *LabeledCounterCollector {
+	return newTask5LabeledCounterCollectorRange(0, series)
+}
+
+func newTask5LabeledCounterCollectorRange(start, series int) *LabeledCounterCollector {
 	collector := NewLabeledCounterCollector("bench", nil)
 	collector.SetTTL(0)
-	for i := 0; i < series; i++ {
+	for offset := 0; offset < series; offset++ {
+		i := start + offset
 		collector.Inc(
 			"requests_total",
 			"method", []string{"GET", "POST"}[i%2],
@@ -383,7 +440,19 @@ func newTask5LabeledCounterCollector(series int) *LabeledCounterCollector {
 	return collector
 }
 
+func newTask5LabeledCounterCollectors(count, seriesPerCollector int) []*LabeledCounterCollector {
+	collectors := make([]*LabeledCounterCollector, count)
+	for i := range collectors {
+		collectors[i] = newTask5LabeledCounterCollectorRange(i*seriesPerCollector, seriesPerCollector)
+	}
+	return collectors
+}
+
 func buildTask5LabeledCounterSnapshot(collector *LabeledCounterCollector) (*snapshot, error) {
+	return buildTask5LabeledCounterSnapshots([]*LabeledCounterCollector{collector})
+}
+
+func buildTask5LabeledCounterSnapshots(collectors []*LabeledCounterCollector) (*snapshot, error) {
 	builder, err := newSnapshotBuilder(snapshotBuildConfig{
 		capturedAt: time.Unix(1_700_000_000, 0),
 		namespace:  "bench",
@@ -393,10 +462,28 @@ func buildTask5LabeledCounterSnapshot(collector *LabeledCounterCollector) (*snap
 	if err != nil {
 		return nil, err
 	}
-	if err := collector.CollectTo(builder); err != nil {
-		return nil, err
+	for _, collector := range collectors {
+		if err := collector.CollectTo(builder); err != nil {
+			return nil, err
+		}
 	}
 	return builder.Finish()
+}
+
+func measureTask5SnapshotBuildBytes(t *testing.T, collectors []*LabeledCounterCollector) uint64 {
+	t.Helper()
+	runtime.GC()
+	previousGCPercent := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(previousGCPercent)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	result, err := buildTask5LabeledCounterSnapshots(collectors)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&after)
+	runtime.KeepAlive(result)
+	return after.TotalAlloc - before.TotalAlloc
 }
 
 func TestLabeledCounterCollectToPreservesCollisionBucketsAndLabelIdentity(t *testing.T) {

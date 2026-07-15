@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	dto "github.com/prometheus/client_model/go"
 )
@@ -27,11 +29,14 @@ var (
 type snapshotLabel = SnapshotLabel
 
 type snapshotSample struct {
-	familyID   uint32
-	Value      float64
-	LabelStart uint32
-	LabelCount uint16
-	Histogram  *dto.Histogram
+	// familyID and sortKey* are builder-only and are zeroed before publication.
+	familyID      uint32
+	sortKeyStart  uint32
+	sortKeyLength uint32
+	Value         float64
+	LabelStart    uint32
+	LabelCount    uint16
+	Histogram     *dto.Histogram
 }
 
 type snapshotFamily struct {
@@ -42,14 +47,18 @@ type snapshotFamily struct {
 }
 
 type snapshot struct {
-	CapturedAt     time.Time
-	CommonLabels   []snapshotLabel
-	Families       []snapshotFamily
-	Samples        []snapshotSample
+	CapturedAt   time.Time
+	CommonLabels []snapshotLabel
+	Families     []snapshotFamily
+	Samples      []snapshotSample
+	// Labels retain insertion-order backing; each sorted sample addresses its
+	// own deterministically sorted label run through LabelStart/LabelCount.
 	Labels         []snapshotLabel
 	EstimatedBytes int64
-	textPayload    []byte
-	gzipPayload    []byte
+	// labelArena owns the immutable bytes referenced by CommonLabels and Labels.
+	labelArena  string
+	textPayload []byte
+	gzipPayload []byte
 }
 
 type snapshotBuildConfig struct {
@@ -114,33 +123,47 @@ type preparedFamily struct {
 }
 
 type snapshotBuilder struct {
-	capturedAt       time.Time
-	namespace        string
-	subsystem        string
-	commonLabels     []snapshotLabel
-	commonNames      map[string]struct{}
-	commonLabelBytes int64
-	families         []builderFamily
-	familyIDs        map[string]uint32
-	familyPrefixLen  int
-	samples          []builderSample
-	labels           []snapshotLabel
-	series           map[uint64]seriesRef
-	collisionSeries  map[uint64][]seriesRef
-	hashSeries       func(string, []snapshotLabel) uint64
-	estimatedBytes   int64
-	maxBytes         int64
-	maxLabels        int
-	maxLabelBytes    int
-	finished         bool
+	capturedAt              time.Time
+	namespace               string
+	subsystem               string
+	commonLabels            []snapshotLabel
+	commonNames             map[string]struct{}
+	commonLabelBytes        int64
+	families                []builderFamily
+	familyIDs               map[string]uint32
+	familyPrefixLen         int
+	samples                 []builderSample
+	labels                  []snapshotLabel
+	series                  map[uint64]seriesRef
+	seriesCapacity          int
+	collisionSeries         map[uint64][]seriesRef
+	collisionIndexCapacity  int
+	collisionBucketCapacity int
+	familyIndexCapacity     int
+	hashSeries              func(string, []snapshotLabel) uint64
+	ownedVariableBytes      int64
+	estimatedBytes          int64
+	maxBytes                int64
+	maxLabels               int
+	maxLabelBytes           int
+	finished                bool
 }
 
 const (
 	// snapshotBaseEstimate conservatively covers fixed snapshot and builder bookkeeping.
 	snapshotBaseEstimate   = int64(256)
-	snapshotFamilyEstimate = int64(48)
-	snapshotSampleEstimate = int64(40)
-	snapshotLabelEstimate  = int64(32)
+	snapshotFamilyEstimate = int64(128)
+	// snapshotSampleEstimate includes the retained sample plus conservative
+	// primary/collision dedup-index growth overhead per series.
+	snapshotSampleEstimate = int64(192)
+	// snapshotLabelEstimate includes the retained header plus conservative
+	// slice-growth and common-label index overhead.
+	snapshotLabelEstimate               = int64(64)
+	snapshotSeriesIndexCapacityEstimate = int64(96)
+	// seriesRef is 12 bytes on 64-bit platforms; round up for allocation padding.
+	snapshotCollisionRefCapacityEstimate = int64(16)
+	snapshotFamilyIndexCapacityEstimate  = int64(96)
+	snapshotArenaAllocationPadding       = int64(64 << 10)
 	// snapshotHistogramEstimate covers the generated dto.Histogram value,
 	// SampleCount/SampleSum pointees, and allocation padding.
 	snapshotHistogramEstimate = int64(384)
@@ -196,6 +219,34 @@ func newSnapshotBuilder(config snapshotBuildConfig) (*snapshotBuilder, error) {
 	if overLimit {
 		return nil, ErrSnapshotLimit
 	}
+	commonSliceBytes, ok := multiplyEstimate(int64(len(config.commonLabels)), int64(unsafe.Sizeof(snapshotLabel{})))
+	if !ok {
+		return nil, ErrSnapshotLimit
+	}
+	commonIndexBytes, ok := multiplyEstimate(int64(len(config.commonLabels)), 2*snapshotFamilyIndexCapacityEstimate)
+	if !ok {
+		return nil, ErrSnapshotLimit
+	}
+	ownedConfigBytes, ok := addEstimate(int64(len(config.namespace)), int64(len(config.subsystem)))
+	if !ok {
+		return nil, ErrSnapshotLimit
+	}
+	newBackingBytes, ok := addEstimate(commonSliceBytes, commonIndexBytes)
+	if !ok {
+		return nil, ErrSnapshotLimit
+	}
+	newBackingBytes, ok = addEstimate(newBackingBytes, ownedConfigBytes)
+	if !ok {
+		return nil, ErrSnapshotLimit
+	}
+	constructionPeak, ok := addEstimate(estimate, snapshotBaseEstimate)
+	if !ok {
+		return nil, ErrSnapshotLimit
+	}
+	constructionPeak, ok = addEstimate(constructionPeak, newBackingBytes)
+	if !ok || config.maxBytes > 0 && constructionPeak > config.maxBytes {
+		return nil, ErrSnapshotLimit
+	}
 
 	seenCommonNames := make(map[string]struct{}, len(config.commonLabels))
 	for _, label := range config.commonLabels {
@@ -214,22 +265,20 @@ func newSnapshotBuilder(config snapshotBuildConfig) (*snapshotBuilder, error) {
 	sortSnapshotLabels(common)
 
 	builder := &snapshotBuilder{
-		capturedAt:       config.capturedAt,
-		namespace:        strings.Clone(config.namespace),
-		subsystem:        strings.Clone(config.subsystem),
-		commonLabels:     common,
-		commonNames:      commonNames,
-		commonLabelBytes: commonLabelBytes,
-		familyIDs:        make(map[string]uint32),
-		familyPrefixLen:  len(config.namespace) + len(config.subsystem) + 2,
-		series:           make(map[uint64]seriesRef),
-		estimatedBytes:   estimate,
-		maxBytes:         config.maxBytes,
-		maxLabels:        config.maxLabels,
-		maxLabelBytes:    config.maxLabelBytes,
-	}
-	builder.hashSeries = func(name string, labels []snapshotLabel) uint64 {
-		return hashSnapshotSeries(name, builder.commonLabels, labels)
+		capturedAt:         config.capturedAt,
+		namespace:          strings.Clone(config.namespace),
+		subsystem:          strings.Clone(config.subsystem),
+		commonLabels:       common,
+		commonNames:        commonNames,
+		commonLabelBytes:   commonLabelBytes,
+		familyIDs:          make(map[string]uint32),
+		familyPrefixLen:    len(config.namespace) + len(config.subsystem) + 2,
+		series:             make(map[uint64]seriesRef),
+		ownedVariableBytes: ownedConfigBytes,
+		estimatedBytes:     estimate,
+		maxBytes:           config.maxBytes,
+		maxLabels:          config.maxLabels,
+		maxLabelBytes:      config.maxLabelBytes,
 	}
 	return builder, nil
 }
@@ -238,74 +287,339 @@ func (b *snapshotBuilder) reserveSnapshotCapacity(hint snapshotCapacityHint) err
 	if b.finished {
 		return ErrSnapshotFinished
 	}
+	minimum, err := b.validateCapacityHint(hint)
+	if err != nil || hint.sampleCount == 0 {
+		return err
+	}
+	return b.ensureSnapshotCapacity(hint, minimum, false, 0, collisionCapacityPlan{})
+}
+
+func (b *snapshotBuilder) validateCapacityHint(hint snapshotCapacityHint) (int64, error) {
 	if hint.sampleCount < 0 || hint.labelCount < 0 || hint.labelDataBytes < 0 ||
 		hint.maxSampleLabels < 0 || hint.maxSampleLabelBytes < 0 ||
 		hint.maxSampleLabels > hint.labelCount || hint.maxSampleLabelBytes > hint.labelDataBytes {
-		return ErrSnapshotLimit
+		return 0, ErrSnapshotLimit
 	}
 	if hint.sampleCount == 0 {
 		if hint.labelCount != 0 || hint.labelDataBytes != 0 || hint.maxSampleLabels != 0 || hint.maxSampleLabelBytes != 0 {
-			return ErrSnapshotLimit
+			return 0, ErrSnapshotLimit
 		}
-		return nil
+		return 0, nil
 	}
 	maxTotalLabels, ok := multiplyEstimate(int64(hint.sampleCount), int64(hint.maxSampleLabels))
 	if !ok || int64(hint.labelCount) > maxTotalLabels {
-		return ErrSnapshotLimit
+		return 0, ErrSnapshotLimit
 	}
 	maxTotalLabelBytes, ok := multiplyEstimate(int64(hint.sampleCount), hint.maxSampleLabelBytes)
 	if !ok || hint.labelDataBytes > maxTotalLabelBytes {
-		return ErrSnapshotLimit
+		return 0, ErrSnapshotLimit
 	}
 	if hint.sampleCount > math.MaxInt-len(b.samples) || hint.labelCount > math.MaxInt-len(b.labels) ||
 		uint64(len(b.samples))+uint64(hint.sampleCount) > math.MaxUint32 ||
 		uint64(len(b.labels))+uint64(hint.labelCount) > math.MaxUint32 {
-		return ErrSnapshotLimit
+		return 0, ErrSnapshotLimit
 	}
 	totalSampleLabels := uint64(len(b.commonLabels)) + uint64(hint.maxSampleLabels)
 	if totalSampleLabels > math.MaxUint16 || b.maxLabels > 0 && totalSampleLabels > uint64(b.maxLabels) {
-		return ErrSnapshotLimit
+		return 0, ErrSnapshotLimit
 	}
 	totalSampleLabelBytes, ok := addEstimate(b.commonLabelBytes, hint.maxSampleLabelBytes)
 	if !ok || b.maxLabelBytes > 0 && totalSampleLabelBytes > int64(b.maxLabelBytes) {
-		return ErrSnapshotLimit
+		return 0, ErrSnapshotLimit
 	}
 	sampleBytes, ok := multiplyEstimate(int64(hint.sampleCount), snapshotSampleEstimate)
 	if !ok {
-		return ErrSnapshotLimit
+		return 0, ErrSnapshotLimit
 	}
 	labelBytes, ok := multiplyEstimate(int64(hint.labelCount), snapshotLabelEstimate)
 	if !ok {
-		return ErrSnapshotLimit
+		return 0, ErrSnapshotLimit
 	}
 	minimum, ok := addEstimate(sampleBytes, labelBytes)
 	if !ok {
-		return ErrSnapshotLimit
+		return 0, ErrSnapshotLimit
 	}
 	minimum, ok = addEstimate(minimum, hint.labelDataBytes)
 	if !ok || b.checkEstimate(minimum) != nil {
+		return 0, ErrSnapshotLimit
+	}
+	return minimum, nil
+}
+
+type snapshotCapacityPlan struct {
+	sampleCapacity      int
+	labelCapacity       int
+	seriesCapacity      int
+	familyCapacity      int
+	familyIndexCapacity int
+}
+
+type collisionCapacityPlan struct {
+	hash                uint64
+	indexCapacity       int
+	bucketCapacity      int
+	totalBucketCapacity int
+	required            bool
+}
+
+func (b *snapshotBuilder) ensureSnapshotCapacity(hint snapshotCapacityHint, logicalAdded int64, addFamily bool, extraOwnedBytes int64, collisionPlan collisionCapacityPlan) error {
+	plan, err := b.planSnapshotCapacity(hint, addFamily)
+	if err != nil {
+		return err
+	}
+	newBackingBytes, err := b.newCapacityBackingBytes(plan)
+	if err != nil {
+		return err
+	}
+	collisionBackingBytes, err := b.newCollisionBackingBytes(collisionPlan)
+	if err != nil {
+		return err
+	}
+	newBackingBytes, ok := addEstimate(newBackingBytes, collisionBackingBytes)
+	if !ok {
+		return ErrSnapshotLimit
+	}
+	newBackingBytes, ok = addEstimate(newBackingBytes, extraOwnedBytes)
+	if !ok || b.checkConstructionPeak(logicalAdded, newBackingBytes) != nil {
 		return ErrSnapshotLimit
 	}
 
-	b.samples = reserveExact(b.samples, hint.sampleCount)
-	b.labels = reserveExact(b.labels, hint.labelCount)
-	seriesCapacity := len(b.series) + hint.sampleCount
-	reservedSeries := make(map[uint64]seriesRef, seriesCapacity)
-	for hash, ref := range b.series {
-		reservedSeries[hash] = ref
+	if plan.sampleCapacity != cap(b.samples) {
+		reserved := make([]builderSample, len(b.samples), plan.sampleCapacity)
+		copy(reserved, b.samples)
+		b.samples = reserved
 	}
-	b.series = reservedSeries
+	if plan.labelCapacity != cap(b.labels) {
+		reserved := make([]snapshotLabel, len(b.labels), plan.labelCapacity)
+		copy(reserved, b.labels)
+		b.labels = reserved
+	}
+	if plan.familyCapacity != cap(b.families) {
+		reserved := make([]builderFamily, len(b.families), plan.familyCapacity)
+		copy(reserved, b.families)
+		b.families = reserved
+	}
+	if plan.seriesCapacity != b.seriesCapacity {
+		reserved := make(map[uint64]seriesRef, plan.seriesCapacity)
+		for hash, ref := range b.series {
+			reserved[hash] = ref
+		}
+		b.series = reserved
+		b.seriesCapacity = plan.seriesCapacity
+	}
+	if plan.familyIndexCapacity != b.familyIndexCapacity {
+		reserved := make(map[string]uint32, plan.familyIndexCapacity)
+		for name, id := range b.familyIDs {
+			reserved[name] = id
+		}
+		b.familyIDs = reserved
+		b.familyIndexCapacity = plan.familyIndexCapacity
+	}
+	b.applyCollisionCapacityPlan(collisionPlan)
 	return nil
 }
 
-func reserveExact[T any](values []T, additional int) []T {
-	target := len(values) + additional
-	if cap(values) >= target {
-		return values
+func (b *snapshotBuilder) planSnapshotCapacity(hint snapshotCapacityHint, addFamily bool) (snapshotCapacityPlan, error) {
+	plan := snapshotCapacityPlan{
+		sampleCapacity:      cap(b.samples),
+		labelCapacity:       cap(b.labels),
+		seriesCapacity:      b.seriesCapacity,
+		familyCapacity:      cap(b.families),
+		familyIndexCapacity: b.familyIndexCapacity,
 	}
-	reserved := make([]T, len(values), target)
-	copy(reserved, values)
-	return reserved
+	var ok bool
+	if plan.sampleCapacity, ok = amortizedCapacity(plan.sampleCapacity, len(b.samples)+hint.sampleCount); !ok {
+		return snapshotCapacityPlan{}, ErrSnapshotLimit
+	}
+	if plan.labelCapacity, ok = amortizedCapacity(plan.labelCapacity, len(b.labels)+hint.labelCount); !ok {
+		return snapshotCapacityPlan{}, ErrSnapshotLimit
+	}
+	if plan.seriesCapacity, ok = amortizedCapacity(plan.seriesCapacity, len(b.samples)+hint.sampleCount); !ok {
+		return snapshotCapacityPlan{}, ErrSnapshotLimit
+	}
+	if addFamily {
+		if plan.familyCapacity, ok = amortizedCapacity(plan.familyCapacity, len(b.families)+1); !ok {
+			return snapshotCapacityPlan{}, ErrSnapshotLimit
+		}
+		if plan.familyIndexCapacity, ok = amortizedCapacity(plan.familyIndexCapacity, len(b.families)+1); !ok {
+			return snapshotCapacityPlan{}, ErrSnapshotLimit
+		}
+	}
+	return plan, nil
+}
+
+func (b *snapshotBuilder) planCollisionCapacity(hash uint64) (collisionCapacityPlan, error) {
+	if _, exists := b.series[hash]; !exists {
+		return collisionCapacityPlan{}, nil
+	}
+	plan := collisionCapacityPlan{
+		hash:                hash,
+		indexCapacity:       b.collisionIndexCapacity,
+		bucketCapacity:      cap(b.collisionSeries[hash]),
+		totalBucketCapacity: b.collisionBucketCapacity,
+		required:            true,
+	}
+	var ok bool
+	if _, exists := b.collisionSeries[hash]; !exists {
+		plan.indexCapacity, ok = amortizedCapacity(plan.indexCapacity, len(b.collisionSeries)+1)
+		if !ok {
+			return collisionCapacityPlan{}, ErrSnapshotLimit
+		}
+	}
+	oldBucketCapacity := plan.bucketCapacity
+	plan.bucketCapacity, ok = amortizedCapacity(plan.bucketCapacity, len(b.collisionSeries[hash])+1)
+	if !ok || plan.bucketCapacity < oldBucketCapacity || plan.bucketCapacity-oldBucketCapacity > math.MaxInt-plan.totalBucketCapacity {
+		return collisionCapacityPlan{}, ErrSnapshotLimit
+	}
+	plan.totalBucketCapacity += plan.bucketCapacity - oldBucketCapacity
+	return plan, nil
+}
+
+func (b *snapshotBuilder) newCollisionBackingBytes(plan collisionCapacityPlan) (int64, error) {
+	if !plan.required {
+		return 0, nil
+	}
+	bytes := int64(0)
+	if plan.indexCapacity != b.collisionIndexCapacity {
+		added, ok := multiplyEstimate(int64(plan.indexCapacity), snapshotSeriesIndexCapacityEstimate)
+		if !ok {
+			return 0, ErrSnapshotLimit
+		}
+		bytes = added
+	}
+	if plan.bucketCapacity != cap(b.collisionSeries[plan.hash]) {
+		added, ok := multiplyEstimate(int64(plan.bucketCapacity), snapshotCollisionRefCapacityEstimate)
+		if !ok {
+			return 0, ErrSnapshotLimit
+		}
+		bytes, ok = addEstimate(bytes, added)
+		if !ok {
+			return 0, ErrSnapshotLimit
+		}
+	}
+	return bytes, nil
+}
+
+func (b *snapshotBuilder) applyCollisionCapacityPlan(plan collisionCapacityPlan) {
+	if !plan.required {
+		return
+	}
+	if plan.indexCapacity != b.collisionIndexCapacity {
+		reserved := make(map[uint64][]seriesRef, plan.indexCapacity)
+		for hash, refs := range b.collisionSeries {
+			reserved[hash] = refs
+		}
+		b.collisionSeries = reserved
+		b.collisionIndexCapacity = plan.indexCapacity
+	}
+	refs := b.collisionSeries[plan.hash]
+	if plan.bucketCapacity != cap(refs) {
+		reserved := make([]seriesRef, len(refs), plan.bucketCapacity)
+		copy(reserved, refs)
+		b.collisionSeries[plan.hash] = reserved
+	}
+	b.collisionBucketCapacity = plan.totalBucketCapacity
+}
+
+func (b *snapshotBuilder) newCapacityBackingBytes(plan snapshotCapacityPlan) (int64, error) {
+	bytes := int64(0)
+	for _, item := range []struct {
+		changed bool
+		count   int
+		size    int64
+	}{
+		{plan.sampleCapacity != cap(b.samples), plan.sampleCapacity, int64(unsafe.Sizeof(builderSample{}))},
+		{plan.labelCapacity != cap(b.labels), plan.labelCapacity, int64(unsafe.Sizeof(snapshotLabel{}))},
+		{plan.familyCapacity != cap(b.families), plan.familyCapacity, int64(unsafe.Sizeof(builderFamily{}))},
+		{plan.seriesCapacity != b.seriesCapacity, plan.seriesCapacity, snapshotSeriesIndexCapacityEstimate},
+		{plan.familyIndexCapacity != b.familyIndexCapacity, plan.familyIndexCapacity, snapshotFamilyIndexCapacityEstimate},
+	} {
+		if !item.changed {
+			continue
+		}
+		added, ok := multiplyEstimate(int64(item.count), item.size)
+		if !ok {
+			return 0, ErrSnapshotLimit
+		}
+		bytes, ok = addEstimate(bytes, added)
+		if !ok {
+			return 0, ErrSnapshotLimit
+		}
+	}
+	return bytes, nil
+}
+
+func (b *snapshotBuilder) currentOwnedBackingBytes() (int64, error) {
+	bytes := snapshotBaseEstimate
+	for _, item := range []struct {
+		count int
+		size  int64
+	}{
+		{cap(b.commonLabels), int64(unsafe.Sizeof(snapshotLabel{}))},
+		{len(b.commonLabels), snapshotFamilyIndexCapacityEstimate},
+		{cap(b.samples), int64(unsafe.Sizeof(builderSample{}))},
+		{cap(b.labels), int64(unsafe.Sizeof(snapshotLabel{}))},
+		{cap(b.families), int64(unsafe.Sizeof(builderFamily{}))},
+		{b.seriesCapacity, snapshotSeriesIndexCapacityEstimate},
+		{b.collisionIndexCapacity, snapshotSeriesIndexCapacityEstimate},
+		{b.collisionBucketCapacity, snapshotCollisionRefCapacityEstimate},
+		{b.familyIndexCapacity, snapshotFamilyIndexCapacityEstimate},
+	} {
+		added, ok := multiplyEstimate(int64(item.count), item.size)
+		if !ok {
+			return 0, ErrSnapshotLimit
+		}
+		bytes, ok = addEstimate(bytes, added)
+		if !ok {
+			return 0, ErrSnapshotLimit
+		}
+	}
+	var ok bool
+	bytes, ok = addEstimate(bytes, b.ownedVariableBytes)
+	if !ok {
+		return 0, ErrSnapshotLimit
+	}
+	return bytes, nil
+}
+
+func (b *snapshotBuilder) checkConstructionPeak(logicalAdded, newBackingBytes int64) error {
+	logicalNext, ok := addEstimate(b.estimatedBytes, logicalAdded)
+	if !ok {
+		return ErrSnapshotLimit
+	}
+	currentOwned, err := b.currentOwnedBackingBytes()
+	if err != nil {
+		return err
+	}
+	peak, ok := addEstimate(logicalNext, currentOwned)
+	if !ok {
+		return ErrSnapshotLimit
+	}
+	peak, ok = addEstimate(peak, newBackingBytes)
+	if !ok || b.maxBytes > 0 && peak > b.maxBytes {
+		return ErrSnapshotLimit
+	}
+	return nil
+}
+
+func amortizedCapacity(current, required int) (int, bool) {
+	if current < 0 || required < 0 {
+		return 0, false
+	}
+	if current >= required {
+		return current, true
+	}
+	if current == 0 {
+		return required, true
+	}
+	if current > math.MaxInt/2 {
+		return required, true
+	}
+	doubled := current * 2
+	if doubled < required {
+		return required, true
+	}
+	return doubled, true
 }
 
 func (b *snapshotBuilder) AppendScalar(name string, metricType MetricType, value float64, labels []SnapshotLabel) error {
@@ -365,24 +679,55 @@ func (b *snapshotBuilder) appendScalarPairs(name string, metricType MetricType, 
 	if err != nil {
 		return err
 	}
-
-	originalLabels := b.labels
-	labelStart := len(originalLabels)
-	for i := 0; i < len(labelPairs); i += 2 {
-		b.labels = append(b.labels, snapshotLabel{Name: labelPairs[i], Value: labelPairs[i+1]})
+	hint := snapshotCapacityHint{
+		sampleCount:         1,
+		labelCount:          labelCount,
+		labelDataBytes:      labelDataBytes,
+		maxSampleLabels:     labelCount,
+		maxSampleLabelBytes: labelDataBytes,
 	}
-	labels := b.labels[labelStart:]
-	sortSnapshotLabels(labels)
-	if duplicate, ok := duplicateSnapshotLabelName(labels); ok {
-		b.rollbackLabels(originalLabels, labelStart)
+	if _, err := b.validateCapacityHint(hint); err != nil {
+		return err
+	}
+	ownedBytes := int64(0)
+	if family.isNew {
+		ownedBytes = int64(len(family.name))
+	}
+	var inlineLabels [16]snapshotLabel
+	var prepared []snapshotLabel
+	scratchBytes := int64(0)
+	if labelCount <= len(inlineLabels) {
+		prepared = inlineLabels[:labelCount]
+	} else {
+		var ok bool
+		scratchBytes, ok = multiplyEstimate(int64(labelCount), int64(unsafe.Sizeof(snapshotLabel{})))
+		if !ok || b.checkConstructionPeak(charge, scratchBytes) != nil {
+			return ErrSnapshotLimit
+		}
+		prepared = make([]snapshotLabel, labelCount)
+	}
+	for i := 0; i < len(labelPairs); i += 2 {
+		prepared[i/2] = snapshotLabel{Name: labelPairs[i], Value: labelPairs[i+1]}
+	}
+	sortSnapshotLabels(prepared)
+	if duplicate, ok := duplicateSnapshotLabelName(prepared); ok {
 		return fmt.Errorf("%w: duplicate label %q", ErrLabelConflict, duplicate)
 	}
-	hash := b.hashSeries(family.name, labels)
-	if b.isDuplicate(hash, family.id, labels) {
-		b.rollbackLabels(originalLabels, labelStart)
+	hash := b.hashPreparedSeries(family.name, prepared)
+	if b.isDuplicate(hash, family.id, prepared) {
 		return fmt.Errorf("%w: %q", ErrDuplicateSeries, family.name)
 	}
-	b.commitAppend(family, value, nil, charge, uint32(labelStart), uint16(len(labels)), hash)
+	collisionPlan, err := b.planCollisionCapacity(hash)
+	if err != nil {
+		return err
+	}
+	peakOwnedBytes, ok := addEstimate(ownedBytes, scratchBytes)
+	if !ok || b.ensureSnapshotCapacity(hint, charge, family.isNew, peakOwnedBytes, collisionPlan) != nil {
+		return ErrSnapshotLimit
+	}
+	labelStart := len(b.labels)
+	b.labels = append(b.labels, prepared...)
+	b.commitAppend(family, value, nil, charge, ownedBytes, uint32(labelStart), uint16(len(prepared)), hash)
 	return nil
 }
 
@@ -433,28 +778,57 @@ func (b *snapshotBuilder) appendWithDTO(name string, metricType MetricType, valu
 	if err != nil {
 		return err
 	}
-
-	originalLabels := b.labels
-	labelStart := len(originalLabels)
-	for _, label := range labels {
-		b.labels = append(b.labels, snapshotLabel{Name: label.Name, Value: label.Value})
+	hint := snapshotCapacityHint{
+		sampleCount:         1,
+		labelCount:          len(labels),
+		labelDataBytes:      labelDataBytes,
+		maxSampleLabels:     len(labels),
+		maxSampleLabelBytes: labelDataBytes,
 	}
-	prepared := b.labels[labelStart:]
+	if _, err := b.validateCapacityHint(hint); err != nil {
+		return err
+	}
+	ownedBytes := dtoBytes
+	if family.isNew {
+		ownedBytes, _ = addEstimate(ownedBytes, int64(len(family.name)))
+	}
+	var inlineLabels [16]snapshotLabel
+	var prepared []snapshotLabel
+	scratchBytes := int64(0)
+	if len(labels) <= len(inlineLabels) {
+		prepared = inlineLabels[:len(labels)]
+	} else {
+		var ok bool
+		scratchBytes, ok = multiplyEstimate(int64(len(labels)), int64(unsafe.Sizeof(snapshotLabel{})))
+		if !ok || b.checkConstructionPeak(charge, scratchBytes) != nil {
+			return ErrSnapshotLimit
+		}
+		prepared = make([]snapshotLabel, len(labels))
+	}
+	copy(prepared, labels)
 	sortSnapshotLabels(prepared)
 	if duplicate, ok := duplicateSnapshotLabelName(prepared); ok {
-		b.rollbackLabels(originalLabels, labelStart)
 		return fmt.Errorf("%w: duplicate label %q", ErrLabelConflict, duplicate)
 	}
-	hash := b.hashSeries(family.name, prepared)
+	hash := b.hashPreparedSeries(family.name, prepared)
 	if b.isDuplicate(hash, family.id, prepared) {
-		b.rollbackLabels(originalLabels, labelStart)
 		return fmt.Errorf("%w: %q", ErrDuplicateSeries, family.name)
 	}
+	collisionPlan, err := b.planCollisionCapacity(hash)
+	if err != nil {
+		return err
+	}
+	peakOwnedBytes, ok := addEstimate(ownedBytes, scratchBytes)
+	if !ok || b.ensureSnapshotCapacity(hint, charge, family.isNew, peakOwnedBytes, collisionPlan) != nil {
+		return ErrSnapshotLimit
+	}
+	labelStart := len(b.labels)
+	b.labels = append(b.labels, prepared...)
 
 	if histogram != nil {
 		histogram = copySnapshotHistogram(histogram, normalizedBucketCount)
 	}
-	b.commitAppend(family, value, histogram, charge, uint32(labelStart), uint16(len(prepared)), hash)
+	b.commitAppend(family, value, histogram, charge, ownedBytes, uint32(labelStart), uint16(len(prepared)), hash)
 	return nil
 }
 
@@ -470,6 +844,22 @@ func (b *snapshotBuilder) prepareFamily(name string, metricType MetricType) (pre
 		return preparedFamily{id: familyID, name: family.name, metricType: family.metricType}, nil
 	}
 	if len(b.families) == math.MaxUint32 {
+		return preparedFamily{}, ErrSnapshotLimit
+	}
+	qualifiedNameBytes, ok := addEstimate(int64(len(b.namespace)), int64(len(b.subsystem)))
+	if !ok {
+		return preparedFamily{}, ErrSnapshotLimit
+	}
+	qualifiedNameBytes, ok = addEstimate(qualifiedNameBytes, int64(len(name)))
+	if !ok {
+		return preparedFamily{}, ErrSnapshotLimit
+	}
+	qualifiedNameBytes, ok = addEstimate(qualifiedNameBytes, 2)
+	if !ok || qualifiedNameBytes > int64(math.MaxInt) {
+		return preparedFamily{}, ErrSnapshotLimit
+	}
+	familyLogicalBytes, ok := addEstimate(snapshotFamilyEstimate, qualifiedNameBytes)
+	if !ok || b.checkConstructionPeak(familyLogicalBytes, qualifiedNameBytes) != nil {
 		return preparedFamily{}, ErrSnapshotLimit
 	}
 	qualifiedName := fullyQualifiedMetricName(b.namespace, b.subsystem, name)
@@ -503,7 +893,7 @@ func (b *snapshotBuilder) prepareCharge(family preparedFamily, labelCount int, l
 	return charge, nil
 }
 
-func (b *snapshotBuilder) commitAppend(family preparedFamily, value float64, histogram *dto.Histogram, charge int64, labelStart uint32, labelCount uint16, hash uint64) {
+func (b *snapshotBuilder) commitAppend(family preparedFamily, value float64, histogram *dto.Histogram, charge, ownedBytes int64, labelStart uint32, labelCount uint16, hash uint64) {
 	if family.isNew {
 		b.families = append(b.families, builderFamily{name: family.name, metricType: family.metricType})
 		b.familyIDs[family.name[b.familyPrefixLen:]] = family.id
@@ -518,6 +908,7 @@ func (b *snapshotBuilder) commitAppend(family preparedFamily, value float64, his
 		Histogram:  histogram,
 	})
 	b.estimatedBytes += charge
+	b.ownedVariableBytes += ownedBytes
 }
 
 func (b *snapshotBuilder) validateSampleLabel(name, value string) error {
@@ -548,17 +939,19 @@ func (b *snapshotBuilder) validateLabelLimits(labelCount int, labelDataBytes int
 	return nil
 }
 
-func (b *snapshotBuilder) rollbackLabels(original []snapshotLabel, appendedStart int) {
-	clear(b.labels[appendedStart:])
-	b.labels = original
-}
-
 func (b *snapshotBuilder) checkEstimate(charge int64) error {
 	next, ok := addEstimate(b.estimatedBytes, charge)
 	if !ok || b.maxBytes > 0 && next > b.maxBytes {
 		return ErrSnapshotLimit
 	}
 	return nil
+}
+
+func (b *snapshotBuilder) hashPreparedSeries(name string, labels []snapshotLabel) uint64 {
+	if b.hashSeries == nil {
+		return hashSnapshotSeries(name, b.commonLabels, labels)
+	}
+	return b.hashSeries(name, slices.Clone(labels))
 }
 
 func (b *snapshotBuilder) isDuplicate(hash uint64, familyID uint32, labels []snapshotLabel) bool {
@@ -590,10 +983,13 @@ func (b *snapshotBuilder) addSeries(hash uint64, ref seriesRef) {
 		b.series[hash] = ref
 		return
 	}
-	if b.collisionSeries == nil {
-		b.collisionSeries = make(map[uint64][]seriesRef)
+	refs, exists := b.collisionSeries[hash]
+	if !exists || len(refs) == cap(refs) {
+		panic("snapshot collision capacity was not reserved")
 	}
-	b.collisionSeries[hash] = append(b.collisionSeries[hash], ref)
+	refs = refs[:len(refs)+1]
+	refs[len(refs)-1] = ref
+	b.collisionSeries[hash] = refs
 }
 
 func (b *snapshotBuilder) Finish() (*snapshot, error) {
@@ -601,17 +997,72 @@ func (b *snapshotBuilder) Finish() (*snapshot, error) {
 		return nil, ErrSnapshotFinished
 	}
 	b.finished = true
+	labelDataBytes := b.commonLabelBytes
+	for _, label := range b.labels {
+		labelBytes, ok := addEstimate(int64(len(label.Name)), int64(len(label.Value)))
+		if !ok {
+			return nil, ErrSnapshotLimit
+		}
+		labelDataBytes, ok = addEstimate(labelDataBytes, labelBytes)
+		if !ok || labelDataBytes > int64(math.MaxInt) {
+			return nil, ErrSnapshotLimit
+		}
+	}
+	sortKeyBytes := int64(0)
+	for _, sample := range b.samples {
+		sampleKeyBytes, ok := snapshotLabelTupleKeySize(b.sampleLabels(sample))
+		if !ok {
+			return nil, ErrSnapshotLimit
+		}
+		sortKeyBytes, ok = addEstimate(sortKeyBytes, sampleKeyBytes)
+		if !ok || sortKeyBytes > int64(math.MaxInt) || sortKeyBytes > int64(math.MaxUint32) {
+			return nil, ErrSnapshotLimit
+		}
+	}
+	newBackingBytes := int64(0)
+	if labelDataBytes > 0 {
+		var ok bool
+		newBackingBytes, ok = addEstimate(labelDataBytes, snapshotArenaAllocationPadding)
+		if !ok {
+			return nil, ErrSnapshotLimit
+		}
+	}
+	if sortKeyBytes > 0 {
+		sortKeyBackingBytes, ok := addEstimate(sortKeyBytes, snapshotArenaAllocationPadding)
+		if !ok {
+			return nil, ErrSnapshotLimit
+		}
+		newBackingBytes, ok = addEstimate(newBackingBytes, sortKeyBackingBytes)
+		if !ok {
+			return nil, ErrSnapshotLimit
+		}
+	}
+	resultFamilyBytes, ok := multiplyEstimate(int64(len(b.families)), int64(unsafe.Sizeof(snapshotFamily{})))
+	if !ok {
+		return nil, ErrSnapshotLimit
+	}
+	newBackingBytes, ok = addEstimate(newBackingBytes, resultFamilyBytes)
+	if !ok || b.checkConstructionPeak(0, newBackingBytes) != nil {
+		return nil, ErrSnapshotLimit
+	}
 
+	sortKeyArena := make([]byte, 0, int(sortKeyBytes))
+	for i := range b.samples {
+		pending := &b.samples[i]
+		start := len(sortKeyArena)
+		sortKeyArena = appendSnapshotLabelTupleKey(sortKeyArena, b.sampleLabels(*pending))
+		pending.sortKeyStart = uint32(start)
+		pending.sortKeyLength = uint32(len(sortKeyArena) - start)
+	}
 	slices.SortFunc(b.samples, func(left, right builderSample) int {
 		leftFamily := b.families[left.familyID]
 		rightFamily := b.families[right.familyID]
-		if leftFamily.name < rightFamily.name {
-			return -1
+		if order := compareSnapshotStrings(leftFamily.name, rightFamily.name); order != 0 {
+			return order
 		}
-		if leftFamily.name > rightFamily.name {
-			return 1
-		}
-		return compareSnapshotLabels(b.sampleLabels(left), b.sampleLabels(right))
+		leftKey := sortKeyArena[int(left.sortKeyStart) : int(left.sortKeyStart)+int(left.sortKeyLength)]
+		rightKey := sortKeyArena[int(right.sortKeyStart) : int(right.sortKeyStart)+int(right.sortKeyLength)]
+		return bytes.Compare(leftKey, rightKey)
 	})
 
 	families := make([]snapshotFamily, 0, len(b.families))
@@ -627,7 +1078,10 @@ func (b *snapshotBuilder) Finish() (*snapshot, error) {
 		}
 		families[len(families)-1].SampleCount++
 		pending.familyID = 0
+		pending.sortKeyStart = 0
+		pending.sortKeyLength = 0
 	}
+	labelArena := compactSnapshotLabelBytes(b.commonLabels, b.labels, int(labelDataBytes))
 
 	result := &snapshot{
 		CapturedAt:     b.capturedAt,
@@ -636,6 +1090,7 @@ func (b *snapshotBuilder) Finish() (*snapshot, error) {
 		Samples:        b.samples,
 		Labels:         b.labels,
 		EstimatedBytes: b.estimatedBytes,
+		labelArena:     labelArena,
 	}
 	b.commonLabels = nil
 	b.families = nil
@@ -643,10 +1098,85 @@ func (b *snapshotBuilder) Finish() (*snapshot, error) {
 	b.samples = nil
 	b.labels = nil
 	b.series = nil
+	b.seriesCapacity = 0
 	b.collisionSeries = nil
+	b.collisionIndexCapacity = 0
+	b.collisionBucketCapacity = 0
+	b.familyIndexCapacity = 0
 	b.commonNames = nil
 	b.hashSeries = nil
+	b.ownedVariableBytes = 0
 	return result, nil
+}
+
+func compactSnapshotLabelBytes(commonLabels, labels []snapshotLabel, totalBytes int) string {
+	if totalBytes == 0 {
+		return ""
+	}
+	arenaBytes := make([]byte, totalBytes)
+	offset := 0
+	for _, collection := range [][]snapshotLabel{commonLabels, labels} {
+		for _, label := range collection {
+			offset += copy(arenaBytes[offset:], label.Name)
+			offset += copy(arenaBytes[offset:], label.Value)
+		}
+	}
+	arena := unsafe.String(unsafe.SliceData(arenaBytes), len(arenaBytes))
+	offset = 0
+	for _, collection := range [][]snapshotLabel{commonLabels, labels} {
+		for i := range collection {
+			nameLength := len(collection[i].Name)
+			valueLength := len(collection[i].Value)
+			collection[i].Name = arena[offset : offset+nameLength]
+			offset += nameLength
+			collection[i].Value = arena[offset : offset+valueLength]
+			offset += valueLength
+		}
+	}
+	return arena
+}
+
+func snapshotLabelTupleKeySize(labels []snapshotLabel) (int64, bool) {
+	total := int64(2)
+	for _, label := range labels {
+		for _, value := range []string{label.Name, label.Value} {
+			encodedBytes, ok := addEstimate(int64(len(value)), int64(strings.Count(value, "\x00")))
+			if !ok {
+				return 0, false
+			}
+			encodedBytes, ok = addEstimate(encodedBytes, 2)
+			if !ok {
+				return 0, false
+			}
+			total, ok = addEstimate(total, encodedBytes)
+			if !ok {
+				return 0, false
+			}
+		}
+	}
+	return total, true
+}
+
+func appendSnapshotLabelTupleKey(dst []byte, labels []snapshotLabel) []byte {
+	for _, label := range labels {
+		dst = appendSnapshotTupleString(dst, label.Name)
+		dst = appendSnapshotTupleString(dst, label.Value)
+	}
+	return append(dst, 0, 0)
+}
+
+func appendSnapshotTupleString(dst []byte, value string) []byte {
+	for {
+		nul := strings.IndexByte(value, 0)
+		if nul < 0 {
+			dst = append(dst, value...)
+			break
+		}
+		dst = append(dst, value[:nul]...)
+		dst = append(dst, 0, 0xff)
+		value = value[nul+1:]
+	}
+	return append(dst, 0, 0)
 }
 
 func (b *snapshotBuilder) sampleLabels(sample builderSample) []snapshotLabel {
@@ -989,17 +1519,11 @@ func compareSnapshotLabels(left, right []snapshotLabel) int {
 		limit = len(right)
 	}
 	for i := 0; i < limit; i++ {
-		if left[i].Name < right[i].Name {
-			return -1
+		if order := compareSnapshotStrings(left[i].Name, right[i].Name); order != 0 {
+			return order
 		}
-		if left[i].Name > right[i].Name {
-			return 1
-		}
-		if left[i].Value < right[i].Value {
-			return -1
-		}
-		if left[i].Value > right[i].Value {
-			return 1
+		if order := compareSnapshotStrings(left[i].Value, right[i].Value); order != 0 {
+			return order
 		}
 	}
 	if len(left) < len(right) {
@@ -1009,6 +1533,13 @@ func compareSnapshotLabels(left, right []snapshotLabel) int {
 		return 1
 	}
 	return 0
+}
+
+func compareSnapshotStrings(left, right string) int {
+	if len(left) == len(right) && unsafe.StringData(left) == unsafe.StringData(right) {
+		return 0
+	}
+	return strings.Compare(left, right)
 }
 
 func snapshotLabelsEqual(left, right []snapshotLabel) bool {

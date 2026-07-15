@@ -58,6 +58,20 @@ func BenchmarkLabeledCounterColdSnapshot100000Series(b *testing.B) {
 	}
 }
 
+func BenchmarkLabeledCounterColdSnapshot100000SeriesManyCollectors(b *testing.B) {
+	collectors := newTask5LabeledCounterCollectors(100, 1_000)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var err error
+		benchmarkLabeledSnapshotSink, err = buildTask5LabeledCounterSnapshots(collectors)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func BenchmarkLabeledCounterCollectToDiscard100000Series(b *testing.B) {
 	collector := newTask5LabeledCounterCollector(100_000)
 	appender := &allocationPairAppender{}

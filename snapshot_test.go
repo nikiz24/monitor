@@ -1,16 +1,20 @@
 package monitor
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"math"
 	"reflect"
+	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
+	"weak"
 
 	dto "github.com/prometheus/client_model/go"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -184,6 +188,102 @@ func TestSnapshotBuilderSortsCanonicalLayout(t *testing.T) {
 	}
 }
 
+func TestSnapshotLabelTupleEncodingPreservesLexicalOrder(t *testing.T) {
+	tuples := [][]snapshotLabel{
+		nil,
+		{{Name: "a", Value: ""}},
+		{{Name: "a", Value: "\x00"}},
+		{{Name: "a", Value: "\x00a"}},
+		{{Name: "a", Value: "\x01"}},
+		{{Name: "a", Value: "a"}},
+		{{Name: "a", Value: "a\x00"}},
+		{{Name: "a", Value: "aa"}},
+		{{Name: "a", Value: "é"}},
+		{{Name: "a", Value: "中"}},
+		{{Name: "a", Value: "x"}, {Name: "b", Value: ""}},
+		{{Name: "a", Value: "x"}, {Name: "b", Value: "\x00"}},
+	}
+	encoded := make([][]byte, len(tuples))
+	seen := make(map[string]int, len(tuples))
+	for i, tuple := range tuples {
+		size, ok := snapshotLabelTupleKeySize(tuple)
+		if !ok {
+			t.Fatalf("tuple %d size overflow", i)
+		}
+		encoded[i] = appendSnapshotLabelTupleKey(make([]byte, 0, size), tuple)
+		if int64(len(encoded[i])) != size {
+			t.Fatalf("tuple %d encoded size = %d, want %d", i, len(encoded[i]), size)
+		}
+		if previous, exists := seen[string(encoded[i])]; exists {
+			t.Fatalf("tuples %d and %d have the same encoding %x", previous, i, encoded[i])
+		}
+		seen[string(encoded[i])] = i
+	}
+	for left := range tuples {
+		for right := range tuples {
+			want := compareSnapshotLabels(tuples[left], tuples[right])
+			got := bytes.Compare(encoded[left], encoded[right])
+			if sign(got) != sign(want) {
+				t.Fatalf("encoded order tuple %d vs %d = %d, want %d", left, right, got, want)
+			}
+		}
+	}
+}
+
+func TestSnapshotBuilderTupleOrderingIsInsertionIndependent(t *testing.T) {
+	values := []string{"a\x00", "", "中", "\x01", "aa", "\x00a", "a", "é", "\x00"}
+	build := func(reverse bool) *snapshot {
+		b := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) { config.commonLabels = nil })
+		for i := range values {
+			index := i
+			if reverse {
+				index = len(values) - 1 - i
+			}
+			if err := b.AppendScalar("value", Gauge, float64(index), []SnapshotLabel{{Name: "key", Value: values[index]}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		result, err := b.Finish()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, sample := range result.Samples {
+			if sample.sortKeyStart != 0 || sample.sortKeyLength != 0 {
+				t.Fatalf("published sample %d retained sort key offset %d/%d", i, sample.sortKeyStart, sample.sortKeyLength)
+			}
+		}
+		return result
+	}
+
+	forward := build(false)
+	reverse := build(true)
+	if !reflect.DeepEqual(forward.Families, reverse.Families) || len(forward.Samples) != len(reverse.Samples) {
+		t.Fatalf("canonical family layout differs by insertion order:\nforward=%#v\nreverse=%#v", forward.Families, reverse.Families)
+	}
+	for i := range forward.Samples {
+		forwardLabels := sampleLabels(forward, forward.Samples[i])
+		reverseLabels := sampleLabels(reverse, reverse.Samples[i])
+		if forward.Samples[i].Value != reverse.Samples[i].Value ||
+			!reflect.DeepEqual(forward.Samples[i].Histogram, reverse.Samples[i].Histogram) ||
+			!reflect.DeepEqual(forwardLabels, reverseLabels) {
+			t.Fatalf("canonical sample %d differs by insertion order: forward=%v %#v reverse=%v %#v", i, forward.Samples[i].Value, forwardLabels, reverse.Samples[i].Value, reverseLabels)
+		}
+	}
+	if reflect.DeepEqual(forward.Labels, reverse.Labels) {
+		t.Fatal("test inputs did not exercise insertion-ordered physical label backing")
+	}
+}
+
+func sign(value int) int {
+	if value < 0 {
+		return -1
+	}
+	if value > 0 {
+		return 1
+	}
+	return 0
+}
+
 func TestSnapshotBuilderRejectsDuplicateSeriesButAllowsDifferentLabels(t *testing.T) {
 	b := newTestSnapshotBuilder(t)
 	if err := b.AppendScalar("requests", Counter, 1, []SnapshotLabel{{Name: "route", Value: "/a"}}); err != nil {
@@ -220,15 +320,152 @@ func TestSnapshotBuilderUsesExactComparisonForHashCollisions(t *testing.T) {
 	}
 }
 
+func TestSnapshotBuilderPlansFirstCollisionBacking(t *testing.T) {
+	b := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) {
+		config.commonLabels = nil
+		config.maxBytes = 1 << 20
+	})
+	b.hashSeries = func(string, []snapshotLabel) uint64 { return 7 }
+	if err := b.AppendScalar("value", Gauge, 1, []SnapshotLabel{{Name: "route", Value: "/a"}}); err != nil {
+		t.Fatal(err)
+	}
+	if b.collisionSeries != nil || b.collisionIndexCapacity != 0 {
+		t.Fatalf("primary series allocated collision backing: map=%v capacity=%d", b.collisionSeries, b.collisionIndexCapacity)
+	}
+	if err := b.AppendScalar("value", Gauge, 2, []SnapshotLabel{{Name: "route", Value: "/b"}}); err != nil {
+		t.Fatal(err)
+	}
+	if b.collisionIndexCapacity != 1 || len(b.collisionSeries) != 1 {
+		t.Fatalf("first collision index = len %d capacity %d, want 1/1", len(b.collisionSeries), b.collisionIndexCapacity)
+	}
+	if refs := b.collisionSeries[7]; len(refs) != 1 || cap(refs) != 1 {
+		t.Fatalf("first collision bucket = len %d capacity %d, want 1/1", len(refs), cap(refs))
+	}
+}
+
+func TestSnapshotBuilderGrowsCollisionBucketsGeometrically(t *testing.T) {
+	b := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) {
+		config.commonLabels = nil
+		config.maxBytes = 1 << 20
+	})
+	b.hashSeries = func(string, []snapshotLabel) uint64 { return 7 }
+	for i := 0; i < 10; i++ {
+		if err := b.AppendScalar("value", Gauge, float64(i), []SnapshotLabel{{Name: "series", Value: strconv.Itoa(i)}}); err != nil {
+			t.Fatalf("append %d: %v", i, err)
+		}
+		collisionCount := i
+		if collisionCount == 0 {
+			continue
+		}
+		wantCapacity := 1
+		for wantCapacity < collisionCount {
+			wantCapacity *= 2
+		}
+		refs := b.collisionSeries[7]
+		if len(refs) != collisionCount || cap(refs) != wantCapacity {
+			t.Fatalf("after append %d collision bucket = len %d capacity %d, want %d/%d", i, len(refs), cap(refs), collisionCount, wantCapacity)
+		}
+	}
+}
+
+func TestSnapshotBuilderRejectsCollisionGrowthAtomicallyBeforeAllocation(t *testing.T) {
+	b := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) { config.commonLabels = nil })
+	if err := b.reserveSnapshotCapacity(snapshotCapacityHint{
+		sampleCount:         8,
+		labelCount:          8,
+		labelDataBytes:      48,
+		maxSampleLabels:     1,
+		maxSampleLabelBytes: 6,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b.hashSeries = func(string, []snapshotLabel) uint64 { return 7 }
+	for _, value := range []string{"a", "b"} {
+		if err := b.AppendScalar("value", Gauge, 1, []SnapshotLabel{{Name: "route", Value: value}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	originalEstimate := b.estimatedBytes
+	originalLabels := append([]snapshotLabel(nil), b.labels...)
+	originalSamples := append([]builderSample(nil), b.samples...)
+	originalFamilies := append([]builderFamily(nil), b.families...)
+	originalSeries := len(b.series)
+	originalCollisionCapacity := b.collisionIndexCapacity
+	originalCollisionRefs := append([]seriesRef(nil), b.collisionSeries[7]...)
+	originalCollisionPointer := unsafe.SliceData(b.collisionSeries[7])
+	currentOwned, err := b.currentOwnedBackingBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextLogicalBytes := snapshotSampleEstimate + snapshotLabelEstimate + int64(len("route")) + 1
+	b.maxBytes = b.estimatedBytes + nextLogicalBytes + currentOwned
+
+	err = b.AppendScalar("value", Gauge, 2, []SnapshotLabel{{Name: "route", Value: "c"}})
+	if !errors.Is(err, ErrSnapshotLimit) {
+		t.Fatalf("collision growth error = %v, want ErrSnapshotLimit", err)
+	}
+	if b.estimatedBytes != originalEstimate || !reflect.DeepEqual(b.labels, originalLabels) ||
+		!reflect.DeepEqual(b.samples, originalSamples) || !reflect.DeepEqual(b.families, originalFamilies) ||
+		len(b.series) != originalSeries || b.collisionIndexCapacity != originalCollisionCapacity ||
+		!reflect.DeepEqual(b.collisionSeries[7], originalCollisionRefs) || unsafe.SliceData(b.collisionSeries[7]) != originalCollisionPointer {
+		t.Fatalf("rejected collision growth changed builder: estimate=%d labels=%#v samples=%#v families=%#v series=%d collision=%#v/%d",
+			b.estimatedBytes, b.labels, b.samples, b.families, len(b.series), b.collisionSeries[7], b.collisionIndexCapacity)
+	}
+}
+
+func TestSnapshotBuilderAcceptedCollisionPeakStaysWithinBudget(t *testing.T) {
+	const (
+		series = 1_024
+		budget = int64(2 << 20)
+	)
+	b := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) {
+		config.commonLabels = nil
+		config.maxBytes = budget
+	})
+	if err := b.reserveSnapshotCapacity(snapshotCapacityHint{
+		sampleCount:         series,
+		labelCount:          series,
+		labelDataBytes:      16 * series,
+		maxSampleLabels:     1,
+		maxSampleLabelBytes: 16,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b.hashSeries = func(string, []snapshotLabel) uint64 { return 7 }
+
+	runtime.GC()
+	previousGCPercent := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(previousGCPercent)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for i := 0; i < series; i++ {
+		if err := b.AppendScalar("value", Gauge, float64(i), []SnapshotLabel{{Name: "series", Value: strconv.Itoa(i)}}); err != nil {
+			t.Fatalf("append %d: %v", i, err)
+		}
+	}
+	runtime.ReadMemStats(&after)
+	if allocated := int64(after.TotalAlloc - before.TotalAlloc); allocated > budget {
+		t.Fatalf("accepted collision construction allocated %d bytes under %d-byte budget", allocated, budget)
+	}
+	if refs := b.collisionSeries[7]; len(refs) != series-1 || cap(refs) != series {
+		t.Fatalf("accepted collision bucket = len %d capacity %d, want %d/%d", len(refs), cap(refs), series-1, series)
+	}
+	if b.collisionIndexCapacity != 1 || b.collisionBucketCapacity != series {
+		t.Fatalf("accepted collision tracked capacities = index %d buckets %d, want 1/%d", b.collisionIndexCapacity, b.collisionBucketCapacity, series)
+	}
+	runtime.KeepAlive(b)
+}
+
 func TestSnapshotBuilderInternsFamilyNameOnce(t *testing.T) {
 	const sampleCount = 256
 	metricName := "metric_" + strings.Repeat("x", 8<<10)
 	qualifiedName := "app_test_" + metricName
 	perSample := snapshotSampleEstimate + snapshotLabelEstimate + int64(len("series")) + int64(len(strconv.Itoa(sampleCount)))
-	budget := snapshotBaseEstimate + snapshotFamilyEstimate + int64(len(qualifiedName)) + sampleCount*perSample
+	logicalBudget := snapshotBaseEstimate + snapshotFamilyEstimate + int64(len(qualifiedName)) + sampleCount*perSample
+	const constructionBudget = int64(1 << 20)
 	b := newTestSnapshotBuilder(t, func(c *snapshotBuildConfig) {
 		c.commonLabels = nil
-		c.maxBytes = budget
+		c.maxBytes = constructionBudget
 	})
 
 	for i := 0; i < sampleCount; i++ {
@@ -242,8 +479,8 @@ func TestSnapshotBuilderInternsFamilyNameOnce(t *testing.T) {
 	if got := retainedBuilderFamilyNameBackings(b); got != 1 {
 		t.Fatalf("builder retained %d distinct family-name backings for one family, want 1", got)
 	}
-	if b.estimatedBytes > budget {
-		t.Fatalf("estimated bytes = %d, budget = %d", b.estimatedBytes, budget)
+	if b.estimatedBytes > logicalBudget {
+		t.Fatalf("estimated bytes = %d, logical budget = %d", b.estimatedBytes, logicalBudget)
 	}
 	if _, retained := reflect.TypeOf(builderSample{}).FieldByName("metricType"); retained {
 		t.Fatal("builderSample retains a per-series metric type; want type interned only in builderFamily")
@@ -407,6 +644,43 @@ func TestSnapshotBuilderRejectsCommonLabelsBeforeCopying(t *testing.T) {
 	}
 }
 
+func TestSnapshotBuilderRejectsCommonLabelConstructionPeakBeforeAllocation(t *testing.T) {
+	const (
+		labelCount = 4_000
+		budget     = int64(1 << 20)
+	)
+	labels := make([]SnapshotLabel, labelCount)
+	logicalBytes := snapshotBaseEstimate
+	for i := range labels {
+		labels[i] = SnapshotLabel{Name: "label_" + strconv.Itoa(i), Value: "value"}
+		logicalBytes += snapshotLabelEstimate + int64(len(labels[i].Name)+len(labels[i].Value))
+	}
+	if logicalBytes >= budget {
+		t.Fatalf("test logical bytes = %d, want below construction budget %d", logicalBytes, budget)
+	}
+	config := snapshotBuildConfig{
+		namespace:    "app",
+		subsystem:    "test",
+		commonLabels: labels,
+		maxBytes:     budget,
+	}
+
+	runtime.GC()
+	previousGCPercent := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(previousGCPercent)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	builder, err := newSnapshotBuilder(config)
+	runtime.ReadMemStats(&after)
+	if builder != nil || !errors.Is(err, ErrSnapshotLimit) {
+		t.Fatalf("builder returned=%t error=%v, want nil ErrSnapshotLimit for construction peak", builder != nil, err)
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 64<<10 {
+		t.Fatalf("rejected common-label construction allocated %d bytes, want at most %d", allocated, uint64(64<<10))
+	}
+	runtime.KeepAlive(labels)
+}
+
 func TestSnapshotBuilderEnforcesFullLabelLimits(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -455,10 +729,14 @@ func TestSnapshotBuilderLimitIsAtomic(t *testing.T) {
 	if err := b.AppendScalar("kept", Gauge, 1, nil); err != nil {
 		t.Fatal(err)
 	}
+	constructionBudget := b.maxBytes
 	b.maxBytes = b.estimatedBytes + 1
 	if err := b.AppendScalar("rejected", Gauge, 2, []SnapshotLabel{{Name: "large", Value: "a large value"}}); !errors.Is(err, ErrSnapshotLimit) {
 		t.Fatalf("limit error = %v, want ErrSnapshotLimit", err)
 	}
+	// The reduced limit proves logical rejection; restore the construction
+	// budget before Finish accounts for already-owned backing.
+	b.maxBytes = constructionBudget
 	s, err := b.Finish()
 	if err != nil {
 		t.Fatal(err)
@@ -519,8 +797,9 @@ func TestSnapshotBuilderDuplicatePublicRollbackRestoresLabelBacking(t *testing.T
 	}
 }
 
-func TestSnapshotBuilderBaseEstimateBoundaries(t *testing.T) {
+func TestSnapshotBuilderLogicalEstimateBoundaries(t *testing.T) {
 	const conservativeBase = int64(256)
+	const constructionBudget = int64(1 << 20)
 	config := snapshotBuildConfig{
 		capturedAt: time.Unix(1_700_000_000, 123),
 		namespace:  "app",
@@ -532,10 +811,13 @@ func TestSnapshotBuilderBaseEstimateBoundaries(t *testing.T) {
 		t.Fatalf("below-base builder=%v error=%v, want nil ErrSnapshotLimit", b, err)
 	}
 
-	config.maxBytes = conservativeBase
+	config.maxBytes = constructionBudget
 	b, err := newSnapshotBuilder(config)
 	if err != nil {
-		t.Fatalf("exact-base builder rejected: %v", err)
+		t.Fatalf("builder for exact-base logical estimate rejected: %v", err)
+	}
+	if b.estimatedBytes != conservativeBase {
+		t.Fatalf("empty builder estimate = %d, want exact logical base %d", b.estimatedBytes, conservativeBase)
 	}
 	empty, err := b.Finish()
 	if err != nil {
@@ -558,7 +840,7 @@ func TestSnapshotBuilderBaseEstimateBoundaries(t *testing.T) {
 		t.Fatalf("rejected append changed builder: estimate=%d families=%#v samples=%#v labels=%#v series=%#v", b.estimatedBytes, b.families, b.samples, b.labels, b.series)
 	}
 
-	config.maxBytes = conservativeBase + firstCharge
+	config.maxBytes = constructionBudget
 	b, err = newSnapshotBuilder(config)
 	if err != nil {
 		t.Fatal(err)
@@ -570,9 +852,34 @@ func TestSnapshotBuilderBaseEstimateBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.EstimatedBytes != config.maxBytes || len(first.Families) != 1 || len(first.Samples) != 1 {
-		t.Fatalf("first snapshot=%#v, want one sample at %d estimated bytes", first, config.maxBytes)
+	wantEstimate := conservativeBase + firstCharge
+	if first.EstimatedBytes != wantEstimate || len(first.Families) != 1 || len(first.Samples) != 1 {
+		t.Fatalf("first snapshot=%#v, want one sample at logical estimate %d", first, wantEstimate)
 	}
+}
+
+func TestSnapshotBuilderRejectsHugeMetricNameBeforeQualifiedNameAllocation(t *testing.T) {
+	const budget = int64(1 << 20)
+	b := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) {
+		config.commonLabels = nil
+		config.maxBytes = budget
+	})
+	metricName := "metric_" + strings.Repeat("x", 8<<20)
+
+	runtime.GC()
+	previousGCPercent := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(previousGCPercent)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	err := b.AppendScalar(metricName, Gauge, 1, nil)
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, ErrSnapshotLimit) {
+		t.Fatalf("append error = %v, want ErrSnapshotLimit", err)
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 64<<10 {
+		t.Fatalf("huge-name rejection allocated %d bytes, want at most %d before qualified-name copy", allocated, uint64(64<<10))
+	}
+	runtime.KeepAlive(metricName)
 }
 
 func TestSnapshotBuilderEnforcesUint16FullLabelCount(t *testing.T) {
@@ -678,6 +985,59 @@ func TestSnapshotBuilderCopiesValidatedStringHeadersWithoutCloning(t *testing.T)
 	}
 }
 
+func TestSnapshotBuilderCompactsLargeLabelBackingsIntoOwnedArena(t *testing.T) {
+	result, commonBacking, sampleBacking := buildSnapshotFromLargeLabelBackings(t)
+	for i := 0; i < 3; i++ {
+		runtime.GC()
+	}
+	if commonBacking.Value() != nil || sampleBacking.Value() != nil {
+		t.Fatal("published snapshot retained a large source backing through a short label substring")
+	}
+
+	arena := reflect.ValueOf(result).Elem().FieldByName("labelArena")
+	if !arena.IsValid() || arena.Kind() != reflect.String {
+		t.Fatal("snapshot does not explicitly own an immutable compact label arena")
+	}
+	if got, want := arena.Len(), len("common")+1+len("route")+1; got != want {
+		t.Fatalf("compact arena bytes = %d, want %d", got, want)
+	}
+	if result.CommonLabels[0].Value != "c" || sampleLabels(result, result.Samples[0])[0].Value != "s" {
+		t.Fatalf("snapshot labels changed after source collection: common=%#v sample=%#v", result.CommonLabels, sampleLabels(result, result.Samples[0]))
+	}
+	runtime.KeepAlive(result)
+}
+
+func buildSnapshotFromLargeLabelBackings(t *testing.T) (*snapshot, weak.Pointer[byte], weak.Pointer[byte]) {
+	t.Helper()
+	commonSource := make([]byte, 8<<20)
+	sampleSource := make([]byte, 8<<20)
+	commonSource[0] = 'c'
+	sampleSource[0] = 's'
+	commonBacking := weak.Make(unsafe.SliceData(commonSource))
+	sampleBacking := weak.Make(unsafe.SliceData(sampleSource))
+	commonValue := unsafe.String(unsafe.SliceData(commonSource), 1)
+	sampleValue := unsafe.String(unsafe.SliceData(sampleSource), 1)
+
+	b, err := newSnapshotBuilder(snapshotBuildConfig{
+		capturedAt:   time.Unix(1_700_000_000, 0),
+		namespace:    "app",
+		subsystem:    "test",
+		commonLabels: []SnapshotLabel{{Name: "common", Value: commonValue}},
+		maxBytes:     1 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.AppendScalar("value", Gauge, 1, []SnapshotLabel{{Name: "route", Value: sampleValue}}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := b.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result, commonBacking, sampleBacking
+}
+
 func TestLegacySnapshotLabelAdaptersCopyHeadersWithoutCloning(t *testing.T) {
 	name := strings.Repeat("legacy_name", 4)
 	value := strings.Repeat("legacy_value", 4)
@@ -753,9 +1113,10 @@ func TestSnapshotBuilderFinishTransfersSampleAndLabelBacking(t *testing.T) {
 
 func TestSnapshotBuilderPrivateCapacityHintRejectsBeforeAllocation(t *testing.T) {
 	tests := []struct {
-		name   string
-		mutate func(*snapshotBuildConfig)
-		hint   snapshotCapacityHint
+		name              string
+		mutate            func(*snapshotBuildConfig)
+		operationMaxBytes int64
+		hint              snapshotCapacityHint
 	}{
 		{
 			name: "negative",
@@ -773,9 +1134,9 @@ func TestSnapshotBuilderPrivateCapacityHintRejectsBeforeAllocation(t *testing.T)
 			name: "structural byte minimum",
 			mutate: func(config *snapshotBuildConfig) {
 				config.commonLabels = nil
-				config.maxBytes = snapshotBaseEstimate + snapshotSampleEstimate - 1
 			},
-			hint: snapshotCapacityHint{sampleCount: 1},
+			operationMaxBytes: snapshotBaseEstimate + snapshotSampleEstimate - 1,
+			hint:              snapshotCapacityHint{sampleCount: 1},
 		},
 		{
 			name: "configured label count",
@@ -816,6 +1177,9 @@ func TestSnapshotBuilderPrivateCapacityHintRejectsBeforeAllocation(t *testing.T)
 					tt.mutate(config)
 				}
 			})
+			if tt.operationMaxBytes > 0 {
+				b.maxBytes = tt.operationMaxBytes
+			}
 			originalSampleCap := cap(b.samples)
 			originalLabelCap := cap(b.labels)
 			originalSeries := b.series
@@ -870,6 +1234,92 @@ func TestSnapshotBuilderPrivateCapacityHintReservesWithoutBypassingValidation(t 
 	}
 }
 
+func TestSnapshotBuilderRejectsCapacityGrowthBeforeConstructionPeak(t *testing.T) {
+	t.Run("private reserve", func(t *testing.T) {
+		b := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) {
+			config.commonLabels = nil
+			config.maxBytes = 1 << 20
+		})
+		originalSampleCap := cap(b.samples)
+		originalSeriesCapacity := b.seriesCapacity
+		err := b.reserveSnapshotCapacity(snapshotCapacityHint{sampleCount: 4_000})
+		if !errors.Is(err, ErrSnapshotLimit) {
+			t.Fatalf("reserve error = %v, want ErrSnapshotLimit before construction peak", err)
+		}
+		if cap(b.samples) != originalSampleCap || b.seriesCapacity != originalSeriesCapacity {
+			t.Fatalf("rejected reserve changed capacity: samples=%d series=%d", cap(b.samples), b.seriesCapacity)
+		}
+	})
+
+	t.Run("public fallback", func(t *testing.T) {
+		b := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) { config.commonLabels = nil })
+		if err := b.AppendScalar("first", Gauge, 1, nil); err != nil {
+			t.Fatal(err)
+		}
+		originalSampleCap := cap(b.samples)
+		originalSeriesCapacity := b.seriesCapacity
+		b.maxBytes = b.estimatedBytes + snapshotSampleEstimate + snapshotFamilyEstimate + int64(len("app_test_second"))
+		err := b.AppendScalar("second", Gauge, 2, nil)
+		if !errors.Is(err, ErrSnapshotLimit) {
+			t.Fatalf("fallback error = %v, want ErrSnapshotLimit before slice/map growth", err)
+		}
+		if cap(b.samples) != originalSampleCap || b.seriesCapacity != originalSeriesCapacity {
+			t.Fatalf("rejected fallback changed capacity: samples=%d series=%d", cap(b.samples), b.seriesCapacity)
+		}
+	})
+}
+
+func TestSnapshotBuilderAcceptedCapacityPeakStaysWithinBudget(t *testing.T) {
+	const budget = int64(2 << 20)
+	b := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) {
+		config.commonLabels = nil
+		config.maxBytes = budget
+	})
+	runtime.GC()
+	previousGCPercent := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(previousGCPercent)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	if err := b.reserveSnapshotCapacity(snapshotCapacityHint{sampleCount: 4_000}); err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&after)
+	if allocated := int64(after.TotalAlloc - before.TotalAlloc); allocated > budget {
+		t.Fatalf("accepted reserve allocated %d bytes under %d-byte construction budget", allocated, budget)
+	}
+}
+
+func TestSnapshotBuilderFinishChargesTupleAndCompactArenasBeforeAllocation(t *testing.T) {
+	b := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) { config.commonLabels = nil })
+	value := strings.Repeat("x", 128<<10)
+	if err := b.AppendScalar("value", Gauge, 1, []SnapshotLabel{{Name: "payload", Value: value}}); err != nil {
+		t.Fatal(err)
+	}
+	currentOwned, err := b.currentOwnedBackingBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	compactArenaBytes := int64(len("payload")+len(value)) + snapshotArenaAllocationPadding
+	resultFamilyBytes := int64(len(b.families)) * int64(unsafe.Sizeof(snapshotFamily{}))
+	maxWithoutTupleArena := b.estimatedBytes + currentOwned + compactArenaBytes + resultFamilyBytes
+	b.maxBytes = maxWithoutTupleArena
+
+	runtime.GC()
+	previousGCPercent := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(previousGCPercent)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	result, err := b.Finish()
+	runtime.ReadMemStats(&after)
+	if result != nil || !errors.Is(err, ErrSnapshotLimit) {
+		t.Fatalf("Finish result=%v error=%v, want nil ErrSnapshotLimit for tuple arena peak", result, err)
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 64<<10 {
+		t.Fatalf("rejected Finish allocated %d bytes, want at most %d before either arena", allocated, uint64(64<<10))
+	}
+	runtime.KeepAlive(value)
+}
+
 func TestSnapshotBuilderRejectsMalformedStructuredHistogram(t *testing.T) {
 	b := newTestSnapshotBuilder(t)
 	if err := b.AppendHistogram("latency", nil, nil); !errors.Is(err, ErrMalformedHistogram) {
@@ -886,8 +1336,8 @@ func TestSnapshotBuilderRejectsHugeHistogramBeforeCopying(t *testing.T) {
 	rejectionAllocs := func(histogram *dto.Histogram) float64 {
 		b := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) {
 			config.commonLabels = nil
-			config.maxBytes = snapshotBaseEstimate
 		})
+		b.maxBytes = snapshotBaseEstimate
 		var err error
 		allocs := testing.AllocsPerRun(3, func() {
 			err = b.AppendHistogram("latency", histogram, nil)
@@ -966,7 +1416,7 @@ func TestSnapshotBuilderRejectsHugeHistogramAtomicallyBeforeCopying(t *testing.T
 	}
 }
 
-func TestSnapshotHistogramEstimateBoundariesAndOverflow(t *testing.T) {
+func TestSnapshotHistogramLogicalEstimateBoundariesAndOverflow(t *testing.T) {
 	histogram := testClassicHistogram(2, true)
 	normalizedBuckets, dtoBytes, err := validateAndEstimateSnapshotHistogram(histogram)
 	if err != nil {
@@ -999,7 +1449,7 @@ func TestSnapshotHistogramEstimateBoundariesAndOverflow(t *testing.T) {
 
 	exact := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) {
 		config.commonLabels = nil
-		config.maxBytes = snapshotBaseEstimate + charge
+		config.maxBytes = 1 << 20
 	})
 	if err := exact.AppendHistogram("latency", histogram, nil); err != nil {
 		t.Fatalf("exact-boundary histogram rejected: %v", err)
