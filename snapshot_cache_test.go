@@ -517,6 +517,57 @@ func TestSnapshotCacheLeaseRetainsOnlySelectedPayload(t *testing.T) {
 	}
 }
 
+func TestSnapshotCacheReplacementLeaseRetainsOnlySelectedPayload(t *testing.T) {
+	for _, gzip := range []bool{false, true} {
+		name := "text"
+		if gzip {
+			name = "gzip"
+		}
+		t.Run(name, func(t *testing.T) {
+			cache := newSnapshotCache(time.Hour, nil)
+			var refs weakSnapshotPayloadRefs
+			t.Run("active", func(t *testing.T) {
+				refs = exerciseReplacementLease(t, cache, gzip)
+			})
+			if got := cache.retiredGenerations; got != 0 {
+				t.Fatalf("retired generations after release = %d, want 0", got)
+			}
+			// snapshotLease is tiny and pointer-free, so its weak pointer may share
+			// an allocation batch with the live replacement lease.
+			cache.Close()
+			forceTwoGCs()
+			if !refs.selected(gzip).cleared() {
+				t.Fatal("selected payload backing remains reachable after final release and caller drop")
+			}
+			if refs.lease.Value() != nil {
+				t.Fatal("lease state remains reachable after final release and closure drop")
+			}
+		})
+	}
+}
+
+//go:noinline
+func exerciseReplacementLease(t *testing.T, cache *snapshotCache, gzip bool) weakSnapshotPayloadRefs {
+	t.Helper()
+	lease, replacement := publishAcquireAndReplaceWeakPayload(t, cache, gzip)
+	forceTwoGCs()
+	assertLeaseRetainsOnlySelectedPayload(t, lease, gzip)
+	if got := cache.current.Load(); got != replacement {
+		t.Fatal("replacement publication is not current")
+	}
+	if got := cache.retiredGenerations; got != 1 {
+		t.Fatalf("retired generations before release = %d, want 1", got)
+	}
+
+	lease.release()
+	lease.release()
+	refs := lease.refs
+	lease.release = nil
+	lease.payload = nil
+	lease = activeWeakPayloadLease{}
+	return refs
+}
+
 func TestSnapshotCacheCloseWithActiveLeaseRetainsOnlySelectedPayload(t *testing.T) {
 	cache := newSnapshotCache(time.Hour, nil)
 	lease := publishAcquireAndRetireWeakPayload(t, cache, true, true)
@@ -584,10 +635,10 @@ func TestSnapshotCacheCloseClearsManagerOwningClosuresWithActiveLease(t *testing
 
 func TestSnapshotCacheFailedThirdPublicationIsCollectibleAndNotCached(t *testing.T) {
 	base := time.Unix(100, 0)
-	var weakFailed weak.Pointer[snapshot]
+	var weakFailed weakSnapshotStorageRefs
 	cache := newSnapshotCache(time.Hour, func(context.Context) (*snapshot, error) {
-		built := &snapshot{textPayload: make([]byte, 1<<20)}
-		weakFailed = weak.Make(built)
+		built, refs := newWeakTrackedSnapshot()
+		weakFailed = refs
 		return built, nil
 	})
 	cache.now = func() time.Time { return base }
@@ -611,14 +662,19 @@ func TestSnapshotCacheFailedThirdPublicationIsCollectibleAndNotCached(t *testing
 	}
 
 	cache.now = func() time.Time { return base.Add(time.Hour) }
-	assertFailedPublicationOwnsSnapshot(t, cache)
+	generationBefore := cache.nextGeneration.Load()
+	assertFailedPublicationOwnsAllSnapshotBacking(t, cache, &weakFailed)
 	if got := cache.current.Load(); got != second {
 		t.Fatal("failed third publication entered cache")
 	}
-	forceTwoGCs()
-	if weakFailed.Value() != nil {
-		t.Fatal("failed third publication remains reachable after error was dropped")
+	if got := cache.nextGeneration.Load(); got != generationBefore {
+		t.Fatalf("failed publication advanced generation from %d to %d", generationBefore, got)
 	}
+	if got := cache.retiredGenerations; got != 1 {
+		t.Fatalf("failed publication changed retired generations to %d, want 1", got)
+	}
+	forceTwoGCs()
+	assertWeakSnapshotStorageCleared(t, weakFailed)
 
 	releaseFirst()
 	releaseSecond()
@@ -750,13 +806,17 @@ type weakPayloadBacking struct {
 
 func (b weakPayloadBacking) cleared() bool { return b.pointer.Value() == nil }
 
-type weakSnapshotPayloadRefs struct {
+type weakSnapshotStorageRefs struct {
 	snapshot  weak.Pointer[snapshot]
-	lease     weak.Pointer[snapshotLease]
 	canonical weak.Pointer[snapshotFamily]
 	arena     weak.Pointer[byte]
 	text      weakPayloadBacking
 	gzip      weakPayloadBacking
+}
+
+type weakSnapshotPayloadRefs struct {
+	weakSnapshotStorageRefs
+	lease weak.Pointer[snapshotLease]
 }
 
 func (r weakSnapshotPayloadRefs) selected(gzip bool) weakPayloadBacking {
@@ -781,6 +841,50 @@ type activeWeakPayloadLease struct {
 
 func publishAcquireAndRetireWeakPayload(t *testing.T, cache *snapshotCache, gzip, closeCache bool) activeWeakPayloadLease {
 	t.Helper()
+	built, storageRefs := newWeakTrackedSnapshot()
+	entry, err := cache.publish(built)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refs := weakSnapshotPayloadRefs{
+		weakSnapshotStorageRefs: storageRefs,
+		lease:                   weak.Make(entry.snapshotLease),
+	}
+	payload, release, err := cache.acquirePayload(entry, gzip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if closeCache {
+		cache.Close()
+	} else {
+		cache.expire(entry.generation)
+	}
+	return activeWeakPayloadLease{refs: refs, payload: payload, release: release}
+}
+
+func publishAcquireAndReplaceWeakPayload(t *testing.T, cache *snapshotCache, gzip bool) (activeWeakPayloadLease, *cachedSnapshot) {
+	t.Helper()
+	built, storageRefs := newWeakTrackedSnapshot()
+	entry, err := cache.publish(built)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refs := weakSnapshotPayloadRefs{
+		weakSnapshotStorageRefs: storageRefs,
+		lease:                   weak.Make(entry.snapshotLease),
+	}
+	payload, release, err := cache.acquirePayload(entry, gzip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := cache.publish(&snapshot{textPayload: []byte("replacement")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return activeWeakPayloadLease{refs: refs, payload: payload, release: release}, replacement
+}
+
+func newWeakTrackedSnapshot() (*snapshot, weakSnapshotStorageRefs) {
 	families := make([]snapshotFamily, 16_384)
 	families[0].Name = "independent-canonical-backing"
 	arenaSource := make([]byte, 1<<20)
@@ -796,28 +900,14 @@ func publishAcquireAndRetireWeakPayload(t *testing.T, cache *snapshotCache, gzip
 		textPayload: textPayload,
 		gzipPayload: gzipPayload,
 	}
-	entry, err := cache.publish(built)
-	if err != nil {
-		t.Fatal(err)
-	}
-	refs := weakSnapshotPayloadRefs{
+	refs := weakSnapshotStorageRefs{
 		snapshot:  weak.Make(built),
-		lease:     weak.Make(entry.snapshotLease),
 		canonical: weak.Make(unsafe.SliceData(families)),
 		arena:     weak.Make(unsafe.StringData(arena)),
 		text:      weakPayloadBacking{pointer: weak.Make(unsafe.SliceData(textPayload))},
 		gzip:      weakPayloadBacking{pointer: weak.Make(unsafe.SliceData(gzipPayload))},
 	}
-	payload, release, err := cache.acquirePayload(entry, gzip)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if closeCache {
-		cache.Close()
-	} else {
-		cache.expire(entry.generation)
-	}
-	return activeWeakPayloadLease{refs: refs, payload: payload, release: release}
+	return built, refs
 }
 
 func assertLeaseRetainsOnlySelectedPayload(t *testing.T, lease activeWeakPayloadLease, gzip bool) {
@@ -894,7 +984,7 @@ func publishWeakSnapshotWithArena(t *testing.T, cache *snapshotCache) (weak.Poin
 	return weakSnapshot, weakPayload, weakArena
 }
 
-func assertFailedPublicationOwnsSnapshot(t *testing.T, cache *snapshotCache) {
+func assertFailedPublicationOwnsAllSnapshotBacking(t *testing.T, cache *snapshotCache, refs *weakSnapshotStorageRefs) {
 	t.Helper()
 	got, err := cache.Get(context.Background(), cachePush)
 	if got != nil {
@@ -906,6 +996,48 @@ func assertFailedPublicationOwnsSnapshot(t *testing.T, cache *snapshotCache) {
 	}
 	if publishErr.snapshot == nil {
 		t.Fatal("snapshotPublishError did not retain built snapshot for caller fallback")
+	}
+	forceTwoGCs()
+	assertWeakSnapshotStorageAlive(t, *refs)
+	runtime.KeepAlive(err)
+	runtime.KeepAlive(publishErr)
+}
+
+func assertWeakSnapshotStorageAlive(t *testing.T, refs weakSnapshotStorageRefs) {
+	t.Helper()
+	if refs.snapshot.Value() == nil {
+		t.Fatal("snapshot object was collected while snapshotPublishError was held")
+	}
+	if refs.canonical.Value() == nil {
+		t.Fatal("canonical family backing was collected while snapshotPublishError was held")
+	}
+	if refs.arena.Value() == nil {
+		t.Fatal("label arena was collected while snapshotPublishError was held")
+	}
+	if refs.text.cleared() {
+		t.Fatal("text payload was collected while snapshotPublishError was held")
+	}
+	if refs.gzip.cleared() {
+		t.Fatal("gzip payload was collected while snapshotPublishError was held")
+	}
+}
+
+func assertWeakSnapshotStorageCleared(t *testing.T, refs weakSnapshotStorageRefs) {
+	t.Helper()
+	if refs.snapshot.Value() != nil {
+		t.Fatal("failed-publication snapshot object remains reachable after error was dropped")
+	}
+	if refs.canonical.Value() != nil {
+		t.Fatal("failed-publication canonical family backing remains reachable after error was dropped")
+	}
+	if refs.arena.Value() != nil {
+		t.Fatal("failed-publication label arena remains reachable after error was dropped")
+	}
+	if !refs.text.cleared() {
+		t.Fatal("failed-publication text payload remains reachable after error was dropped")
+	}
+	if !refs.gzip.cleared() {
+		t.Fatal("failed-publication gzip payload remains reachable after error was dropped")
 	}
 }
 
