@@ -125,6 +125,28 @@ func newSnapshotOnlyManager(t *testing.T, collectors ...Collector) *managerImpl 
 	return impl
 }
 
+func newExporterSnapshotOnlyManager(t *testing.T, collectors ...Collector) *managerImpl {
+	t.Helper()
+	mgr, err := NewManager(Config{
+		Namespace:   "app",
+		Subsystem:   "test",
+		ServiceName: "svc",
+		InstanceIP:  "127.0.0.1",
+		PrometheusExporter: &PrometheusExporterConfig{
+			ListenAddress: "127.0.0.1:0",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	impl := mgr.(*managerImpl)
+	t.Cleanup(impl.Stop)
+	for _, collector := range collectors {
+		impl.RegisterCollector(collector)
+	}
+	return impl
+}
+
 func sampleLabels(s *snapshot, sample snapshotSample) []snapshotLabel {
 	start := int(sample.LabelStart)
 	return s.Labels[start : start+int(sample.LabelCount)]
@@ -1975,7 +1997,7 @@ func TestBusinessCollectorsCannotInjectInternalMetricFamilies(t *testing.T) {
 						MetricType: Counter,
 					}}}
 				}
-				manager := newSnapshotOnlyManager(t, collector)
+				manager := newExporterSnapshotOnlyManager(t, collector)
 				if built, err := manager.buildSnapshot(context.Background()); built != nil || !errors.Is(err, ErrReservedMetricName) {
 					t.Fatalf("snapshot/error = %#v/%v, want nil ErrReservedMetricName", built, err)
 				}

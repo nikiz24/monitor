@@ -146,12 +146,14 @@ renames the SDK's `instance` label to `exported_instance` when it supplies its
 own target label, so pull labels no longer match Remote Write labels.
 
 The system-reserved labels are `__name__`, `_instance_`, `instance`, `_target_`,
-`le`, and `quantile`. `CustomLabels` additionally cannot use the fixed
-self-metric dimensions `result`, `kind`, `consumer`, `code`, or `reason`.
-Duplicate labels and conflicts between custom and business labels are rejected.
+`le`, and `quantile`. When `PrometheusExporter` is enabled, `CustomLabels`
+additionally cannot use the fixed self-metric dimensions `result`, `kind`,
+`consumer`, `code`, or `reason`. Those names remain valid business labels on
+other metric families. Duplicate labels and conflicts between custom and
+business labels are rejected.
 
-The following 11 self-metric families are SDK-owned and cannot be registered by
-business collectors:
+When `PrometheusExporter` is enabled, the following 11 self-metric families are
+SDK-owned and cannot be registered by business collectors:
 
 ```text
 monitor_snapshot_builds_total
@@ -166,6 +168,10 @@ monitor_dropped_series_total
 monitor_remote_write_batches_total
 monitor_remote_write_batch_series
 ```
+
+Push-only managers preserve the legacy Remote Write profile: they do not emit
+SDK self metrics, so the raw family and dimension names above remain available
+to business collectors and `CustomLabels` in that mode.
 
 Checked APIs such as `TryAddCounter`, `TryIncrementLabeledCounter`,
 `TrySetLabeledCounter`, and `RegisterCollector` return validation or ownership

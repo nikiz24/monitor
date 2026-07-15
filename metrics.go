@@ -173,12 +173,6 @@ func NewManager(config Config) (Manager, error) {
 		config.InstanceIP = ip
 	}
 
-	commonLabels, err := exportedCommonLabels(config)
-	if err != nil {
-		return nil, err
-	}
-	config.CustomLabels = cloneStringMap(config.CustomLabels)
-
 	var exporterConfig *PrometheusExporterConfig
 	if config.PrometheusExporter != nil {
 		normalized, err := normalizeExporterConfig(config.PrometheusExporter)
@@ -186,7 +180,16 @@ func NewManager(config Config) (Manager, error) {
 			return nil, err
 		}
 		exporterConfig = &normalized
+		if err := validateExporterCustomLabels(config.CustomLabels); err != nil {
+			return nil, err
+		}
 	}
+
+	commonLabels, err := exportedCommonLabels(config)
+	if err != nil {
+		return nil, err
+	}
+	config.CustomLabels = cloneStringMap(config.CustomLabels)
 
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -216,9 +219,12 @@ func NewManager(config Config) (Manager, error) {
 			tlsServers:      append([]string(nil), config.DNSTLSServers...),
 			dohEndpoints:    append([]string(nil), config.DNSDoHEndpoints...),
 		},
-		dnsCache:          make(map[string]dnsCacheEntry),
-		lookupIP:          net.DefaultResolver.LookupIP,
-		registrationToken: &collectorRegistrationToken{limited: exporterConfig != nil},
+		dnsCache: make(map[string]dnsCacheEntry),
+		lookupIP: net.DefaultResolver.LookupIP,
+		registrationToken: &collectorRegistrationToken{
+			limited:                 exporterConfig != nil,
+			reserveInternalFamilies: exporterConfig != nil,
+		},
 	}
 	mgr.registrationToken.labelNames = make([]string, len(commonLabels))
 	for i, label := range commonLabels {
@@ -293,12 +299,6 @@ func (m *managerImpl) registerCollector(collector Collector) error {
 	if m.stopped {
 		m.registrationMu.Unlock()
 		return ErrManagerStopped
-	}
-	if validator, ok := collector.(businessFamilyValidator); ok {
-		if err := validator.validateBusinessFamilies(); err != nil {
-			m.registrationMu.Unlock()
-			return err
-		}
 	}
 	if registered, ok := collector.(managerRegisteredCollector); ok {
 		already, err := registered.registerManager(m.registrationToken, m.limiter)
@@ -526,7 +526,10 @@ func (m *managerImpl) buildSnapshotWithProfile(ctx context.Context, legacyRemote
 			return nil, fmt.Errorf("collector %q: %w", m.internal.Name(), err)
 		}
 	}
-	businessAppender := businessSnapshotAppender{builder: builder}
+	businessAppender := businessSnapshotAppender{
+		builder:                 builder,
+		reserveInternalFamilies: m.exporterConfig != nil && !legacyRemoteWrite,
+	}
 
 	for _, collector := range collectors {
 		if err := ctx.Err(); err != nil {

@@ -95,7 +95,7 @@ func TestValidateCustomLabelsRejectsReservedInvalidAndNonUTF8(t *testing.T) {
 	}
 }
 
-func TestNewManagerRejectsInternalMetricCommonLabelNames(t *testing.T) {
+func TestNewManagerScopesInternalMetricCommonLabelNamesToExporter(t *testing.T) {
 	for _, exporterEnabled := range []bool{false, true} {
 		for _, name := range internalMetricLabelNames {
 			t.Run(name+map[bool]string{false: "/push-only", true: "/exporter"}[exporterEnabled], func(t *testing.T) {
@@ -104,9 +104,16 @@ func TestNewManagerRejectsInternalMetricCommonLabelNames(t *testing.T) {
 				if exporterEnabled {
 					config.PrometheusExporter = &PrometheusExporterConfig{ListenAddress: "127.0.0.1:0"}
 				}
-				_, err := NewManager(config)
+				manager, err := NewManager(config)
+				if !exporterEnabled {
+					if err != nil {
+						t.Fatalf("push-only NewManager error = %v", err)
+					}
+					manager.Stop()
+					return
+				}
 				if !errors.Is(err, ErrLabelConflict) || !strings.Contains(err.Error(), "monitor self-metrics") {
-					t.Fatalf("NewManager error = %v, want clear ErrLabelConflict", err)
+					t.Fatalf("exporter NewManager error = %v, want clear ErrLabelConflict", err)
 				}
 			})
 		}
@@ -123,8 +130,12 @@ func TestInternalMetricLabelNamesRemainValidBusinessSpecificLabels(t *testing.T)
 
 func TestBuiltInCollectorsRejectReservedFamiliesBeforeMutation(t *testing.T) {
 	const adjacent = internalMetricSnapshotBuilds + "_business"
+	manager := newModeScopedManager(t, &PrometheusExporterConfig{ListenAddress: "127.0.0.1:0"})
 
 	counters := NewCounterCollector("counter", nil)
+	if err := manager.RegisterCollectorChecked(counters); err != nil {
+		t.Fatal(err)
+	}
 	for _, operation := range []struct {
 		name string
 		run  func() error
@@ -144,6 +155,9 @@ func TestBuiltInCollectorsRejectReservedFamiliesBeforeMutation(t *testing.T) {
 	}
 
 	labeled := NewLabeledCounterCollector("labeled", nil)
+	if err := manager.RegisterCollectorChecked(labeled); err != nil {
+		t.Fatal(err)
+	}
 	if err := labeled.tryInc(internalMetricSnapshotBuilds, "result", "success"); !errors.Is(err, ErrReservedMetricName) {
 		t.Fatalf("labeled increment error = %v, want ErrReservedMetricName", err)
 	}
@@ -158,6 +172,9 @@ func TestBuiltInCollectorsRejectReservedFamiliesBeforeMutation(t *testing.T) {
 	}
 
 	histograms := NewHistogramCollector("histogram", nil)
+	if err := manager.RegisterCollectorChecked(histograms); err != nil {
+		t.Fatal(err)
+	}
 	if err := histograms.tryRegisterHistogram(internalMetricSnapshotBuilds, []float64{1}); !errors.Is(err, ErrReservedMetricName) {
 		t.Fatalf("histogram register error = %v, want ErrReservedMetricName", err)
 	}
@@ -173,7 +190,13 @@ func TestBuiltInCollectorsRejectReservedFamiliesBeforeMutation(t *testing.T) {
 }
 
 func TestBuiltInCollectorsRejectReservedExistingFastUpdates(t *testing.T) {
-	counters := prefilledReservedCounterCollector(7)
+	manager := newModeScopedManager(t, &PrometheusExporterConfig{ListenAddress: "127.0.0.1:0"})
+	counters := NewCounterCollector("counter", nil)
+	if err := manager.RegisterCollectorChecked(counters); err != nil {
+		t.Fatal(err)
+	}
+	counters.counters[internalMetricSnapshotBuilds] = prefilledReservedCounterCollector(7).counters[internalMetricSnapshotBuilds]
+	counters.types[internalMetricSnapshotBuilds] = Counter
 	if err := counters.tryAdd(internalMetricSnapshotBuilds, 2); !errors.Is(err, ErrReservedMetricName) {
 		t.Fatalf("counter fast update error = %v, want ErrReservedMetricName", err)
 	}
@@ -181,7 +204,14 @@ func TestBuiltInCollectorsRejectReservedExistingFastUpdates(t *testing.T) {
 		t.Fatalf("reserved counter value = %d, want 7", got)
 	}
 
-	labeled := prefilledReservedLabeledCollector(7)
+	labeled := NewLabeledCounterCollector("labeled", nil)
+	if err := manager.RegisterCollectorChecked(labeled); err != nil {
+		t.Fatal(err)
+	}
+	labels := []string{"result", "success"}
+	labeledEntry := &labeledCounterValue{metricName: internalMetricSnapshotBuilds, labelPairs: labels}
+	labeledEntry.set(7, Counter)
+	labeled.setValueEntryLocked(internalMetricSnapshotBuilds, hashLabels(labels), labeledEntry)
 	if err := labeled.tryInc(internalMetricSnapshotBuilds, "result", "success"); !errors.Is(err, ErrReservedMetricName) {
 		t.Fatalf("labeled fast update error = %v, want ErrReservedMetricName", err)
 	}
@@ -190,7 +220,11 @@ func TestBuiltInCollectorsRejectReservedExistingFastUpdates(t *testing.T) {
 		t.Fatalf("reserved labeled value = %v/%v, want 7/true", entry, ok)
 	}
 
-	histograms := prefilledReservedHistogramCollector(1)
+	histograms := NewHistogramCollector("histogram", nil)
+	if err := manager.RegisterCollectorChecked(histograms); err != nil {
+		t.Fatal(err)
+	}
+	histograms.histograms[internalMetricSnapshotBuilds] = prefilledReservedHistogramCollector(1).histograms[internalMetricSnapshotBuilds]
 	if err := histograms.tryObserve(internalMetricSnapshotBuilds, 1); !errors.Is(err, ErrReservedMetricName) {
 		t.Fatalf("histogram fast update error = %v, want ErrReservedMetricName", err)
 	}
@@ -205,6 +239,10 @@ func TestBuiltInCollectorsRejectReservedExistingFastUpdates(t *testing.T) {
 
 func TestCounterTryAddValidatesReservedNameBeforeNegativeDelta(t *testing.T) {
 	counters := NewCounterCollector("counter", nil)
+	manager := newModeScopedManager(t, &PrometheusExporterConfig{ListenAddress: "127.0.0.1:0"})
+	if err := manager.RegisterCollectorChecked(counters); err != nil {
+		t.Fatal(err)
+	}
 	if err := counters.tryAdd(internalMetricSnapshotBuilds, -1); !errors.Is(err, ErrReservedMetricName) {
 		t.Fatalf("reserved negative add error = %v, want ErrReservedMetricName", err)
 	}
@@ -221,7 +259,13 @@ func TestCounterTryAddValidatesReservedNameBeforeNegativeDelta(t *testing.T) {
 }
 
 func TestGlobalBuiltInAPIsRejectReservedFamiliesAndReportVoidErrors(t *testing.T) {
-	initValidationTestManager(t, nil, nil, nil)
+	Shutdown()
+	t.Cleanup(Shutdown)
+	config := validationTestConfig()
+	config.PrometheusExporter = &PrometheusExporterConfig{ListenAddress: "127.0.0.1:0"}
+	if err := Init(config); err != nil {
+		t.Fatal(err)
+	}
 	impl := getGlobalManager().(*managerImpl)
 
 	for name, operation := range map[string]func() error{
@@ -250,10 +294,6 @@ func TestGlobalBuiltInAPIsRejectReservedFamiliesAndReportVoidErrors(t *testing.T
 }
 
 func TestRegisterCollectorCheckedRejectsPrefilledReservedBuiltInsBeforeAttach(t *testing.T) {
-	var _ businessFamilyValidator = (*CounterCollector)(nil)
-	var _ businessFamilyValidator = (*LabeledCounterCollector)(nil)
-	var _ businessFamilyValidator = (*HistogramCollector)(nil)
-
 	tests := []struct {
 		name string
 		new  func() (Collector, func() bool)

@@ -141,7 +141,8 @@ func (a internalSnapshotAppender) AppendHistogram(name string, histogram *dto.Hi
 // businessSnapshotAppender prevents caller-owned collectors from adding or
 // extending SDK-owned metric families while preserving private fast paths.
 type businessSnapshotAppender struct {
-	builder *snapshotBuilder
+	builder                 *snapshotBuilder
+	reserveInternalFamilies bool
 }
 
 type legacyTimestampSnapshotAppender interface {
@@ -150,22 +151,28 @@ type legacyTimestampSnapshotAppender interface {
 }
 
 func (a businessSnapshotAppender) AppendScalar(name string, metricType MetricType, value float64, labels []SnapshotLabel) error {
-	if err := validateBusinessMetricFamily(name); err != nil {
-		return err
+	if a.reserveInternalFamilies {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return err
+		}
 	}
 	return a.builder.AppendScalar(name, metricType, value, labels)
 }
 
 func (a businessSnapshotAppender) AppendHistogram(name string, histogram *dto.Histogram, labels []SnapshotLabel) error {
-	if err := validateBusinessMetricFamily(name); err != nil {
-		return err
+	if a.reserveInternalFamilies {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return err
+		}
 	}
 	return a.builder.AppendHistogram(name, histogram, labels)
 }
 
 func (a businessSnapshotAppender) appendScalarPairs(name string, metricType MetricType, value float64, labelPairs []string) error {
-	if err := validateBusinessMetricFamily(name); err != nil {
-		return err
+	if a.reserveInternalFamilies {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return err
+		}
 	}
 	return a.builder.appendScalarPairs(name, metricType, value, labelPairs)
 }
@@ -175,15 +182,19 @@ func (a businessSnapshotAppender) reserveSnapshotCapacity(hint snapshotCapacityH
 }
 
 func (a businessSnapshotAppender) appendLegacyScalar(name string, metricType MetricType, value float64, labels []SnapshotLabel, timestamp time.Time) error {
-	if err := validateBusinessMetricFamily(name); err != nil {
-		return err
+	if a.reserveInternalFamilies {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return err
+		}
 	}
 	return a.builder.appendScalarAt(name, metricType, value, labels, timestamp.UnixMilli())
 }
 
 func (a businessSnapshotAppender) appendLegacyHistogram(name string, histogram *dto.Histogram, labels []SnapshotLabel, timestamp time.Time) error {
-	if err := validateBusinessMetricFamily(name); err != nil {
-		return err
+	if a.reserveInternalFamilies {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return err
+		}
 	}
 	return a.builder.appendHistogramAt(name, histogram, labels, timestamp.UnixMilli())
 }

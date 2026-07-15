@@ -34,12 +34,13 @@ func NewBaseCollector(name string, logger *zap.Logger) BaseCollector {
 // CounterCollector provides simple counter metrics
 type CounterCollector struct {
 	BaseCollector
-	counters      map[string]*counterValue
-	types         map[string]MetricType
-	mutex         sync.RWMutex
-	admissionMu   sync.Mutex
-	limiter       *seriesLimiter
-	registrations collectorRegistrations
+	counters                map[string]*counterValue
+	types                   map[string]MetricType
+	mutex                   sync.RWMutex
+	admissionMu             sync.Mutex
+	limiter                 *seriesLimiter
+	registrations           collectorRegistrations
+	reserveInternalFamilies atomic.Bool
 }
 
 type counterValue struct {
@@ -71,10 +72,16 @@ func (c *CounterCollector) setSeriesLimiter(limiter *seriesLimiter) error {
 	if c.limiter != nil || collectorHasRegistrations(&c.registrations) {
 		return ErrCollectorLimiterConflict
 	}
+	for name := range c.counters {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return err
+		}
+	}
 	if err := limiter.reserveBatch(c.reservationPlansLocked()); err != nil {
 		return err
 	}
 	c.limiter = limiter
+	c.reserveInternalFamilies.Store(true)
 	return nil
 }
 
@@ -88,9 +95,11 @@ func (c *CounterCollector) registerManager(token *collectorRegistrationToken, li
 	if err != nil || already {
 		return already, err
 	}
-	for name := range c.counters {
-		if err := validateBusinessMetricFamily(name); err != nil {
-			return false, err
+	if token.reserveInternalFamilies {
+		for name := range c.counters {
+			if err := validateBusinessMetricFamily(name); err != nil {
+				return false, err
+			}
 		}
 	}
 	if token.limited {
@@ -100,6 +109,9 @@ func (c *CounterCollector) registerManager(token *collectorRegistrationToken, li
 		c.limiter = limiter
 	}
 	commitCollectorBinding(&c.registrations, token)
+	if token.reserveInternalFamilies {
+		c.reserveInternalFamilies.Store(true)
+	}
 	return false, nil
 }
 
@@ -110,6 +122,9 @@ func (c *CounterCollector) unregisterManager(token *collectorRegistrationToken) 
 	if !unregisterCollectorBinding(&c.registrations, token) {
 		c.mutex.Unlock()
 		return
+	}
+	if token.reserveInternalFamilies {
+		c.reserveInternalFamilies.Store(false)
 	}
 	moved := make([]seriesReservation, 0, len(c.counters))
 	for _, counter := range c.counters {
@@ -130,22 +145,13 @@ func (c *CounterCollector) reservationPlansLocked() []seriesReservationPlan {
 	return plans
 }
 
-func (c *CounterCollector) validateBusinessFamilies() error {
-	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-	for name := range c.counters {
-		if err := validateBusinessMetricFamily(name); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // Inc increments a counter by 1
 func (c *CounterCollector) Inc(name string) {
-	if err := validateBusinessMetricFamily(name); err != nil {
-		reportGlobalMetricError(err)
-		return
+	if c.reserveInternalFamilies.Load() {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			reportGlobalMetricError(err)
+			return
+		}
 	}
 	c.mutex.RLock()
 	counter, exists := c.counters[name]
@@ -175,15 +181,19 @@ func (c *CounterCollector) tryInc(name string) error {
 }
 
 func (c *CounterCollector) tryDec(name string) error {
-	if err := validateBusinessMetricFamily(name); err != nil {
-		return err
+	if c.reserveInternalFamilies.Load() {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return err
+		}
 	}
 	return fmt.Errorf("%w: counter %q cannot be decremented", ErrNonMonotonicCounter, name)
 }
 
 func (c *CounterCollector) tryAdd(name string, delta int64) error {
-	if err := validateBusinessMetricFamily(name); err != nil {
-		return err
+	if c.reserveInternalFamilies.Load() {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return err
+		}
 	}
 	if delta < 0 {
 		return fmt.Errorf("%w: negative delta %d for %q", ErrNonMonotonicCounter, delta, name)
@@ -192,8 +202,10 @@ func (c *CounterCollector) tryAdd(name string, delta int64) error {
 }
 
 func (c *CounterCollector) add(name string, delta int64) error {
-	if err := validateBusinessMetricFamily(name); err != nil {
-		return err
+	if c.reserveInternalFamilies.Load() {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return err
+		}
 	}
 	c.mutex.RLock()
 	counter, exists := c.counters[name]
@@ -206,9 +218,6 @@ func (c *CounterCollector) add(name string, delta int64) error {
 }
 
 func (c *CounterCollector) addMissing(name string, delta int64) error {
-	if err := validateBusinessMetricFamily(name); err != nil {
-		return err
-	}
 	c.admissionMu.Lock()
 	defer c.admissionMu.Unlock()
 
@@ -216,8 +225,18 @@ func (c *CounterCollector) addMissing(name string, delta int64) error {
 	counter, exists := c.counters[name]
 	c.mutex.RUnlock()
 	if exists {
+		if c.reserveInternalFamilies.Load() {
+			if err := validateBusinessMetricFamily(name); err != nil {
+				return err
+			}
+		}
 		counter.value.Add(delta)
 		return nil
+	}
+	if c.reserveInternalFamilies.Load() {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return err
+		}
 	}
 	if err := validateMetricName(name); err != nil {
 		return err
@@ -254,8 +273,10 @@ func (c *CounterCollector) Set(name string, value int64) {
 }
 
 func (c *CounterCollector) trySet(name string, value int64) error {
-	if err := validateBusinessMetricFamily(name); err != nil {
-		return err
+	if c.reserveInternalFamilies.Load() {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return err
+		}
 	}
 	c.mutex.RLock()
 	counter, exists := c.counters[name]
@@ -268,6 +289,11 @@ func (c *CounterCollector) trySet(name string, value int64) error {
 		c.mutex.RLock()
 		counter, exists = c.counters[name]
 		c.mutex.RUnlock()
+		if c.reserveInternalFamilies.Load() {
+			if err := validateBusinessMetricFamily(name); err != nil {
+				return err
+			}
+		}
 		if !exists {
 			if err := validateMetricName(name); err != nil {
 				return err
@@ -357,20 +383,21 @@ func (c *CounterCollector) CollectTo(app SnapshotAppender) error {
 // LabeledCounterCollector provides labeled counter metrics
 type LabeledCounterCollector struct {
 	BaseCollector
-	values                map[string]map[uint64][]*labeledCounterValue
-	seriesCount           int
-	snapshotLabels        int
-	snapshotLabelBytes    int64
-	snapshotMaxLabels     int
-	snapshotMaxLabelBytes int64
-	mutex                 sync.RWMutex
-	admissionMu           sync.Mutex
-	seriesTTL             time.Duration
-	maxSeries             int
-	lastCleanup           time.Time
-	cleanupInterval       time.Duration
-	limiter               *seriesLimiter
-	registrations         collectorRegistrations
+	values                  map[string]map[uint64][]*labeledCounterValue
+	seriesCount             int
+	snapshotLabels          int
+	snapshotLabelBytes      int64
+	snapshotMaxLabels       int
+	snapshotMaxLabelBytes   int64
+	mutex                   sync.RWMutex
+	admissionMu             sync.Mutex
+	seriesTTL               time.Duration
+	maxSeries               int
+	lastCleanup             time.Time
+	cleanupInterval         time.Duration
+	limiter                 *seriesLimiter
+	registrations           collectorRegistrations
+	reserveInternalFamilies atomic.Bool
 }
 
 type labeledCounterValue struct {
@@ -432,10 +459,16 @@ func (c *LabeledCounterCollector) setSeriesLimiter(limiter *seriesLimiter) error
 	if c.limiter != nil || collectorHasRegistrations(&c.registrations) {
 		return ErrCollectorLimiterConflict
 	}
+	for name := range c.values {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return err
+		}
+	}
 	if err := limiter.reserveBatch(c.reservationPlansLocked()); err != nil {
 		return err
 	}
 	c.limiter = limiter
+	c.reserveInternalFamilies.Store(true)
 	return nil
 }
 
@@ -450,8 +483,10 @@ func (c *LabeledCounterCollector) registerManager(token *collectorRegistrationTo
 		return already, err
 	}
 	for name, entries := range c.values {
-		if err := validateBusinessMetricFamily(name); err != nil {
-			return false, err
+		if token.reserveInternalFamilies {
+			if err := validateBusinessMetricFamily(name); err != nil {
+				return false, err
+			}
 		}
 		for _, bucket := range entries {
 			for _, valueEntry := range bucket {
@@ -468,6 +503,9 @@ func (c *LabeledCounterCollector) registerManager(token *collectorRegistrationTo
 		c.limiter = limiter
 	}
 	commitCollectorBinding(&c.registrations, token)
+	if token.reserveInternalFamilies {
+		c.reserveInternalFamilies.Store(true)
+	}
 	return false, nil
 }
 
@@ -478,6 +516,9 @@ func (c *LabeledCounterCollector) unregisterManager(token *collectorRegistration
 	if !unregisterCollectorBinding(&c.registrations, token) {
 		c.mutex.Unlock()
 		return
+	}
+	if token.reserveInternalFamilies {
+		c.reserveInternalFamilies.Store(false)
 	}
 	moved := make([]seriesReservation, 0, c.valueCountLocked())
 	for _, entries := range c.values {
@@ -510,17 +551,6 @@ func (c *LabeledCounterCollector) reservationPlansLocked() []seriesReservationPl
 	return plans
 }
 
-func (c *LabeledCounterCollector) validateBusinessFamilies() error {
-	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-	for name := range c.values {
-		if err := validateBusinessMetricFamily(name); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // Inc increments a labeled counter
 func (c *LabeledCounterCollector) Inc(metricName string, labels ...string) {
 	if err := c.tryInc(metricName, labels...); err != nil {
@@ -533,8 +563,10 @@ func (c *LabeledCounterCollector) tryInc(metricName string, labels ...string) er
 }
 
 func (c *LabeledCounterCollector) tryUpdate(metricName string, value float64, metricType MetricType, set bool, labels []string) error {
-	if err := validateBusinessMetricFamily(metricName); err != nil {
-		return err
+	if c.reserveInternalFamilies.Load() {
+		if err := validateBusinessMetricFamily(metricName); err != nil {
+			return err
+		}
 	}
 	labelHash := hashLabels(labels)
 	c.mutex.RLock()
@@ -620,8 +652,10 @@ func (c *LabeledCounterCollector) Dec(metricName string, labels ...string) {
 }
 
 func (c *LabeledCounterCollector) tryDec(metricName string, labels ...string) error {
-	if err := validateBusinessMetricFamily(metricName); err != nil {
-		return err
+	if c.reserveInternalFamilies.Load() {
+		if err := validateBusinessMetricFamily(metricName); err != nil {
+			return err
+		}
 	}
 	labelHash := hashLabels(labels)
 	c.mutex.RLock()
@@ -644,6 +678,11 @@ func (c *LabeledCounterCollector) tryDec(metricName string, labels ...string) er
 }
 
 func (c *LabeledCounterCollector) validateMissingLabelPairsLocked(metricName string, labels []string) error {
+	if c.reserveInternalFamilies.Load() {
+		if err := validateBusinessMetricFamily(metricName); err != nil {
+			return err
+		}
+	}
 	if err := validateMetricName(metricName); err != nil {
 		return err
 	}
@@ -654,8 +693,10 @@ func (c *LabeledCounterCollector) validateMissingLabelPairsLocked(metricName str
 }
 
 func (c *LabeledCounterCollector) dec(metricName string, labels []string) error {
-	if err := validateBusinessMetricFamily(metricName); err != nil {
-		return err
+	if c.reserveInternalFamilies.Load() {
+		if err := validateBusinessMetricFamily(metricName); err != nil {
+			return err
+		}
 	}
 	labelHash := hashLabels(labels)
 	c.mutex.RLock()

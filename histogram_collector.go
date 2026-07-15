@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -16,11 +17,12 @@ import (
 // HistogramCollector provides histogram metrics.
 type HistogramCollector struct {
 	BaseCollector
-	histograms    map[string]*histogramEntry
-	mutex         sync.RWMutex
-	admissionMu   sync.Mutex
-	limiter       *seriesLimiter
-	registrations collectorRegistrations
+	histograms              map[string]*histogramEntry
+	mutex                   sync.RWMutex
+	admissionMu             sync.Mutex
+	limiter                 *seriesLimiter
+	registrations           collectorRegistrations
+	reserveInternalFamilies atomic.Bool
 }
 
 type histogramEntry struct {
@@ -57,10 +59,16 @@ func (h *HistogramCollector) setSeriesLimiter(limiter *seriesLimiter) error {
 	if h.limiter != nil || collectorHasRegistrations(&h.registrations) {
 		return ErrCollectorLimiterConflict
 	}
+	for name := range h.histograms {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return err
+		}
+	}
 	if err := limiter.reserveBatch(h.reservationPlansLocked()); err != nil {
 		return err
 	}
 	h.limiter = limiter
+	h.reserveInternalFamilies.Store(true)
 	return nil
 }
 
@@ -74,9 +82,11 @@ func (h *HistogramCollector) registerManager(token *collectorRegistrationToken, 
 	if err != nil || already {
 		return already, err
 	}
-	for name := range h.histograms {
-		if err := validateBusinessMetricFamily(name); err != nil {
-			return false, err
+	if token.reserveInternalFamilies {
+		for name := range h.histograms {
+			if err := validateBusinessMetricFamily(name); err != nil {
+				return false, err
+			}
 		}
 	}
 	if token.limited {
@@ -86,6 +96,9 @@ func (h *HistogramCollector) registerManager(token *collectorRegistrationToken, 
 		h.limiter = limiter
 	}
 	commitCollectorBinding(&h.registrations, token)
+	if token.reserveInternalFamilies {
+		h.reserveInternalFamilies.Store(true)
+	}
 	return false, nil
 }
 
@@ -96,6 +109,9 @@ func (h *HistogramCollector) unregisterManager(token *collectorRegistrationToken
 	if !unregisterCollectorBinding(&h.registrations, token) {
 		h.mutex.Unlock()
 		return
+	}
+	if token.reserveInternalFamilies {
+		h.reserveInternalFamilies.Store(false)
 	}
 	moved := make([]seriesReservation, 0, len(h.histograms))
 	for _, histogram := range h.histograms {
@@ -120,17 +136,6 @@ func (h *HistogramCollector) reservationPlansLocked() []seriesReservationPlan {
 	return plans
 }
 
-func (h *HistogramCollector) validateBusinessFamilies() error {
-	h.mutex.RLock()
-	defer h.mutex.RUnlock()
-	for name := range h.histograms {
-		if err := validateBusinessMetricFamily(name); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // RegisterHistogram registers a histogram with specified buckets.
 func (h *HistogramCollector) RegisterHistogram(name string, buckets []float64) {
 	if err := h.tryRegisterHistogram(name, buckets); err != nil {
@@ -139,8 +144,10 @@ func (h *HistogramCollector) RegisterHistogram(name string, buckets []float64) {
 }
 
 func (h *HistogramCollector) tryRegisterHistogram(name string, buckets []float64) error {
-	if err := validateBusinessMetricFamily(name); err != nil {
-		return err
+	if h.reserveInternalFamilies.Load() {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return err
+		}
 	}
 	ownedBuckets, err := validateHistogramBuckets(name, buckets)
 	if err != nil {
@@ -153,6 +160,11 @@ func (h *HistogramCollector) tryRegisterHistogram(name string, buckets []float64
 
 	h.admissionMu.Lock()
 	defer h.admissionMu.Unlock()
+	if h.reserveInternalFamilies.Load() {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return err
+		}
+	}
 
 	h.mutex.RLock()
 	current, exists := h.histograms[name]
@@ -194,9 +206,11 @@ func (h *HistogramCollector) tryRegisterHistogram(name string, buckets []float64
 
 // Observe records a value in a histogram.
 func (h *HistogramCollector) Observe(name string, value float64) {
-	if err := validateBusinessMetricFamily(name); err != nil {
-		reportGlobalMetricError(err)
-		return
+	if h.reserveInternalFamilies.Load() {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			reportGlobalMetricError(err)
+			return
+		}
 	}
 	h.mutex.RLock()
 	histogram, exists := h.histograms[name]
@@ -211,8 +225,10 @@ func (h *HistogramCollector) Observe(name string, value float64) {
 }
 
 func (h *HistogramCollector) tryObserve(name string, value float64) error {
-	if err := validateBusinessMetricFamily(name); err != nil {
-		return err
+	if h.reserveInternalFamilies.Load() {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return err
+		}
 	}
 	h.mutex.RLock()
 	histogram, exists := h.histograms[name]
@@ -225,11 +241,13 @@ func (h *HistogramCollector) tryObserve(name string, value float64) error {
 }
 
 func (h *HistogramCollector) tryObserveMissing(name string, value float64) error {
-	if err := validateBusinessMetricFamily(name); err != nil {
-		return err
-	}
 	h.admissionMu.Lock()
 	defer h.admissionMu.Unlock()
+	if h.reserveInternalFamilies.Load() {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return err
+		}
+	}
 
 	h.mutex.RLock()
 	histogram, exists := h.histograms[name]

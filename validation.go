@@ -36,14 +36,23 @@ func validateCustomLabels(labels map[string]string) error {
 		if isReservedLabel(name) {
 			return fmt.Errorf("%w: custom label %q is reserved", ErrLabelConflict, name)
 		}
-		if isInternalMetricLabelName(name) {
-			return fmt.Errorf("%w: custom label %q is reserved for monitor self-metrics", ErrLabelConflict, name)
-		}
 		if !validPrometheusName(name, false) {
 			return fmt.Errorf("%w: invalid custom label name %q", ErrInvalidLabels, name)
 		}
 		if !utf8.ValidString(value) {
 			return fmt.Errorf("%w: custom label %q has an invalid UTF-8 value", ErrInvalidLabels, name)
+		}
+	}
+	return nil
+}
+
+func validateExporterCustomLabels(labels map[string]string) error {
+	if err := validateCustomLabels(labels); err != nil {
+		return err
+	}
+	for name := range labels {
+		if isInternalMetricLabelName(name) {
+			return fmt.Errorf("%w: custom label %q is reserved for monitor self-metrics", ErrLabelConflict, name)
 		}
 	}
 	return nil
