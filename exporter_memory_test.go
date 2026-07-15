@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
@@ -10,6 +11,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/prometheus/common/expfmt"
+	"github.com/prometheus/common/model"
 )
 
 const task12SeriesCount = 100_000
@@ -55,7 +59,7 @@ func TestExporter100000SeriesFitsSnapshotBudgetAndIncludesSelfMetrics(t *testing
 	if actualRetained >= targetMaxSnapshotBytes {
 		t.Fatalf("actual retained canonical+identity+gzip = %d, want below MaxSnapshotBytes %d", actualRetained, targetMaxSnapshotBytes)
 	}
-	t.Logf("100K+self=%d canonical=%d TotalAlloc=%d identity=%d/%d gzip=%d/%d exposition_TotalAlloc=%d combined_TotalAlloc=%d actual_retained=%d planned_peak=%d",
+	t.Logf("100K+self=%d canonical=%d TotalAlloc=%d identity=%d/%d gzip=%d/%d exposition_TotalAlloc=%d build_plus_encode_TotalAlloc=%d actual_retained=%d planned_peak=%d",
 		len(built.Samples), built.EstimatedBytes, canonicalAllocated,
 		len(built.textPayload), cap(built.textPayload), len(built.gzipPayload), cap(built.gzipPayload),
 		expositionAllocated, canonicalAllocated+expositionAllocated, actualRetained, plan.requiredBytes)
@@ -78,6 +82,52 @@ func TestExporter100000SeriesOverBudgetPreflightAvoidsLargeAllocation(t *testing
 		t.Fatalf("over-budget preflight TotalAlloc = %d, want at most 1 MiB", allocated)
 	}
 	t.Logf("100K over-budget preflight TotalAlloc=%d", allocated)
+}
+
+func TestExporter100000SeriesOfficialTextParser(t *testing.T) {
+	manager, _ := newTask12ExporterManager100000Series(t, 128<<20)
+	defer manager.Stop()
+	built, err := manager.buildSnapshotUnrecorded(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := encodeExposition(built, manager.exporterConfig.MaxSnapshotBytes); err != nil {
+		t.Fatal(err)
+	}
+
+	parser := expfmt.NewTextParser(model.LegacyValidation)
+	families, err := parser.TextToMetricFamilies(bytes.NewReader(built.textPayload))
+	if err != nil {
+		t.Fatalf("parse 100K exposition: %v", err)
+	}
+	const businessFamily = "bench_pull_requests_total"
+	business := families[businessFamily]
+	if business == nil {
+		t.Fatalf("business family %q is absent", businessFamily)
+	}
+	if got := len(business.Metric); got != task12SeriesCount {
+		t.Fatalf("business samples = %d, want %d", got, task12SeriesCount)
+	}
+
+	selfSeries := 0
+	for _, baseName := range internalMetricFamilyNames {
+		familyName := "bench_pull_" + baseName
+		family := families[familyName]
+		if family == nil {
+			t.Fatalf("self-metric family %q is absent", familyName)
+		}
+		selfSeries += len(family.Metric)
+	}
+	if selfSeries != internalMetricSeriesCount {
+		t.Fatalf("self-metric samples = %d, want %d", selfSeries, internalMetricSeriesCount)
+	}
+	if got, want := len(built.Samples), task12SeriesCount+internalMetricSeriesCount; got != want {
+		t.Fatalf("canonical business+self samples = %d, want %d", got, want)
+	}
+	typeLine := []byte("# TYPE " + businessFamily + " counter\n")
+	if got := bytes.Count(built.textPayload, typeLine); got != 1 {
+		t.Fatalf("business TYPE lines = %d, want 1", got)
+	}
 }
 
 func TestSnapshotCacheLifecycleClearsAllSnapshotBacking(t *testing.T) {

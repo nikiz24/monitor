@@ -106,31 +106,92 @@ type fixedPayloadBuffer struct {
 // expositionMetadataWriter removes the duplicate TYPE line emitted when one
 // metric family is encoded in multiple bounded DTO chunks.
 type expositionMetadataWriter struct {
-	writer       io.Writer
-	dropMetadata bool
+	writer               io.Writer
+	filterMetadata       bool
+	droppingMetadataLine bool
+	prefix               [len("# HELP ")]byte
+	prefixLength         int
 }
 
 func (w *expositionMetadataWriter) beginChunk(dropMetadata bool) {
-	w.dropMetadata = dropMetadata
+	w.filterMetadata = dropMetadata
+	w.droppingMetadataLine = false
+	w.prefixLength = 0
 }
 
 func (w *expositionMetadataWriter) Write(payload []byte) (int, error) {
-	originalLength := len(payload)
-	dropped := 0
-	if w.dropMetadata {
-		newline := bytes.IndexByte(payload, '\n')
-		if newline < 0 {
-			return originalLength, nil
+	consumed := 0
+	bufferedBeforeCall := w.prefixLength
+	for consumed < len(payload) {
+		if !w.filterMetadata {
+			written, err := writeExpositionPayload(w.writer, payload[consumed:])
+			return consumed + written, err
 		}
-		dropped = newline + 1
-		payload = payload[dropped:]
-		w.dropMetadata = false
+		if w.droppingMetadataLine {
+			newline := bytes.IndexByte(payload[consumed:], '\n')
+			if newline < 0 {
+				return len(payload), nil
+			}
+			consumed += newline + 1
+			w.droppingMetadataLine = false
+			bufferedBeforeCall = 0
+			continue
+		}
+		if w.prefixLength == 0 && payload[consumed] != '#' {
+			w.filterMetadata = false
+			continue
+		}
+
+		w.prefix[w.prefixLength] = payload[consumed]
+		w.prefixLength++
+		consumed++
+		possible, complete := expositionMetadataPrefix(w.prefix[:w.prefixLength])
+		if complete {
+			w.prefixLength = 0
+			bufferedBeforeCall = 0
+			w.droppingMetadataLine = true
+			continue
+		}
+		if possible {
+			continue
+		}
+
+		prefixLength := w.prefixLength
+		prefixCurrentBytes := prefixLength - bufferedBeforeCall
+		written, err := writeExpositionPayload(w.writer, w.prefix[:prefixLength])
+		currentWritten := min(max(written-bufferedBeforeCall, 0), prefixCurrentBytes)
+		currentConsumedBeforePrefix := consumed - prefixCurrentBytes
+		w.prefixLength = 0
+		w.filterMetadata = false
+		if err != nil {
+			return currentConsumedBeforePrefix + currentWritten, err
+		}
+		bufferedBeforeCall = 0
 	}
-	if len(payload) == 0 {
-		return originalLength, nil
+	return len(payload), nil
+}
+
+func expositionMetadataPrefix(prefix []byte) (possible, complete bool) {
+	for _, metadata := range [...]string{"# HELP ", "# TYPE "} {
+		if len(prefix) <= len(metadata) && bytes.Equal(prefix, []byte(metadata[:len(prefix)])) {
+			possible = true
+			if len(prefix) == len(metadata) {
+				complete = true
+			}
+		}
 	}
-	written, err := w.writer.Write(payload)
-	return dropped + written, err
+	return possible, complete
+}
+
+func writeExpositionPayload(writer io.Writer, payload []byte) (int, error) {
+	written, err := writer.Write(payload)
+	if written < 0 || written > len(payload) {
+		return 0, io.ErrShortWrite
+	}
+	if err == nil && written != len(payload) {
+		err = io.ErrShortWrite
+	}
+	return written, err
 }
 
 func newFixedPayloadBuffer(capacity int64) (*fixedPayloadBuffer, error) {

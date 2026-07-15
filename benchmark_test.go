@@ -15,6 +15,26 @@ import (
 
 var benchmarkLabeledSnapshotSink *snapshot
 
+func BenchmarkSnapshotBuild100KCanonical(b *testing.B) {
+	manager, _ := newTask12ExporterManager100000Series(b, 128<<20)
+	b.Cleanup(manager.Stop)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		built, err := manager.buildSnapshotUnrecorded(context.Background())
+		if err != nil {
+			b.Fatal(err)
+		}
+		if got, want := len(built.Samples), task12SeriesCount+internalMetricSeriesCount; got != want {
+			b.Fatalf("snapshot series = %d, want %d", got, want)
+		}
+		benchmarkLabeledSnapshotSink = built
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(benchmarkLabeledSnapshotSink.EstimatedBytes), "canonical_B")
+}
+
 func BenchmarkSnapshot100000Series(b *testing.B) {
 	manager, _ := newTask12ExporterManager100000Series(b, 128<<20)
 	b.Cleanup(manager.Stop)
@@ -71,7 +91,9 @@ func BenchmarkSnapshot100000Series(b *testing.B) {
 		b.ReportMetric(float64(plan.requiredBytes), "planned_peak_B")
 	})
 
-	b.Run("CombinedBuildAndExposition", func(b *testing.B) {
+	// B/op is cumulative allocation across the build and encode phases. The
+	// planned_peak_B metric below, not B/op, is the bound on live memory.
+	b.Run("BuildPlusEncodeTotalAlloc", func(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {

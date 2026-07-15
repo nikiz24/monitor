@@ -1033,6 +1033,85 @@ func TestExpositionWorkspaceChunksLargeMetricFamilyWithoutRepeatingMetadata(t *t
 	}
 }
 
+func TestExpositionMetadataWriterFiltersFragmentedHelpAndType(t *testing.T) {
+	input := []byte("# HELP family_total generated help\n# TYPE family_total counter\nfamily_total 1\n")
+	want := "family_total 1\n"
+	for split := 0; split <= len(input); split++ {
+		t.Run(fmt.Sprintf("split_%d", split), func(t *testing.T) {
+			var output bytes.Buffer
+			writer := &expositionMetadataWriter{writer: &output}
+			writer.beginChunk(true)
+			for _, fragment := range [][]byte{input[:split], input[split:]} {
+				n, err := writer.Write(fragment)
+				if err != nil || n != len(fragment) {
+					t.Fatalf("Write(%q) = %d/%v, want %d/nil", fragment, n, err, len(fragment))
+				}
+			}
+			if got := output.String(); got != want {
+				t.Fatalf("filtered output = %q, want %q", got, want)
+			}
+		})
+	}
+
+	var output bytes.Buffer
+	writer := &expositionMetadataWriter{writer: &output}
+	writer.beginChunk(true)
+	for _, value := range input {
+		if n, err := writer.Write([]byte{value}); err != nil || n != 1 {
+			t.Fatalf("single-byte Write(%q) = %d/%v, want 1/nil", value, n, err)
+		}
+	}
+	if got := output.String(); got != want {
+		t.Fatalf("single-byte filtered output = %q, want %q", got, want)
+	}
+}
+
+func TestExpositionMetadataWriterPropagatesShortWriteAndError(t *testing.T) {
+	metadata := "# HELP family_total generated help\n# TYPE family_total counter\n"
+	sample := "family_total 1\n"
+	input := []byte(metadata + sample)
+	wantErr := errors.New("downstream failed")
+	for _, tt := range []struct {
+		name string
+		err  error
+	}{
+		{name: "short write"},
+		{name: "partial error", err: wantErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sink := &limitedMetadataSink{limit: 3, err: tt.err}
+			writer := &expositionMetadataWriter{writer: sink}
+			writer.beginChunk(true)
+			n, err := writer.Write(input)
+			wantWriteErr := tt.err
+			if wantWriteErr == nil {
+				wantWriteErr = io.ErrShortWrite
+			}
+			if !errors.Is(err, wantWriteErr) {
+				t.Fatalf("Write error = %v, want %v", err, wantWriteErr)
+			}
+			if want := len(metadata) + sink.limit; n != want {
+				t.Fatalf("Write count = %d, want %d consumed metadata+sample bytes", n, want)
+			}
+			if got, want := string(sink.payload), sample[:sink.limit]; got != want {
+				t.Fatalf("downstream payload = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+type limitedMetadataSink struct {
+	limit   int
+	err     error
+	payload []byte
+}
+
+func (w *limitedMetadataSink) Write(payload []byte) (int, error) {
+	written := min(w.limit, len(payload))
+	w.payload = append(w.payload, payload[:written]...)
+	return written, w.err
+}
+
 func TestEncodeExpositionClearsWorkspaceAfterEncoderError(t *testing.T) {
 	snapshot := mixedFamilyExpositionSnapshot(t)
 	wantErr := errors.New("capture workspace then fail")
