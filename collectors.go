@@ -567,13 +567,7 @@ func (c *LabeledCounterCollector) tryUpdate(metricName string, value float64, me
 		valueEntry.lastUpdated.Store(now)
 		return nil
 	}
-	if err := validateMetricName(metricName); err != nil {
-		return err
-	}
-	if err := validateLabelPairs(labels, nil); err != nil {
-		return err
-	}
-	if err := validateRegistrationLabelPairs(labels, c.registrations.labelRefs); err != nil {
+	if err := c.validateMissingLabelPairsLocked(metricName, labels); err != nil {
 		return err
 	}
 
@@ -634,14 +628,29 @@ func (c *LabeledCounterCollector) tryDec(metricName string, labels ...string) er
 	_, exists := c.getValueEntryLocked(metricName, labelHash, labels)
 	c.mutex.RUnlock()
 	if !exists {
-		if err := validateMetricName(metricName); err != nil {
-			return err
+		c.admissionMu.Lock()
+		c.mutex.RLock()
+		_, exists = c.getValueEntryLocked(metricName, labelHash, labels)
+		c.mutex.RUnlock()
+		if !exists {
+			if err := c.validateMissingLabelPairsLocked(metricName, labels); err != nil {
+				c.admissionMu.Unlock()
+				return err
+			}
 		}
-		if err := validateLabelPairs(labels, nil); err != nil {
-			return err
-		}
+		c.admissionMu.Unlock()
 	}
 	return fmt.Errorf("%w: counter %q cannot be decremented", ErrNonMonotonicCounter, metricName)
+}
+
+func (c *LabeledCounterCollector) validateMissingLabelPairsLocked(metricName string, labels []string) error {
+	if err := validateMetricName(metricName); err != nil {
+		return err
+	}
+	if err := validateLabelPairs(labels, nil); err != nil {
+		return err
+	}
+	return validateRegistrationLabelPairs(labels, c.registrations.labelRefs)
 }
 
 func (c *LabeledCounterCollector) dec(metricName string, labels []string) error {
@@ -658,10 +667,18 @@ func (c *LabeledCounterCollector) dec(metricName string, labels []string) error 
 		valueEntry.lastUpdated.Store(time.Now().UnixNano())
 		return nil
 	}
-	if err := validateMetricName(metricName); err != nil {
-		return err
+
+	c.admissionMu.Lock()
+	defer c.admissionMu.Unlock()
+	c.mutex.RLock()
+	valueEntry, exists = c.getValueEntryLocked(metricName, labelHash, labels)
+	c.mutex.RUnlock()
+	if exists {
+		valueEntry.add(-1, Counter)
+		valueEntry.lastUpdated.Store(time.Now().UnixNano())
+		return nil
 	}
-	return validateLabelPairs(labels, nil)
+	return c.validateMissingLabelPairsLocked(metricName, labels)
 }
 
 // Set sets a labeled counter to a specific value
@@ -698,41 +715,54 @@ func (c *LabeledCounterCollector) Delete(metricName string, labels ...string) {
 func (c *LabeledCounterCollector) tryDelete(metricName string, labels []string) error {
 	labelHash := hashLabels(labels)
 	c.mutex.Lock()
-	var removed *labeledCounterValue
-	if entries, ok := c.values[metricName]; ok {
-		bucket := entries[labelHash]
-		for i, valueEntry := range bucket {
-			if labelsEqual(valueEntry.labelPairs, labels) {
-				copy(bucket[i:], bucket[i+1:])
-				bucket[len(bucket)-1] = nil
-				bucket = bucket[:len(bucket)-1]
-				if len(bucket) == 0 {
-					delete(entries, labelHash)
-				} else {
-					entries[labelHash] = bucket
-				}
-				removed = valueEntry
-				break
-			}
-		}
-		if removed != nil {
-			c.seriesCount--
-			c.removeSnapshotTopologyLocked(removed.labelPairs)
-		}
-		if len(entries) == 0 {
-			delete(c.values, metricName)
-		}
-	}
+	removed := c.deleteValueEntryLocked(metricName, labelHash, labels)
 	c.mutex.Unlock()
-
 	if removed != nil {
 		releaseSeriesReservation(&removed.reservation)
 		return nil
 	}
-	if err := validateMetricName(metricName); err != nil {
-		return err
+
+	c.admissionMu.Lock()
+	defer c.admissionMu.Unlock()
+	c.mutex.Lock()
+	removed = c.deleteValueEntryLocked(metricName, labelHash, labels)
+	c.mutex.Unlock()
+	if removed != nil {
+		releaseSeriesReservation(&removed.reservation)
+		return nil
 	}
-	return validateLabelPairs(labels, nil)
+	return c.validateMissingLabelPairsLocked(metricName, labels)
+}
+
+func (c *LabeledCounterCollector) deleteValueEntryLocked(metricName string, labelHash uint64, labels []string) *labeledCounterValue {
+	entries, ok := c.values[metricName]
+	if !ok {
+		return nil
+	}
+	bucket := entries[labelHash]
+	var removed *labeledCounterValue
+	for i, valueEntry := range bucket {
+		if labelsEqual(valueEntry.labelPairs, labels) {
+			copy(bucket[i:], bucket[i+1:])
+			bucket[len(bucket)-1] = nil
+			bucket = bucket[:len(bucket)-1]
+			if len(bucket) == 0 {
+				delete(entries, labelHash)
+			} else {
+				entries[labelHash] = bucket
+			}
+			removed = valueEntry
+			break
+		}
+	}
+	if removed != nil {
+		c.seriesCount--
+		c.removeSnapshotTopologyLocked(removed.labelPairs)
+	}
+	if len(entries) == 0 {
+		delete(c.values, metricName)
+	}
+	return removed
 }
 
 // Collect implements Collector interface

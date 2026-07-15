@@ -1092,6 +1092,66 @@ func TestApplicationCollectorReleasesManagerCustomLabelOnStop(t *testing.T) {
 	}
 }
 
+func TestActiveManagerLabelsApplyToMissingLabeledOperationsUntilDetach(t *testing.T) {
+	t.Run("global tryDec", func(t *testing.T) {
+		Shutdown()
+		t.Cleanup(Shutdown)
+		config := limitedManagerConfig(nil)
+		config.CustomLabels = map[string]string{"region": "manager"}
+		if err := Init(config); err != nil {
+			t.Fatal(err)
+		}
+		collector := getGlobalLabeledCounters()
+		if err := collector.tryDec("missing_total", "region", "business"); !errors.Is(err, ErrLabelConflict) {
+			t.Fatalf("active tryDec error = %v, want ErrLabelConflict", err)
+		}
+		Shutdown()
+		if err := collector.tryDec("missing_total", "region", "business"); !errors.Is(err, ErrNonMonotonicCounter) {
+			t.Fatalf("detached tryDec error = %v, want ErrNonMonotonicCounter", err)
+		}
+	})
+
+	t.Run("application dec", func(t *testing.T) {
+		Shutdown()
+		t.Cleanup(Shutdown)
+		config := limitedManagerConfig(nil)
+		config.CustomLabels = map[string]string{"region": "manager"}
+		if err := Init(config); err != nil {
+			t.Fatal(err)
+		}
+		collector := NewApplicationCollector("application", nil)
+		if err := collector.dec("missing_total", []string{"region", "business"}); !errors.Is(err, ErrLabelConflict) {
+			t.Fatalf("active dec error = %v, want ErrLabelConflict", err)
+		}
+		getGlobalManager().Stop()
+		if err := collector.dec("missing_total", []string{"region", "business"}); err != nil {
+			t.Fatalf("detached dec error = %v, want nil", err)
+		}
+		Shutdown()
+	})
+
+	t.Run("registered tryDelete", func(t *testing.T) {
+		config := limitedManagerConfig(nil)
+		config.CustomLabels = map[string]string{"region": "manager"}
+		mgr, err := NewManager(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manager := mgr.(*managerImpl)
+		collector := NewLabeledCounterCollector("registered", nil)
+		if err := manager.RegisterCollectorChecked(collector); err != nil {
+			t.Fatal(err)
+		}
+		if err := collector.tryDelete("missing_total", []string{"region", "business"}); !errors.Is(err, ErrLabelConflict) {
+			t.Fatalf("active tryDelete error = %v, want ErrLabelConflict", err)
+		}
+		manager.Stop()
+		if err := collector.tryDelete("missing_total", []string{"region", "business"}); err != nil {
+			t.Fatalf("detached tryDelete error = %v, want nil", err)
+		}
+	})
+}
+
 func TestManagerLimiterRejectsLabeledCollectorReattachmentAndPreservesOwner(t *testing.T) {
 	managerOne := newTestLimitedManager(t, nil)
 	managerTwo := newTestLimitedManager(t, nil)
