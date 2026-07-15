@@ -455,11 +455,15 @@ func TestHistogramReservationReplacementReusesReservation(t *testing.T) {
 	collector.mutex.RLock()
 	hist := collector.histograms["latency_seconds"]
 	collector.mutex.RUnlock()
-	if got := hist.count.Load(); got != 0 {
+	metric, err := writePrometheusHistogram("latency_seconds", hist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := metric.GetSampleCount(); got != 0 {
 		t.Fatalf("replacement count = %d, want reset to 0", got)
 	}
-	if !reflect.DeepEqual(hist.buckets, []float64{5, 10}) {
-		t.Fatalf("replacement buckets = %v, want [5 10]", hist.buckets)
+	if got := histogramBounds(metric); !reflect.DeepEqual(got, []float64{5, 10}) {
+		t.Fatalf("replacement buckets = %v, want [5 10]", got)
 	}
 	if err := collector.tryRegisterHistogram("other_seconds", []float64{1}); !errors.Is(err, ErrSeriesLimit) {
 		t.Fatalf("new histogram error = %v, want ErrSeriesLimit", err)

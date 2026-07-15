@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 )
@@ -98,6 +99,88 @@ func BenchmarkHistogramObserveExisting(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		collector.Observe("latency", float64(i%200))
 	}
+}
+
+func benchmarkHistogramObserveSharedWriters(b *testing.B, writers int) {
+	collector := NewHistogramCollector("bench", nil)
+	collector.RegisterHistogram("latency", []float64{1, 2, 5, 10, 20, 50, 100})
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	var wg sync.WaitGroup
+	for worker := 0; worker < writers; worker++ {
+		wg.Add(1)
+		go func(offset int) {
+			defer wg.Done()
+			for i := offset; i < b.N; i += writers {
+				collector.Observe("latency", float64(i%200))
+			}
+		}(worker)
+	}
+	wg.Wait()
+}
+
+func benchmarkHistogramObserveDistributedWriters(b *testing.B, writers int) {
+	collector := NewHistogramCollector("bench", nil)
+	names := make([]string, writers)
+	for worker := 0; worker < writers; worker++ {
+		names[worker] = "latency_" + strconv.Itoa(worker)
+		collector.RegisterHistogram(names[worker], []float64{1, 2, 5, 10, 20, 50, 100})
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	var wg sync.WaitGroup
+	for worker := 0; worker < writers; worker++ {
+		wg.Add(1)
+		go func(offset int, name string) {
+			defer wg.Done()
+			for i := offset; i < b.N; i += writers {
+				collector.Observe(name, float64(i%200))
+			}
+		}(worker, names[worker])
+	}
+	wg.Wait()
+}
+
+func BenchmarkHistogramObserveSharedWriters1(b *testing.B) {
+	benchmarkHistogramObserveSharedWriters(b, 1)
+}
+
+func BenchmarkHistogramObserveSharedWriters2(b *testing.B) {
+	benchmarkHistogramObserveSharedWriters(b, 2)
+}
+
+func BenchmarkHistogramObserveSharedWriters4(b *testing.B) {
+	benchmarkHistogramObserveSharedWriters(b, 4)
+}
+
+func BenchmarkHistogramObserveSharedWriters8(b *testing.B) {
+	benchmarkHistogramObserveSharedWriters(b, 8)
+}
+
+func BenchmarkHistogramObserveSharedWriters16(b *testing.B) {
+	benchmarkHistogramObserveSharedWriters(b, 16)
+}
+
+func BenchmarkHistogramObserveDistributedWriters1(b *testing.B) {
+	benchmarkHistogramObserveDistributedWriters(b, 1)
+}
+
+func BenchmarkHistogramObserveDistributedWriters2(b *testing.B) {
+	benchmarkHistogramObserveDistributedWriters(b, 2)
+}
+
+func BenchmarkHistogramObserveDistributedWriters4(b *testing.B) {
+	benchmarkHistogramObserveDistributedWriters(b, 4)
+}
+
+func BenchmarkHistogramObserveDistributedWriters8(b *testing.B) {
+	benchmarkHistogramObserveDistributedWriters(b, 8)
+}
+
+func BenchmarkHistogramObserveDistributedWriters16(b *testing.B) {
+	benchmarkHistogramObserveDistributedWriters(b, 16)
 }
 
 func BenchmarkConvertToTimeSeries1000Metrics(b *testing.B) {

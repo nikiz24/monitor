@@ -430,10 +430,14 @@ func TestConcurrentSameSeriesFirstCreationHistogram(t *testing.T) {
 	if stored != 1 || hist == nil {
 		t.Fatalf("stored histograms = %d, latency entry = %v; want one entry", stored, hist != nil)
 	}
-	if got, want := hist.count.Load(), int64(workers*observations); got != want {
+	metric, err := writePrometheusHistogram("latency_seconds", hist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := metric.GetSampleCount(), uint64(workers*observations); got != want {
 		t.Fatalf("histogram count = %d, want %d", got, want)
 	}
-	if got, want := getSumSafely(hist), float64(workers*observations); got != want {
+	if got, want := metric.GetSampleSum(), float64(workers*observations); got != want {
 		t.Fatalf("histogram sum = %v, want %v", got, want)
 	}
 }
