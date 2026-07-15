@@ -121,6 +121,226 @@ func TestInternalMetricLabelNamesRemainValidBusinessSpecificLabels(t *testing.T)
 	}
 }
 
+func TestBuiltInCollectorsRejectReservedFamiliesBeforeMutation(t *testing.T) {
+	const adjacent = internalMetricSnapshotBuilds + "_business"
+
+	counters := NewCounterCollector("counter", nil)
+	for _, operation := range []struct {
+		name string
+		run  func() error
+	}{
+		{name: "add", run: func() error { return counters.tryAdd(internalMetricSnapshotBuilds, 1) }},
+		{name: "set", run: func() error { return counters.trySet(internalMetricSnapshotBuilds, 1) }},
+	} {
+		if err := operation.run(); !errors.Is(err, ErrReservedMetricName) {
+			t.Fatalf("counter %s error = %v, want ErrReservedMetricName", operation.name, err)
+		}
+	}
+	if len(counters.counters) != 0 || len(counters.types) != 0 {
+		t.Fatalf("reserved counter mutated collector: %#v/%#v", counters.counters, counters.types)
+	}
+	if err := counters.tryAdd(adjacent, 1); err != nil {
+		t.Fatalf("adjacent counter rejected: %v", err)
+	}
+
+	labeled := NewLabeledCounterCollector("labeled", nil)
+	if err := labeled.tryInc(internalMetricSnapshotBuilds, "result", "success"); !errors.Is(err, ErrReservedMetricName) {
+		t.Fatalf("labeled increment error = %v, want ErrReservedMetricName", err)
+	}
+	if err := labeled.trySet(internalMetricSnapshotBuilds, 1, "result", "success"); !errors.Is(err, ErrReservedMetricName) {
+		t.Fatalf("labeled set error = %v, want ErrReservedMetricName", err)
+	}
+	if labeled.seriesCount != 0 || len(labeled.values) != 0 {
+		t.Fatalf("reserved labeled update mutated collector: count=%d values=%#v", labeled.seriesCount, labeled.values)
+	}
+	if err := labeled.tryInc(adjacent, "result", "success"); err != nil {
+		t.Fatalf("adjacent labeled counter rejected: %v", err)
+	}
+
+	histograms := NewHistogramCollector("histogram", nil)
+	if err := histograms.tryRegisterHistogram(internalMetricSnapshotBuilds, []float64{1}); !errors.Is(err, ErrReservedMetricName) {
+		t.Fatalf("histogram register error = %v, want ErrReservedMetricName", err)
+	}
+	if err := histograms.tryObserve(internalMetricSnapshotBuilds, 1); !errors.Is(err, ErrReservedMetricName) {
+		t.Fatalf("histogram observe error = %v, want ErrReservedMetricName", err)
+	}
+	if len(histograms.histograms) != 0 {
+		t.Fatalf("reserved histogram update mutated collector: %#v", histograms.histograms)
+	}
+	if err := histograms.tryObserve(adjacent, 1); err != nil {
+		t.Fatalf("adjacent histogram rejected: %v", err)
+	}
+}
+
+func TestBuiltInCollectorsRejectReservedExistingFastUpdates(t *testing.T) {
+	counters := prefilledReservedCounterCollector(7)
+	if err := counters.tryAdd(internalMetricSnapshotBuilds, 2); !errors.Is(err, ErrReservedMetricName) {
+		t.Fatalf("counter fast update error = %v, want ErrReservedMetricName", err)
+	}
+	if got := counters.counters[internalMetricSnapshotBuilds].value.Load(); got != 7 {
+		t.Fatalf("reserved counter value = %d, want 7", got)
+	}
+
+	labeled := prefilledReservedLabeledCollector(7)
+	if err := labeled.tryInc(internalMetricSnapshotBuilds, "result", "success"); !errors.Is(err, ErrReservedMetricName) {
+		t.Fatalf("labeled fast update error = %v, want ErrReservedMetricName", err)
+	}
+	entry, ok := labeled.getValueEntryLocked(internalMetricSnapshotBuilds, hashLabels([]string{"result", "success"}), []string{"result", "success"})
+	if !ok || entry.getValue() != 7 {
+		t.Fatalf("reserved labeled value = %v/%v, want 7/true", entry, ok)
+	}
+
+	histograms := prefilledReservedHistogramCollector(1)
+	if err := histograms.tryObserve(internalMetricSnapshotBuilds, 1); !errors.Is(err, ErrReservedMetricName) {
+		t.Fatalf("histogram fast update error = %v, want ErrReservedMetricName", err)
+	}
+	metric, err := writePrometheusHistogram(internalMetricSnapshotBuilds, histograms.histograms[internalMetricSnapshotBuilds])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := metric.GetSampleCount(); got != 1 {
+		t.Fatalf("reserved histogram count = %d, want 1", got)
+	}
+}
+
+func TestGlobalBuiltInAPIsRejectReservedFamiliesAndReportVoidErrors(t *testing.T) {
+	initValidationTestManager(t, nil, nil, nil)
+	impl := getGlobalManager().(*managerImpl)
+
+	for name, operation := range map[string]func() error{
+		"counter":     func() error { return TryAddCounter(internalMetricSnapshotBuilds, 1) },
+		"labeled inc": func() error { return TryIncrementLabeledCounter(internalMetricSnapshotBuilds, "result", "success") },
+		"labeled set": func() error { return TrySetLabeledCounter(internalMetricSnapshotBuilds, 1, "result", "success") },
+	} {
+		if err := operation(); !errors.Is(err, ErrReservedMetricName) {
+			t.Fatalf("%s error = %v, want ErrReservedMetricName", name, err)
+		}
+	}
+
+	IncrementCounter(internalMetricSnapshotBuilds)
+	SetCounter(internalMetricSnapshotBuilds, 1)
+	IncrementLabeledCounter(internalMetricSnapshotBuilds, "result", "success")
+	SetLabeledCounter(internalMetricSnapshotBuilds, 1, "result", "success")
+	ObserveHistogram(internalMetricSnapshotBuilds, 1)
+	RegisterHistogramBuckets(internalMetricSnapshotBuilds, []float64{1})
+
+	if got := impl.internal.metricErrors[errorInvalidName].Load(); got != 6 {
+		t.Fatalf("void invalid-name errors = %d, want 6", got)
+	}
+	if len(getGlobalCounters().counters) != 0 || len(getGlobalLabeledCounters().values) != 0 || len(getGlobalHistograms().histograms) != 0 {
+		t.Fatal("reserved void API mutated a built-in collector")
+	}
+}
+
+func TestRegisterCollectorCheckedRejectsPrefilledReservedBuiltInsBeforeAttach(t *testing.T) {
+	var _ businessFamilyValidator = (*CounterCollector)(nil)
+	var _ businessFamilyValidator = (*LabeledCounterCollector)(nil)
+	var _ businessFamilyValidator = (*HistogramCollector)(nil)
+
+	tests := []struct {
+		name string
+		new  func() (Collector, func() bool)
+	}{
+		{
+			name: "counter",
+			new: func() (Collector, func() bool) {
+				collector := prefilledReservedCounterCollector(1)
+				return collector, func() bool {
+					return collector.limiter != nil || collectorHasRegistrations(&collector.registrations)
+				}
+			},
+		},
+		{
+			name: "labeled",
+			new: func() (Collector, func() bool) {
+				collector := prefilledReservedLabeledCollector(1)
+				return collector, func() bool {
+					return collector.limiter != nil || collectorHasRegistrations(&collector.registrations)
+				}
+			},
+		},
+		{
+			name: "histogram",
+			new: func() (Collector, func() bool) {
+				collector := prefilledReservedHistogramCollector(1)
+				return collector, func() bool {
+					return collector.limiter != nil || collectorHasRegistrations(&collector.registrations)
+				}
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			manager, err := NewManager(Config{
+				Namespace:   "app",
+				Subsystem:   "test",
+				ServiceName: "svc",
+				InstanceIP:  "127.0.0.1",
+				PrometheusExporter: &PrometheusExporterConfig{
+					ListenAddress: "127.0.0.1:0",
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			impl := manager.(*managerImpl)
+			defer impl.Stop()
+			collector, attached := test.new()
+			if err := impl.RegisterCollectorChecked(collector); !errors.Is(err, ErrReservedMetricName) {
+				t.Fatalf("RegisterCollectorChecked error = %v, want ErrReservedMetricName", err)
+			}
+			if attached() {
+				t.Fatal("rejected collector attached a limiter or registration token")
+			}
+			if len(impl.collectors) != 0 {
+				t.Fatalf("manager collector count = %d, want 0", len(impl.collectors))
+			}
+			assertLimiterEmpty(t, impl.limiter)
+		})
+	}
+}
+
+func TestValidateBusinessMetricFamilyFastPathDoesNotAllocate(t *testing.T) {
+	for _, name := range []string{"requests_total", internalMetricSnapshotBuilds + "_business"} {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			t.Fatal(err)
+		}
+		if allocations := testing.AllocsPerRun(1000, func() {
+			if err := validateBusinessMetricFamily(name); err != nil {
+				panic(err)
+			}
+		}); allocations != 0 {
+			t.Fatalf("validateBusinessMetricFamily(%q) allocations = %g, want 0", name, allocations)
+		}
+	}
+}
+
+func prefilledReservedCounterCollector(value int64) *CounterCollector {
+	collector := NewCounterCollector("prefilled-counter", nil)
+	entry := &counterValue{}
+	entry.value.Store(value)
+	collector.counters[internalMetricSnapshotBuilds] = entry
+	collector.types[internalMetricSnapshotBuilds] = Counter
+	return collector
+}
+
+func prefilledReservedLabeledCollector(value float64) *LabeledCounterCollector {
+	collector := NewLabeledCounterCollector("prefilled-labeled", nil)
+	labels := []string{"result", "success"}
+	entry := &labeledCounterValue{metricName: internalMetricSnapshotBuilds, labelPairs: labels}
+	entry.set(value, Counter)
+	collector.setValueEntryLocked(internalMetricSnapshotBuilds, hashLabels(labels), entry)
+	return collector
+}
+
+func prefilledReservedHistogramCollector(value float64) *HistogramCollector {
+	collector := NewHistogramCollector("prefilled-histogram", nil)
+	entry := &histogramEntry{metric: newPrometheusHistogram(internalMetricSnapshotBuilds, []float64{1})}
+	entry.metric.Observe(value)
+	collector.histograms[internalMetricSnapshotBuilds] = entry
+	return collector
+}
+
 func TestNewManagerRejectsInvalidCustomLabelsAndMetricPrefix(t *testing.T) {
 	invalidUTF8 := string([]byte{0xff})
 	tests := []struct {

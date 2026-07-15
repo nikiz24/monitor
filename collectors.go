@@ -117,8 +117,23 @@ func (c *CounterCollector) attachSeriesLimiterLocked(limiter *seriesLimiter) {
 	}
 }
 
+func (c *CounterCollector) validateBusinessFamilies() error {
+	c.mutex.RLock()
+	defer c.mutex.RUnlock()
+	for name := range c.counters {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Inc increments a counter by 1
 func (c *CounterCollector) Inc(name string) {
+	if err := validateBusinessMetricFamily(name); err != nil {
+		reportGlobalMetricError(err)
+		return
+	}
 	c.mutex.RLock()
 	counter, exists := c.counters[name]
 	c.mutex.RUnlock()
@@ -147,6 +162,9 @@ func (c *CounterCollector) tryInc(name string) error {
 }
 
 func (c *CounterCollector) tryDec(name string) error {
+	if err := validateBusinessMetricFamily(name); err != nil {
+		return err
+	}
 	return fmt.Errorf("%w: counter %q cannot be decremented", ErrNonMonotonicCounter, name)
 }
 
@@ -158,6 +176,9 @@ func (c *CounterCollector) tryAdd(name string, delta int64) error {
 }
 
 func (c *CounterCollector) add(name string, delta int64) error {
+	if err := validateBusinessMetricFamily(name); err != nil {
+		return err
+	}
 	c.mutex.RLock()
 	counter, exists := c.counters[name]
 	c.mutex.RUnlock()
@@ -169,6 +190,9 @@ func (c *CounterCollector) add(name string, delta int64) error {
 }
 
 func (c *CounterCollector) addMissing(name string, delta int64) error {
+	if err := validateBusinessMetricFamily(name); err != nil {
+		return err
+	}
 	c.admissionMu.Lock()
 	defer c.admissionMu.Unlock()
 
@@ -214,6 +238,9 @@ func (c *CounterCollector) Set(name string, value int64) {
 }
 
 func (c *CounterCollector) trySet(name string, value int64) error {
+	if err := validateBusinessMetricFamily(name); err != nil {
+		return err
+	}
 	c.mutex.RLock()
 	counter, exists := c.counters[name]
 	c.mutex.RUnlock()
@@ -446,6 +473,17 @@ func (c *LabeledCounterCollector) attachSeriesLimiterLocked(limiter *seriesLimit
 	}
 }
 
+func (c *LabeledCounterCollector) validateBusinessFamilies() error {
+	c.mutex.RLock()
+	defer c.mutex.RUnlock()
+	for name := range c.values {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Inc increments a labeled counter
 func (c *LabeledCounterCollector) Inc(metricName string, labels ...string) {
 	if err := c.tryInc(metricName, labels...); err != nil {
@@ -458,6 +496,9 @@ func (c *LabeledCounterCollector) tryInc(metricName string, labels ...string) er
 }
 
 func (c *LabeledCounterCollector) tryUpdate(metricName string, value float64, metricType MetricType, set bool, labels []string) error {
+	if err := validateBusinessMetricFamily(metricName); err != nil {
+		return err
+	}
 	labelHash := hashLabels(labels)
 	c.mutex.RLock()
 	valueEntry, exists := c.getValueEntryLocked(metricName, labelHash, labels)
@@ -545,6 +586,9 @@ func (c *LabeledCounterCollector) Dec(metricName string, labels ...string) {
 }
 
 func (c *LabeledCounterCollector) tryDec(metricName string, labels ...string) error {
+	if err := validateBusinessMetricFamily(metricName); err != nil {
+		return err
+	}
 	labelHash := hashLabels(labels)
 	c.mutex.RLock()
 	_, exists := c.getValueEntryLocked(metricName, labelHash, labels)
@@ -561,6 +605,9 @@ func (c *LabeledCounterCollector) tryDec(metricName string, labels ...string) er
 }
 
 func (c *LabeledCounterCollector) dec(metricName string, labels []string) error {
+	if err := validateBusinessMetricFamily(metricName); err != nil {
+		return err
+	}
 	labelHash := hashLabels(labels)
 	c.mutex.RLock()
 	valueEntry, exists := c.getValueEntryLocked(metricName, labelHash, labels)

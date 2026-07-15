@@ -102,6 +102,17 @@ func (h *HistogramCollector) attachSeriesLimiterLocked(limiter *seriesLimiter) {
 	}
 }
 
+func (h *HistogramCollector) validateBusinessFamilies() error {
+	h.mutex.RLock()
+	defer h.mutex.RUnlock()
+	for name := range h.histograms {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // RegisterHistogram registers a histogram with specified buckets.
 func (h *HistogramCollector) RegisterHistogram(name string, buckets []float64) {
 	if err := h.tryRegisterHistogram(name, buckets); err != nil {
@@ -110,6 +121,9 @@ func (h *HistogramCollector) RegisterHistogram(name string, buckets []float64) {
 }
 
 func (h *HistogramCollector) tryRegisterHistogram(name string, buckets []float64) error {
+	if err := validateBusinessMetricFamily(name); err != nil {
+		return err
+	}
 	ownedBuckets, err := validateHistogramBuckets(name, buckets)
 	if err != nil {
 		return err
@@ -151,6 +165,10 @@ func (h *HistogramCollector) tryRegisterHistogram(name string, buckets []float64
 
 // Observe records a value in a histogram.
 func (h *HistogramCollector) Observe(name string, value float64) {
+	if err := validateBusinessMetricFamily(name); err != nil {
+		reportGlobalMetricError(err)
+		return
+	}
 	h.mutex.RLock()
 	histogram, exists := h.histograms[name]
 	h.mutex.RUnlock()
@@ -164,6 +182,9 @@ func (h *HistogramCollector) Observe(name string, value float64) {
 }
 
 func (h *HistogramCollector) tryObserve(name string, value float64) error {
+	if err := validateBusinessMetricFamily(name); err != nil {
+		return err
+	}
 	h.mutex.RLock()
 	histogram, exists := h.histograms[name]
 	h.mutex.RUnlock()
@@ -175,6 +196,9 @@ func (h *HistogramCollector) tryObserve(name string, value float64) error {
 }
 
 func (h *HistogramCollector) tryObserveMissing(name string, value float64) error {
+	if err := validateBusinessMetricFamily(name); err != nil {
+		return err
+	}
 	h.admissionMu.Lock()
 	defer h.admissionMu.Unlock()
 

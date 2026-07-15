@@ -44,6 +44,10 @@ type managerRegisteredCollector interface {
 	unregisterManager(*collectorRegistrationToken)
 }
 
+type businessFamilyValidator interface {
+	validateBusinessFamilies() error
+}
+
 type collectorRegistrationToken struct {
 	limited bool
 }

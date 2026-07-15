@@ -340,6 +340,8 @@ func classifyMetricError(err error) metricErrorReason {
 		return errorLabelConflict
 	case errors.Is(err, ErrNonMonotonicCounter):
 		return errorNonMonotonicCounter
+	case errors.Is(err, ErrReservedMetricName):
+		return errorInvalidName
 	case errors.Is(err, ErrSeriesLimit):
 		return errorSeriesLimit
 	default:

@@ -37,6 +37,13 @@ type snapshotStaticCollector struct {
 	collectTo func(SnapshotAppender) error
 }
 
+type snapshotPairStaticCollector struct {
+	name       string
+	metricName string
+	value      float64
+	labelPairs []string
+}
+
 type cancellingLegacyCollector struct {
 	metrics []Metric
 	cancel  context.CancelFunc
@@ -60,6 +67,17 @@ func (c snapshotStaticCollector) Collect() []Metric {
 
 func (c snapshotStaticCollector) CollectTo(app SnapshotAppender) error {
 	return c.collectTo(app)
+}
+
+func (c snapshotPairStaticCollector) Name() string      { return c.name }
+func (c snapshotPairStaticCollector) Collect() []Metric { return nil }
+
+func (c snapshotPairStaticCollector) CollectTo(app SnapshotAppender) error {
+	pairs, ok := app.(snapshotPairAppender)
+	if !ok {
+		return errors.New("snapshot appender does not support scalar pairs")
+	}
+	return pairs.appendScalarPairs(c.metricName, Counter, c.value, c.labelPairs)
 }
 
 func newTestSnapshotBuilder(t *testing.T, mutate ...func(*snapshotBuildConfig)) *snapshotBuilder {
@@ -1761,11 +1779,12 @@ func TestBusinessCollectorsCannotInjectInternalMetricFamilies(t *testing.T) {
 						return app.AppendScalar(internalMetricSnapshotBuilds, Counter, 1, []SnapshotLabel{{Name: "result", Value: result}})
 					}}
 				case "pair":
-					pairs := NewLabeledCounterCollector(path, nil)
-					if err := pairs.tryInc(internalMetricSnapshotBuilds, "result", result); err != nil {
-						t.Fatal(err)
+					collector = snapshotPairStaticCollector{
+						name:       path,
+						metricName: internalMetricSnapshotBuilds,
+						value:      1,
+						labelPairs: []string{"result", result},
 					}
-					collector = pairs
 				case "legacy":
 					collector = snapshotLegacyCollector{name: path, metrics: []Metric{{
 						Name:       internalMetricSnapshotBuilds,

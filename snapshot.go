@@ -165,6 +165,10 @@ func (a businessSnapshotAppender) reserveSnapshotCapacity(hint snapshotCapacityH
 }
 
 func validateBusinessMetricFamily(name string) error {
+	const internalPrefix = "monitor_"
+	if len(name) < len(internalPrefix) || name[:len(internalPrefix)] != internalPrefix {
+		return nil
+	}
 	if isInternalMetricFamily(name) {
 		return fmt.Errorf("%w: metric %q is reserved for monitor self-metrics", ErrReservedMetricName, name)
 	}

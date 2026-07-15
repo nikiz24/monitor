@@ -290,6 +290,12 @@ func (m *managerImpl) registerCollector(collector Collector) error {
 		m.registrationMu.Unlock()
 		return ErrManagerStopped
 	}
+	if validator, ok := collector.(businessFamilyValidator); ok {
+		if err := validator.validateBusinessFamilies(); err != nil {
+			m.registrationMu.Unlock()
+			return err
+		}
+	}
 	if registered, ok := collector.(managerRegisteredCollector); ok {
 		already, err := registered.registerManager(m.registrationToken, m.limiter)
 		if err != nil {

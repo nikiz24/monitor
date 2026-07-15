@@ -472,6 +472,154 @@ func TestExporterSnapshotFailureCallsErrorHandlerSafely(t *testing.T) {
 	}
 }
 
+func TestExporterWriteFailureReportsAsynchronouslyWithoutChangingHealth(t *testing.T) {
+	sentinel := errors.New("response writer disconnected")
+	callbackStarted := make(chan error, 1)
+	releaseCallback := make(chan struct{})
+	callbackDone := make(chan struct{})
+	var callbackCalls atomic.Int64
+	dispatcher := newExporterErrorDispatcher(func(err error) {
+		callbackCalls.Add(1)
+		callbackStarted <- err
+		<-releaseCallback
+		close(callbackDone)
+		panic("output ErrorHandler panic must be recovered")
+	})
+	manager := &managerImpl{
+		config:         Config{},
+		exporterConfig: &PrometheusExporterConfig{},
+		exporterErrors: dispatcher,
+		internal:       &internalMetrics{},
+	}
+	cache := newSnapshotCache(time.Hour, func(context.Context) (*snapshot, error) {
+		return nil, errors.New("unexpected cache build")
+	})
+	refs := publishWeakTrackedOutputSnapshot(t, cache)
+	exporter := &exporterServer{
+		config:        PrometheusExporterConfig{Path: "/metrics"},
+		cache:         cache,
+		semaphore:     make(chan struct{}, 1),
+		internal:      manager.internal,
+		onOutputError: manager.reportExporterOutputError,
+	}
+	exporter.listening.Store(true)
+	manager.exporter = exporter
+	if err := manager.healthCheck(); err != nil {
+		t.Fatalf("health before write = %v", err)
+	}
+
+	writer := &failingResponseWriter{header: make(http.Header), err: sentinel}
+	serveDone := make(chan struct{})
+	go func() {
+		exporter.ServeHTTP(writer, httptest.NewRequest(http.MethodGet, "http://example.test/metrics", nil))
+		close(serveDone)
+	}()
+	select {
+	case <-serveDone:
+	case <-time.After(time.Second):
+		close(releaseCallback)
+		t.Fatal("ServeHTTP blocked on output ErrorHandler")
+	}
+	var callbackErr error
+	select {
+	case callbackErr = <-callbackStarted:
+	case <-time.After(time.Second):
+		close(releaseCallback)
+		t.Fatal("output error was not delivered")
+	}
+	if !errors.Is(callbackErr, sentinel) {
+		close(releaseCallback)
+		t.Fatalf("ErrorHandler error = %v, want sentinel", callbackErr)
+	}
+	if writer.status != http.StatusOK {
+		close(releaseCallback)
+		t.Fatalf("committed status = %d, want 200", writer.status)
+	}
+	if got := manager.internal.exporterRequests[exporter200].Load(); got != 1 {
+		close(releaseCallback)
+		t.Fatalf("200 count = %d, want 1", got)
+	}
+	if got := manager.internal.exporterRequests[exporter500].Load(); got != 0 {
+		close(releaseCallback)
+		t.Fatalf("500 count = %d, want 0", got)
+	}
+	if got := manager.internal.metricErrors[errorSnapshot].Load(); got != 1 {
+		close(releaseCallback)
+		t.Fatalf("snapshot error count = %d, want 1", got)
+	}
+	if exporter.inFlight.Load() != 0 || manager.internal.exporterInFlight.Load() != 0 {
+		close(releaseCallback)
+		t.Fatalf("in-flight values = %d/%d, want 0/0", exporter.inFlight.Load(), manager.internal.exporterInFlight.Load())
+	}
+	if err := manager.healthCheck(); err != nil {
+		close(releaseCallback)
+		t.Fatalf("write failure changed health: %v", err)
+	}
+
+	cache.Close()
+	forceTwoGCs()
+	assertWeakSnapshotStorageCleared(t, refs)
+	stopDone := make(chan struct{})
+	go func() {
+		dispatcher.Stop()
+		close(stopDone)
+	}()
+	select {
+	case <-stopDone:
+	case <-time.After(time.Second):
+		close(releaseCallback)
+		t.Fatal("dispatcher Stop blocked on output ErrorHandler")
+	}
+	close(releaseCallback)
+	select {
+	case <-callbackDone:
+	case <-time.After(time.Second):
+		t.Fatal("blocking output ErrorHandler did not finish")
+	}
+	if got := callbackCalls.Load(); got != 1 {
+		t.Fatalf("ErrorHandler calls = %d, want 1", got)
+	}
+}
+
+func TestExporterOutputErrorHandlerCanStopManagerReentrantly(t *testing.T) {
+	sentinel := errors.New("reentrant writer failure")
+	callbackDone := make(chan struct{})
+	callbackErr := make(chan error, 1)
+	var manager Manager
+	config := exporterManagerConfig(&PrometheusExporterConfig{
+		ListenAddress:   "127.0.0.1:0",
+		ShutdownTimeout: 200 * time.Millisecond,
+	})
+	config.ErrorHandler = func(err error) {
+		callbackErr <- err
+		manager.Stop()
+		close(callbackDone)
+	}
+	var err error
+	manager, err = NewManager(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Start(); err != nil {
+		t.Fatal(err)
+	}
+	impl := manager.(*managerImpl)
+	writer := &failingResponseWriter{header: make(http.Header), err: sentinel}
+	started := time.Now()
+	impl.exporter.ServeHTTP(writer, httptest.NewRequest(http.MethodGet, "http://example.test/metrics", nil))
+	select {
+	case <-callbackDone:
+	case <-time.After(time.Second):
+		t.Fatal("reentrant output ErrorHandler did not return")
+	}
+	if elapsed := time.Since(started); elapsed >= impl.exporter.config.ShutdownTimeout/2 {
+		t.Fatalf("reentrant output ErrorHandler took %s", elapsed)
+	}
+	if got := <-callbackErr; !errors.Is(got, sentinel) {
+		t.Fatalf("ErrorHandler error = %v, want sentinel", got)
+	}
+}
+
 func TestExporterSharedBuildFailureCallsErrorHandlerOnce(t *testing.T) {
 	collector := newBlockingErrorCollector(errors.New("shared build failed"))
 	var callbackCalls atomic.Int64
@@ -1565,6 +1713,37 @@ func setSnapshotCacheBuild(cache *snapshotCache, build func(context.Context) (*s
 	cache.buildGate.Lock()
 	cache.build = build
 	cache.buildGate.Unlock()
+}
+
+type failingResponseWriter struct {
+	header http.Header
+	status int
+	err    error
+}
+
+func (w *failingResponseWriter) Header() http.Header { return w.header }
+
+func (w *failingResponseWriter) WriteHeader(status int) {
+	if w.status == 0 {
+		w.status = status
+	}
+}
+
+func (w *failingResponseWriter) Write([]byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return 0, w.err
+}
+
+func publishWeakTrackedOutputSnapshot(t *testing.T, cache *snapshotCache) weakSnapshotStorageRefs {
+	t.Helper()
+	built, refs := newWeakTrackedSnapshot()
+	built.CapturedAt = time.Now()
+	if _, err := cache.publish(built); err != nil {
+		t.Fatal(err)
+	}
+	return refs
 }
 
 func assertExporterStatus(t *testing.T, status map[string]interface{}, enabled, listening bool, address, path string, cached bool, stored int64) {

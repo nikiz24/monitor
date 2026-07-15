@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -30,9 +31,10 @@ type exporterServer struct {
 	inFlight  atomic.Int64
 	lastErr   atomic.Pointer[exporterError]
 
-	beforeWrite atomic.Pointer[exporterBeforeWrite]
-	onError     func(error)
-	failureOnce sync.Once
+	beforeWrite   atomic.Pointer[exporterBeforeWrite]
+	onError       func(error)
+	onOutputError func(error)
+	failureOnce   sync.Once
 }
 
 type exporterError struct {
@@ -102,14 +104,28 @@ func (e *exporterServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if hook := e.beforeWrite.Load(); hook != nil && hook.fn != nil {
 		hook.fn()
 	}
-	_, _ = w.Write(payload)
+	written, writeErr := w.Write(payload)
+	if writeErr == nil && written != len(payload) {
+		writeErr = io.ErrShortWrite
+	}
 	e.recordRequest(exporter200)
+	if writeErr != nil {
+		e.reportOutputError(writeErr)
+	}
 }
 
 func (e *exporterServer) recordRequest(code exporterCode) {
 	if e.internal != nil {
 		e.internal.recordExporterRequest(code)
 	}
+}
+
+func (e *exporterServer) reportOutputError(err error) {
+	if err == nil || e.onOutputError == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	e.onOutputError(err)
 }
 
 func (e *exporterServer) URL() string {
@@ -345,12 +361,13 @@ func (m *managerImpl) startExporter() error {
 	m.lastExporterErr = nil
 
 	exporter := &exporterServer{
-		config:    *m.exporterConfig,
-		listener:  listener,
-		cache:     m.snapshotCache,
-		semaphore: make(chan struct{}, m.exporterConfig.MaxConcurrentScrapes),
-		internal:  m.internal,
-		onError:   m.reportExporterLifecycleError,
+		config:        *m.exporterConfig,
+		listener:      listener,
+		cache:         m.snapshotCache,
+		semaphore:     make(chan struct{}, m.exporterConfig.MaxConcurrentScrapes),
+		internal:      m.internal,
+		onError:       m.reportExporterLifecycleError,
+		onOutputError: m.reportExporterOutputError,
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/", exporter)
@@ -392,6 +409,22 @@ func (m *managerImpl) reportExporterLifecycleError(err error) {
 	if err != nil {
 		m.exporterErrors.DispatchLifecycle(err)
 	}
+}
+
+func (m *managerImpl) reportExporterOutputError(err error) {
+	if err == nil {
+		return
+	}
+	wrapped := fmt.Errorf("write Prometheus exporter response: %w", err)
+	m.internal.recordMetricError(errorSnapshot)
+	if m.config.Logger != nil {
+		now := time.Now().UnixNano()
+		last := m.internal.lastErrorLog[errorSnapshot].Load()
+		if now-last >= int64(time.Minute) && m.internal.lastErrorLog[errorSnapshot].CompareAndSwap(last, now) {
+			m.config.Logger.Warn("Prometheus exporter response write failed", zap.Error(wrapped))
+		}
+	}
+	m.exporterErrors.DispatchSnapshot(wrapped)
 }
 
 func (m *managerImpl) exporterHealth() error {
