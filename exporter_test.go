@@ -1,10 +1,12 @@
 package monitor
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -741,11 +743,14 @@ func TestExporterBindFailureReportsErrorAsynchronously(t *testing.T) {
 func TestExporterErrorHandlerDispatchHasOneCallbackInFlight(t *testing.T) {
 	var active atomic.Int64
 	var maximum atomic.Int64
+	var callbackCalls atomic.Int64
+	var builds atomic.Int64
 	callbackStarted := make(chan struct{})
 	releaseCallback := make(chan struct{})
 	var startOnce sync.Once
 	cfg := exporterManagerConfig(&PrometheusExporterConfig{ListenAddress: "127.0.0.1:0"})
 	cfg.ErrorHandler = func(error) {
+		callbackCalls.Add(1)
 		current := active.Add(1)
 		for {
 			old := maximum.Load()
@@ -763,7 +768,7 @@ func TestExporterErrorHandlerDispatchHasOneCallbackInFlight(t *testing.T) {
 	}
 	impl := mgr.(*managerImpl)
 	setSnapshotCacheBuild(impl.snapshotCache, func(context.Context) (*snapshot, error) {
-		return nil, errors.New("repeated failure")
+		return nil, fmt.Errorf("independent failure %d", builds.Add(1))
 	})
 	if err := mgr.Start(); err != nil {
 		t.Fatal(err)
@@ -789,6 +794,13 @@ func TestExporterErrorHandlerDispatchHasOneCallbackInFlight(t *testing.T) {
 		t.Fatalf("concurrent ErrorHandler calls = %d, want one", got)
 	}
 	close(releaseCallback)
+	waitForAtomicAtLeast(t, &callbackCalls, 33)
+	if got := callbackCalls.Load(); got != 33 {
+		t.Fatalf("ErrorHandler calls = %d, want one for each of 33 independent failures", got)
+	}
+	if got := builds.Load(); got != 33 {
+		t.Fatalf("snapshot builds = %d, want 33 independent operations", got)
+	}
 }
 
 func TestExporterRuntimeFailureIsDeliveredWhenSnapshotQueueIsBusy(t *testing.T) {
@@ -1197,6 +1209,36 @@ func TestExporterDefaultServeMuxIsIsolated(t *testing.T) {
 	}
 }
 
+func TestExporterRejectsNonExactRawRequestPathsWithoutRedirect(t *testing.T) {
+	mgr := newStartedExporterManager(t, PrometheusExporterConfig{ListenAddress: "127.0.0.1:0"})
+	defer mgr.Stop()
+	address := mgr.(*managerImpl).exporter.listener.Addr().String()
+
+	for _, requestTarget := range []string{
+		"//metrics",
+		"/./metrics",
+		"/metrics/.",
+		"/metrics//",
+		"/metrics/../metrics",
+		"/metrics/%2e%2e/metrics",
+	} {
+		t.Run(requestTarget, func(t *testing.T) {
+			response := doRawExporterRequest(t, address, requestTarget)
+			if response.status != http.StatusNotFound {
+				t.Fatalf("raw target %q status = %d, want 404; Location=%q body=%q", requestTarget, response.status, response.header.Get("Location"), response.body)
+			}
+			if location := response.header.Get("Location"); location != "" {
+				t.Fatalf("raw target %q redirected to %q", requestTarget, location)
+			}
+		})
+	}
+
+	exact := doRawExporterRequest(t, address, "/metrics?probe=1")
+	if exact.status != http.StatusOK {
+		t.Fatalf("exact raw path with query status = %d, want 200; body=%q", exact.status, exact.body)
+	}
+}
+
 func TestExporterRepeatedStartIsConcurrentAndIdempotent(t *testing.T) {
 	mgr := newStartedExporterManager(t, PrometheusExporterConfig{ListenAddress: "127.0.0.1:0"})
 	defer mgr.Stop()
@@ -1228,6 +1270,71 @@ func TestExporterRepeatedStartIsConcurrentAndIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	response.Body.Close()
+}
+
+func TestExporterOneHundredFullListenerLifecyclesCleanConnections(t *testing.T) {
+	for iteration := range 100 {
+		func() {
+			mgr, err := NewManager(exporterManagerConfig(&PrometheusExporterConfig{ListenAddress: "127.0.0.1:0"}))
+			if err != nil {
+				t.Fatalf("iteration %d NewManager: %v", iteration, err)
+			}
+			defer mgr.Stop()
+			if err := mgr.Start(); err != nil {
+				t.Fatalf("iteration %d Start: %v", iteration, err)
+			}
+			impl := mgr.(*managerImpl)
+			exporter := impl.exporter
+			address := exporter.listener.Addr().String()
+			conn, err := net.Dial("tcp", address)
+			if err != nil {
+				t.Fatalf("iteration %d dial: %v", iteration, err)
+			}
+			defer conn.Close()
+			reader := bufio.NewReader(conn)
+			if _, err := fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: keep-alive\r\n\r\n", exporter.config.Path, address); err != nil {
+				t.Fatalf("iteration %d request write: %v", iteration, err)
+			}
+			response, err := http.ReadResponse(reader, &http.Request{Method: http.MethodGet})
+			if err != nil {
+				t.Fatalf("iteration %d response read: %v", iteration, err)
+			}
+			if _, err := io.Copy(io.Discard, response.Body); err != nil {
+				response.Body.Close()
+				t.Fatalf("iteration %d response body: %v", iteration, err)
+			}
+			response.Body.Close()
+			if response.StatusCode != http.StatusOK {
+				t.Fatalf("iteration %d status = %d, want 200", iteration, response.StatusCode)
+			}
+
+			mgr.Stop()
+			if exporter.listening.Load() {
+				t.Fatalf("iteration %d exporter still listening", iteration)
+			}
+			if got := exporter.inFlight.Load(); got != 0 {
+				t.Fatalf("iteration %d inFlight = %d, want 0", iteration, got)
+			}
+			if impl.snapshotCache.current.Load() != nil {
+				t.Fatalf("iteration %d retained cached snapshot", iteration)
+			}
+			if err := conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+				t.Fatalf("iteration %d read deadline: %v", iteration, err)
+			}
+			_, readErr := reader.ReadByte()
+			if readErr == nil {
+				t.Fatalf("iteration %d keep-alive connection remained open after Stop", iteration)
+			}
+			var networkErr net.Error
+			if errors.As(readErr, &networkErr) && networkErr.Timeout() {
+				t.Fatalf("iteration %d keep-alive connection timed out instead of closing: %v", iteration, readErr)
+			}
+			if reopened, err := net.DialTimeout("tcp", address, 50*time.Millisecond); err == nil {
+				reopened.Close()
+				t.Fatalf("iteration %d listener accepted a connection after Stop", iteration)
+			}
+		}()
+	}
 }
 
 func TestExporterInvalidBindAddressRecordsHealthAndStatus(t *testing.T) {
@@ -1369,6 +1476,34 @@ func readResponseBody(t *testing.T, response *http.Response) []byte {
 		t.Fatal(err)
 	}
 	return body
+}
+
+type rawHTTPResponse struct {
+	status int
+	header http.Header
+	body   []byte
+}
+
+func doRawExporterRequest(t *testing.T, address, requestTarget string) rawHTTPResponse {
+	t.Helper()
+	conn, err := net.Dial("tcp", address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", requestTarget, address); err != nil {
+		t.Fatal(err)
+	}
+	response, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(response.Body)
+	response.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rawHTTPResponse{status: response.StatusCode, header: response.Header, body: body}
 }
 
 func waitForInFlight(t *testing.T, exporter *exporterServer, want int64) {

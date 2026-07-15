@@ -130,7 +130,9 @@ type exporterErrorDispatcher struct {
 
 	mu               sync.Mutex
 	pendingLifecycle error
+	lifecycleCount   uint64
 	pendingSnapshot  error
+	snapshotCount    uint64
 	closing          bool
 }
 
@@ -152,12 +154,18 @@ func (d *exporterErrorDispatcher) run() {
 		for {
 			d.mu.Lock()
 			var err error
-			if d.pendingLifecycle != nil {
+			if d.lifecycleCount != 0 {
 				err = d.pendingLifecycle
-				d.pendingLifecycle = nil
-			} else if d.pendingSnapshot != nil {
+				d.lifecycleCount--
+				if d.lifecycleCount == 0 {
+					d.pendingLifecycle = nil
+				}
+			} else if d.snapshotCount != 0 {
 				err = d.pendingSnapshot
-				d.pendingSnapshot = nil
+				d.snapshotCount--
+				if d.snapshotCount == 0 {
+					d.pendingSnapshot = nil
+				}
 			} else if d.closing {
 				d.handler = nil
 				d.mu.Unlock()
@@ -181,8 +189,8 @@ func (d *exporterErrorDispatcher) DispatchSnapshot(err error) {
 		return
 	}
 	d.mu.Lock()
-	if !d.closing && d.pendingSnapshot == nil {
-		d.pendingSnapshot = err
+	if !d.closing {
+		d.enqueueSnapshot(err)
 	}
 	d.mu.Unlock()
 	d.signal()
@@ -193,8 +201,8 @@ func (d *exporterErrorDispatcher) DispatchLifecycle(err error) {
 		return
 	}
 	d.mu.Lock()
-	if !d.closing && d.pendingLifecycle == nil {
-		d.pendingLifecycle = err
+	if !d.closing {
+		d.enqueueLifecycle(err)
 	}
 	d.mu.Unlock()
 	d.signal()
@@ -207,6 +215,27 @@ func (d *exporterErrorDispatcher) signal() {
 	}
 }
 
+func (d *exporterErrorDispatcher) enqueueSnapshot(err error) {
+	if d.snapshotCount == 0 {
+		d.pendingSnapshot = err
+	}
+	// A backlog keeps one representative error plus a fixed-width callback
+	// count. At uint64 saturation, further operations coalesce into that final
+	// representative count instead of growing memory.
+	if d.snapshotCount != ^uint64(0) {
+		d.snapshotCount++
+	}
+}
+
+func (d *exporterErrorDispatcher) enqueueLifecycle(err error) {
+	if d.lifecycleCount == 0 {
+		d.pendingLifecycle = err
+	}
+	if d.lifecycleCount != ^uint64(0) {
+		d.lifecycleCount++
+	}
+}
+
 func (d *exporterErrorDispatcher) Stop() {
 	if d == nil {
 		return
@@ -215,6 +244,26 @@ func (d *exporterErrorDispatcher) Stop() {
 	d.closing = true
 	d.mu.Unlock()
 	d.signal()
+}
+
+type exactExporterPathHandler struct {
+	path string
+	next http.Handler
+}
+
+func (h exactExporterPathHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	rawPath := r.RequestURI
+	if rawPath == "" {
+		rawPath = r.URL.RequestURI()
+	}
+	if query := strings.IndexByte(rawPath, '?'); query >= 0 {
+		rawPath = rawPath[:query]
+	}
+	if rawPath != h.path {
+		http.NotFound(w, r)
+		return
+	}
+	h.next.ServeHTTP(w, r)
 }
 
 func acceptsGzip(header http.Header) bool {
@@ -280,7 +329,7 @@ func (m *managerImpl) startExporter() error {
 	mux := http.NewServeMux()
 	mux.Handle("/", exporter)
 	exporter.server = &http.Server{
-		Handler:           mux,
+		Handler:           exactExporterPathHandler{path: exporter.config.Path, next: mux},
 		ReadHeaderTimeout: m.exporterConfig.ReadHeaderTimeout,
 		WriteTimeout:      m.exporterConfig.WriteTimeout,
 		IdleTimeout:       m.exporterConfig.IdleTimeout,
