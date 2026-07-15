@@ -549,6 +549,34 @@ func TestLabeledCounterSnapshotCapacityHintTracksLifecycle(t *testing.T) {
 	assertLabeledCounterSnapshotCapacityHint(t, collector, snapshotCapacityHint{})
 }
 
+func TestLabeledCounterSnapshotCapacityHintRemainsConservativeAfterDeletingFormerMax(t *testing.T) {
+	collector := NewLabeledCounterCollector("former-max", nil)
+	collector.SetTTL(0)
+	collector.Inc("requests_total", "alpha", "1111", "beta", "2222", "gamma", "3333", "delta", "4444")
+	collector.Inc("requests_total", "route", "/v1", "status", "200")
+	collector.Inc("requests_total", "zone", "west")
+
+	collector.Delete("requests_total", "alpha", "1111", "beta", "2222", "gamma", "3333", "delta", "4444")
+
+	want := snapshotCapacityHint{
+		sampleCount: 2, labelCount: 3, labelDataBytes: 25,
+		maxSampleLabels: 3, maxSampleLabelBytes: 25,
+	}
+	assertLabeledCounterSnapshotCapacityHint(t, collector, want)
+	if want.maxSampleLabels > want.labelCount || want.maxSampleLabelBytes > want.labelDataBytes {
+		t.Fatalf("conservative maxima exceed totals: %#v", want)
+	}
+	for _, metric := range collector.Collect() {
+		labelBytes := 0
+		for name, value := range metric.Labels {
+			labelBytes += len(name) + len(value)
+		}
+		if len(metric.Labels) > want.maxSampleLabels || int64(labelBytes) > want.maxSampleLabelBytes {
+			t.Fatalf("capacity hint underestimates remaining metric: hint=%#v metric=%#v", want, metric)
+		}
+	}
+}
+
 func assertLabeledCounterSnapshotCapacityHint(t *testing.T, collector *LabeledCounterCollector, want snapshotCapacityHint) {
 	t.Helper()
 	collector.mutex.RLock()

@@ -202,6 +202,24 @@ func BenchmarkLabeledCounterSetExistingSeries(b *testing.B) {
 	}
 }
 
+func BenchmarkLabeledCounterDelete100000Series(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		collector := newTask5LabeledCounterCollector(100_000)
+		b.StartTimer()
+		collector.Delete(
+			"requests_total",
+			"method", "POST",
+			"route", "/v1/resources/99999",
+			"status", "200",
+		)
+		b.StopTimer()
+		if got := collector.valueCountLocked(); got != 99_999 {
+			b.Fatalf("series after delete = %d, want 99999", got)
+		}
+	}
+}
+
 func BenchmarkLabeledCounterCollect1000Series(b *testing.B) {
 	collector := NewLabeledCounterCollector("bench", nil)
 	collector.SetTTL(0)

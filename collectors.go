@@ -684,7 +684,7 @@ func (c *LabeledCounterCollector) tryDelete(metricName string, labels []string) 
 		}
 		if removed != nil {
 			c.seriesCount--
-			c.rebuildSnapshotCapacityHintLocked()
+			c.removeSnapshotTopologyLocked(removed.labelPairs)
 		}
 		if len(entries) == 0 {
 			delete(c.values, metricName)
@@ -964,6 +964,31 @@ func (c *LabeledCounterCollector) addSnapshotTopologyLocked(labelPairs []string)
 	if seriesBytes > c.snapshotMaxLabelBytes {
 		c.snapshotMaxLabelBytes = seriesBytes
 	}
+}
+
+func (c *LabeledCounterCollector) removeSnapshotTopologyLocked(labelPairs []string) {
+	if c.seriesCount == 0 {
+		c.snapshotLabels = 0
+		c.snapshotLabelBytes = 0
+		c.snapshotMaxLabels = 0
+		c.snapshotMaxLabelBytes = 0
+		return
+	}
+
+	labelCount := len(labelPairs) / 2
+	c.snapshotLabels = max(c.snapshotLabels-labelCount, 0)
+	seriesBytes := int64(0)
+	for _, part := range labelPairs {
+		partBytes := int64(len(part))
+		if partBytes > math.MaxInt64-seriesBytes {
+			seriesBytes = math.MaxInt64
+			break
+		}
+		seriesBytes += partBytes
+	}
+	c.snapshotLabelBytes = max(c.snapshotLabelBytes-seriesBytes, 0)
+	c.snapshotMaxLabels = min(c.snapshotMaxLabels, c.snapshotLabels)
+	c.snapshotMaxLabelBytes = min(c.snapshotMaxLabelBytes, c.snapshotLabelBytes)
 }
 
 func (c *LabeledCounterCollector) rebuildSnapshotCapacityHintLocked() {
