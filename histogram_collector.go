@@ -149,11 +149,10 @@ func (h *HistogramCollector) tryRegisterHistogram(name string, buckets []float64
 			return err
 		}
 	}
-	ownedBuckets, err := validateHistogramBuckets(name, buckets)
-	if err != nil {
+	if err := validateMetricName(name); err != nil {
 		return err
 	}
-	extraBytes, err := histogramStoreExtraBytes(int64(len(ownedBuckets)))
+	extraBytes, err := histogramStoreExtraBytes(int64(len(buckets)))
 	if err != nil {
 		return err
 	}
@@ -171,9 +170,11 @@ func (h *HistogramCollector) tryRegisterHistogram(name string, buckets []float64
 	h.mutex.RUnlock()
 
 	reservation := seriesReservation{}
+	resize := seriesReservationResize{}
 	if h.limiter != nil {
 		if exists {
-			if err := h.limiter.resizeReservation(&current.reservation, name, nil, extraBytes); err != nil {
+			resize, err = h.limiter.prepareReservationResize(&current.reservation, name, nil, extraBytes)
+			if err != nil {
 				return err
 			}
 		} else {
@@ -183,11 +184,21 @@ func (h *HistogramCollector) tryRegisterHistogram(name string, buckets []float64
 			}
 		}
 	}
+	ownedBuckets, err := copyAndValidateHistogramBuckets(name, buckets)
+	if err != nil {
+		releaseSeriesReservation(&reservation)
+		resize.rollback()
+		return err
+	}
 
 	replacement := &histogramEntry{
 		metric:      newPrometheusHistogram(name, ownedBuckets),
 		reservation: reservation,
 		extraBytes:  extraBytes,
+	}
+	if err := resize.commit(); err != nil {
+		releaseSeriesReservation(&replacement.reservation)
+		return err
 	}
 	var abortedReservation seriesReservation
 	h.mutex.Lock()
@@ -358,6 +369,10 @@ func validateHistogramBuckets(name string, buckets []float64) ([]float64, error)
 	if err := validateMetricName(name); err != nil {
 		return nil, err
 	}
+	return copyAndValidateHistogramBuckets(name, buckets)
+}
+
+func copyAndValidateHistogramBuckets(name string, buckets []float64) ([]float64, error) {
 	owned := append([]float64(nil), buckets...)
 	sort.Float64s(owned)
 	for i, bucket := range owned {

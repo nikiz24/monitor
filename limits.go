@@ -72,6 +72,14 @@ type seriesReservationPlan struct {
 	extraBytes    int64
 }
 
+type seriesReservationResize struct {
+	limiter     *seriesLimiter
+	reservation *seriesReservation
+	oldBytes    int64
+	newBytes    int64
+	prepared    bool
+}
+
 type admissionCleanupCollector interface {
 	cleanupExpiredForAdmission()
 }
@@ -158,12 +166,21 @@ func (l *seriesLimiter) reserveBatch(plans []seriesReservationPlan) error {
 }
 
 func (l *seriesLimiter) resizeReservation(reservation *seriesReservation, name string, businessPairs []string, extraBytes int64) error {
+	resize, err := l.prepareReservationResize(reservation, name, businessPairs, extraBytes)
+	if err != nil {
+		return err
+	}
+	return resize.commit()
+}
+
+func (l *seriesLimiter) prepareReservationResize(reservation *seriesReservation, name string, businessPairs []string, extraBytes int64) (seriesReservationResize, error) {
+	resize := seriesReservationResize{}
 	charge, labelCount, labelBytes := l.seriesCharge(name, businessPairs)
 	if reservation == nil ||
 		l.maxLabels > 0 && labelCount > l.maxLabels ||
 		l.maxLabelBytes > 0 && labelBytes > int64(l.maxLabelBytes) ||
 		extraBytes < 0 || charge > maxSeriesReservationBytes-extraBytes {
-		return ErrSeriesLimit
+		return resize, ErrSeriesLimit
 	}
 	charge += extraBytes
 
@@ -172,14 +189,19 @@ func (l *seriesLimiter) resizeReservation(reservation *seriesReservation, name s
 		l.mu.Lock()
 		if !reservation.active || reservation.owner != l {
 			l.mu.Unlock()
-			return ErrSeriesLimit
+			return resize, ErrSeriesLimit
 		}
 		delta := charge - reservation.bytes
 		if delta <= 0 {
-			l.bytes.Add(delta)
-			reservation.bytes = charge
+			resize = seriesReservationResize{
+				limiter:     l,
+				reservation: reservation,
+				oldBytes:    reservation.bytes,
+				newBytes:    charge,
+				prepared:    true,
+			}
 			l.mu.Unlock()
-			return nil
+			return resize, nil
 		}
 		currentBytes := l.bytes.Load()
 		if !cleaned && reachesPressure(currentBytes, delta, l.maxBytes) {
@@ -194,17 +216,58 @@ func (l *seriesLimiter) resizeReservation(reservation *seriesReservation, name s
 		}
 		if !wouldOverflowInt64(currentBytes, delta) && !exceedsLimit(currentBytes, delta, l.maxBytes) {
 			l.bytes.Add(delta)
+			oldBytes := reservation.bytes
 			reservation.bytes = charge
+			resize = seriesReservationResize{
+				limiter:     l,
+				reservation: reservation,
+				oldBytes:    oldBytes,
+				newBytes:    charge,
+				prepared:    true,
+			}
 			l.mu.Unlock()
-			return nil
+			return resize, nil
 		}
 		l.mu.Unlock()
 		if cleaned {
-			return ErrSeriesLimit
+			return resize, ErrSeriesLimit
 		}
 		l.runCleanup()
 		cleaned = true
 	}
+}
+
+func (r *seriesReservationResize) commit() error {
+	if !r.prepared {
+		return nil
+	}
+	if r.newBytes < r.oldBytes {
+		r.limiter.mu.Lock()
+		if !r.reservation.active || r.reservation.owner != r.limiter || r.reservation.bytes != r.oldBytes {
+			r.limiter.mu.Unlock()
+			return ErrSeriesLimit
+		}
+		r.limiter.bytes.Add(r.newBytes - r.oldBytes)
+		r.reservation.bytes = r.newBytes
+		r.limiter.mu.Unlock()
+	}
+	r.prepared = false
+	return nil
+}
+
+func (r *seriesReservationResize) rollback() {
+	if !r.prepared {
+		return
+	}
+	if r.newBytes > r.oldBytes {
+		r.limiter.mu.Lock()
+		if r.reservation.active && r.reservation.owner == r.limiter && r.reservation.bytes == r.newBytes {
+			r.limiter.bytes.Add(r.oldBytes - r.newBytes)
+			r.reservation.bytes = r.oldBytes
+		}
+		r.limiter.mu.Unlock()
+	}
+	r.prepared = false
 }
 
 func (l *seriesLimiter) release(reservation *seriesReservation) {

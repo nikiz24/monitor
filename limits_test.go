@@ -184,6 +184,149 @@ func TestHistogramAdmissionChargesExactExtraBeforeStorage(t *testing.T) {
 	}
 }
 
+func TestHistogramLimitRejectionDoesNotAllocateBucketSizedStorage(t *testing.T) {
+	const largeBucketCount = 1 << 20
+	largeBuckets := make([]float64, largeBucketCount)
+	for index := range largeBuckets {
+		largeBuckets[index] = float64(index + 1)
+	}
+	measure := func(buckets []float64) (uint64, float64) {
+		collector := NewHistogramCollector("histogram", nil)
+		limiter := newTestSeriesLimiter(1, 1, 10, 1<<10, nil)
+		if err := collector.setSeriesLimiter(limiter); err != nil {
+			t.Fatal(err)
+		}
+		var registerErr error
+		allocated := task12TotalAlloc(func() {
+			registerErr = collector.tryRegisterHistogram("latency_seconds", buckets)
+		})
+		if !errors.Is(registerErr, ErrSeriesLimit) {
+			t.Fatalf("limit rejection error = %v, want ErrSeriesLimit", registerErr)
+		}
+		if len(collector.histograms) != 0 {
+			t.Fatal("limit rejection stored a histogram")
+		}
+		assertLimiterEmpty(t, limiter)
+		allocs, measured := measuredAllocsPerRun(1, func() {
+			if err := collector.tryRegisterHistogram("latency_seconds", buckets); !errors.Is(err, ErrSeriesLimit) {
+				panic(err)
+			}
+		})
+		if !measured {
+			allocs = 0
+		}
+		return allocated, allocs
+	}
+
+	smallBytes, smallAllocs := measure([]float64{1})
+	largeBytes, largeAllocs := measure(largeBuckets)
+	if largeBytes > smallBytes+64<<10 {
+		t.Fatalf("limit rejection TotalAlloc grew with buckets: 1=%d, %d=%d", smallBytes, largeBucketCount, largeBytes)
+	}
+	if largeAllocs > smallAllocs+1 {
+		t.Fatalf("limit rejection allocations grew with buckets: 1=%g, %d=%g", smallAllocs, largeBucketCount, largeAllocs)
+	}
+	t.Logf("histogram limit rejection: 1 bucket=%d B/%g allocs, %d buckets=%d B/%g allocs",
+		smallBytes, smallAllocs, largeBucketCount, largeBytes, largeAllocs)
+}
+
+func TestHistogramInvalidBucketsRollbackAdmissionAndReplacementCharges(t *testing.T) {
+	t.Run("new reservation", func(t *testing.T) {
+		limiter := newTestSeriesLimiter(2, 1<<20, 10, 1<<10, nil)
+		collector := NewHistogramCollector("histogram", nil)
+		if err := collector.setSeriesLimiter(limiter); err != nil {
+			t.Fatal(err)
+		}
+		if err := collector.tryRegisterHistogram("latency_seconds", []float64{2, 1, 1}); err == nil {
+			t.Fatal("invalid buckets returned nil error")
+		}
+		if len(collector.histograms) != 0 {
+			t.Fatal("invalid buckets stored a histogram")
+		}
+		assertLimiterEmpty(t, limiter)
+	})
+
+	for _, test := range []struct {
+		name    string
+		initial []float64
+		invalid []float64
+	}{
+		{name: "grow", initial: []float64{1}, invalid: []float64{1, 2, 3, 4, 5, 5}},
+		{name: "shrink", initial: []float64{1, 2, 3, 4, 5, 6}, invalid: []float64{1, 1}},
+	} {
+		t.Run(test.name+" replacement", func(t *testing.T) {
+			limiter := newTestSeriesLimiter(2, 1<<20, 10, 1<<10, nil)
+			collector := NewHistogramCollector("histogram", nil)
+			if err := collector.setSeriesLimiter(limiter); err != nil {
+				t.Fatal(err)
+			}
+			if err := collector.tryRegisterHistogram("latency_seconds", test.initial); err != nil {
+				t.Fatal(err)
+			}
+			before := collector.histograms["latency_seconds"]
+			beforeBytes := limiter.bytes.Load()
+			beforeReservation := before.reservation
+			if err := collector.tryRegisterHistogram("latency_seconds", test.invalid); err == nil {
+				t.Fatal("invalid replacement returned nil error")
+			}
+			after := collector.histograms["latency_seconds"]
+			if after != before || after.extraBytes != before.extraBytes || after.reservation != beforeReservation {
+				t.Fatalf("invalid replacement mutated entry: before=%+v after=%+v", before, after)
+			}
+			if got := limiter.bytes.Load(); got != beforeBytes {
+				t.Fatalf("invalid replacement bytes = %d, want rollback to %d", got, beforeBytes)
+			}
+			if got := limiter.series.Load(); got != 1 {
+				t.Fatalf("invalid replacement series = %d, want 1", got)
+			}
+		})
+	}
+}
+
+func TestPreparedReservationShrinkRetainsCapacityUntilCommitOrRollback(t *testing.T) {
+	limiter := newTestSeriesLimiter(2, 1<<20, 10, 1<<10, nil)
+	largeExtra, err := histogramStoreExtraBytes(8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	smallExtra, err := histogramStoreExtraBytes(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reservation, err := limiter.reserveWithExtra("latency_seconds", nil, largeExtra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldBytes := reservation.bytes
+	resize, err := limiter.prepareReservationResize(&reservation, "latency_seconds", nil, smallExtra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantReservationBytes := oldBytes - (largeExtra - smallExtra)
+	if reservation.bytes != oldBytes {
+		t.Fatalf("prepared reservation bytes = %d, want old capacity %d retained", reservation.bytes, oldBytes)
+	}
+	if got := limiter.bytes.Load(); got != oldBytes {
+		t.Fatalf("prepared limiter bytes = %d, want old capacity %d retained", got, oldBytes)
+	}
+	resize.rollback()
+	if reservation.bytes != oldBytes || limiter.bytes.Load() != oldBytes {
+		t.Fatalf("rollback reservation/limiter bytes = %d/%d, want %d/%d", reservation.bytes, limiter.bytes.Load(), oldBytes, oldBytes)
+	}
+
+	resize, err = limiter.prepareReservationResize(&reservation, "latency_seconds", nil, smallExtra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := resize.commit(); err != nil {
+		t.Fatal(err)
+	}
+	if reservation.bytes != wantReservationBytes || limiter.bytes.Load() != wantReservationBytes {
+		t.Fatalf("commit reservation/limiter bytes = %d/%d, want %d/%d",
+			reservation.bytes, limiter.bytes.Load(), wantReservationBytes, wantReservationBytes)
+	}
+}
+
 func TestHistogramPrefilledAttachmentUsesInsertionCharge(t *testing.T) {
 	newPrefilled := func(t *testing.T) *HistogramCollector {
 		t.Helper()
