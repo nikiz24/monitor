@@ -39,7 +39,6 @@ func Init(config Config) error {
 	mgr.RegisterCollector(histograms)
 
 	labeledCounters := NewLabeledCounterCollector("labeled_counters", config.Logger)
-	labeledCounters.setCustomLabels(mgr.(*managerImpl).config.CustomLabels)
 	labeledCounters.SetTTL(60 * time.Minute)
 	mgr.RegisterCollector(labeledCounters)
 
@@ -315,9 +314,6 @@ func ForceWrite() error {
 func NewApplicationCollector(name string, logger *zap.Logger) *LabeledCounterCollector {
 	collector := NewLabeledCounterCollector(name, logger)
 	if manager := getGlobalManager(); manager != nil {
-		if impl, ok := manager.(*managerImpl); ok {
-			collector.setCustomLabels(impl.config.CustomLabels)
-		}
 		manager.RegisterCollector(collector)
 	}
 	return collector

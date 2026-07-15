@@ -1020,6 +1020,78 @@ func TestPushManagerRegistrationReleaseDropsTokenAndLabelSchemaReferences(t *tes
 	runtime.KeepAlive(collector)
 }
 
+func TestGlobalLabeledCollectorReleasesManagerCustomLabelOnShutdown(t *testing.T) {
+	Shutdown()
+	t.Cleanup(Shutdown)
+	config := limitedManagerConfig(nil)
+	config.CustomLabels = map[string]string{"region": "manager"}
+	if err := Init(config); err != nil {
+		t.Fatal(err)
+	}
+	collector := getGlobalLabeledCounters()
+	if collector == nil {
+		t.Fatal("global labeled collector is nil")
+	}
+	collector.SetTTL(0)
+	if err := collector.tryInc("active_conflict_total", "region", "business"); !errors.Is(err, ErrLabelConflict) {
+		t.Fatalf("active manager label error = %v, want ErrLabelConflict", err)
+	}
+
+	Shutdown()
+	assertLabeledCollectorRegistrationReleased(t, collector)
+	if err := collector.tryInc("released_total", "region", "business"); err != nil {
+		t.Fatalf("released manager label rejected: %v", err)
+	}
+
+	mgr, err := NewManager(limitedManagerConfig(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := mgr.(*managerImpl)
+	t.Cleanup(manager.Stop)
+	if err := manager.RegisterCollectorChecked(collector); err != nil {
+		t.Fatalf("reattach to no-region manager: %v", err)
+	}
+	if err := collector.tryInc("reattached_total", "region", "business"); err != nil {
+		t.Fatalf("region label rejected after no-region reattach: %v", err)
+	}
+}
+
+func TestApplicationCollectorReleasesManagerCustomLabelOnStop(t *testing.T) {
+	Shutdown()
+	t.Cleanup(Shutdown)
+	config := limitedManagerConfig(nil)
+	config.CustomLabels = map[string]string{"region": "manager"}
+	if err := Init(config); err != nil {
+		t.Fatal(err)
+	}
+	application := NewApplicationCollector("application", nil)
+	application.SetTTL(0)
+	if err := application.tryInc("active_conflict_total", "region", "business"); !errors.Is(err, ErrLabelConflict) {
+		t.Fatalf("active manager label error = %v, want ErrLabelConflict", err)
+	}
+
+	getGlobalManager().Stop()
+	assertLabeledCollectorRegistrationReleased(t, application)
+	if err := application.tryInc("released_total", "region", "business"); err != nil {
+		t.Fatalf("released manager label rejected: %v", err)
+	}
+	Shutdown()
+
+	mgr, err := NewManager(limitedManagerConfig(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := mgr.(*managerImpl)
+	t.Cleanup(manager.Stop)
+	if err := manager.RegisterCollectorChecked(application); err != nil {
+		t.Fatalf("reattach to no-region manager: %v", err)
+	}
+	if err := application.tryInc("reattached_total", "region", "business"); err != nil {
+		t.Fatalf("region label rejected after no-region reattach: %v", err)
+	}
+}
+
 func TestManagerLimiterRejectsLabeledCollectorReattachmentAndPreservesOwner(t *testing.T) {
 	managerOne := newTestLimitedManager(t, nil)
 	managerTwo := newTestLimitedManager(t, nil)
@@ -1609,6 +1681,15 @@ func assertRejectedCollectorRegistrationUnchanged(t *testing.T, manager *manager
 		}
 	default:
 		t.Fatalf("unsupported collector type %T", collector)
+	}
+}
+
+func assertLabeledCollectorRegistrationReleased(t *testing.T, collector *LabeledCounterCollector) {
+	t.Helper()
+	collector.admissionMu.Lock()
+	defer collector.admissionMu.Unlock()
+	if collectorHasRegistrations(&collector.registrations) || collector.registrations.labelRefs != nil {
+		t.Fatalf("collector registration remains after manager detach: %+v", collector.registrations)
 	}
 }
 

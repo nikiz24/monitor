@@ -365,7 +365,6 @@ type LabeledCounterCollector struct {
 	snapshotMaxLabelBytes int64
 	mutex                 sync.RWMutex
 	admissionMu           sync.Mutex
-	customLabels          map[string]string
 	seriesTTL             time.Duration
 	maxSeries             int
 	lastCleanup           time.Time
@@ -416,12 +415,6 @@ func (c *LabeledCounterCollector) ForceCleanup() {
 
 func (c *LabeledCounterCollector) cleanupExpiredForAdmission() {
 	c.cleanup(time.Now(), false)
-}
-
-func (c *LabeledCounterCollector) setCustomLabels(labels map[string]string) {
-	c.admissionMu.Lock()
-	c.customLabels = cloneStringMap(labels)
-	c.admissionMu.Unlock()
 }
 
 func (c *LabeledCounterCollector) setSeriesLimiter(limiter *seriesLimiter) error {
@@ -577,7 +570,7 @@ func (c *LabeledCounterCollector) tryUpdate(metricName string, value float64, me
 	if err := validateMetricName(metricName); err != nil {
 		return err
 	}
-	if err := validateLabelPairs(labels, c.customLabels); err != nil {
+	if err := validateLabelPairs(labels, nil); err != nil {
 		return err
 	}
 	if err := validateRegistrationLabelPairs(labels, c.registrations.labelRefs); err != nil {
@@ -644,7 +637,7 @@ func (c *LabeledCounterCollector) tryDec(metricName string, labels ...string) er
 		if err := validateMetricName(metricName); err != nil {
 			return err
 		}
-		if err := validateLabelPairs(labels, c.customLabels); err != nil {
+		if err := validateLabelPairs(labels, nil); err != nil {
 			return err
 		}
 	}
@@ -668,7 +661,7 @@ func (c *LabeledCounterCollector) dec(metricName string, labels []string) error 
 	if err := validateMetricName(metricName); err != nil {
 		return err
 	}
-	return validateLabelPairs(labels, c.customLabels)
+	return validateLabelPairs(labels, nil)
 }
 
 // Set sets a labeled counter to a specific value
@@ -739,7 +732,7 @@ func (c *LabeledCounterCollector) tryDelete(metricName string, labels []string) 
 	if err := validateMetricName(metricName); err != nil {
 		return err
 	}
-	return validateLabelPairs(labels, c.customLabels)
+	return validateLabelPairs(labels, nil)
 }
 
 // Collect implements Collector interface
