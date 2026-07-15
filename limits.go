@@ -14,6 +14,14 @@ var (
 	ErrManagerStopped           = errors.New("monitor manager stopped")
 )
 
+const (
+	// The fixed charge covers Histogram/Desc state, count objects, slice headers,
+	// and allocator padding. Each slot covers a bound, hot/cold counts, and exemplar state.
+	histogramStoreFixedBytes     int64 = 2048
+	histogramStoreBytesPerBucket int64 = 64
+	maxSeriesReservationBytes          = int64(^uint64(0) >> 1)
+)
+
 type seriesReservation struct {
 	bytes  int64
 	active bool
@@ -64,18 +72,32 @@ type seriesReservationPlan struct {
 	target        *seriesReservation
 	name          string
 	businessPairs []string
+	extraBytes    int64
 }
 
 type admissionCleanupCollector interface {
 	cleanupExpiredForAdmission()
 }
 
+func histogramStoreExtraBytes(finiteBuckets int64) (int64, error) {
+	maxFiniteBuckets := (maxSeriesReservationBytes-histogramStoreFixedBytes)/histogramStoreBytesPerBucket - 1
+	if finiteBuckets < 0 || finiteBuckets > maxFiniteBuckets {
+		return 0, ErrSeriesLimit
+	}
+	return histogramStoreFixedBytes + histogramStoreBytesPerBucket*(finiteBuckets+1), nil
+}
+
 func (l *seriesLimiter) reserve(name string, businessPairs []string) (seriesReservation, error) {
+	return l.reserveWithExtra(name, businessPairs, 0)
+}
+
+func (l *seriesLimiter) reserveWithExtra(name string, businessPairs []string, extraBytes int64) (seriesReservation, error) {
 	reservation := seriesReservation{}
 	err := l.reserveBatch([]seriesReservationPlan{{
 		target:        &reservation,
 		name:          name,
 		businessPairs: businessPairs,
+		extraBytes:    extraBytes,
 	}})
 	return reservation, err
 }
@@ -91,7 +113,11 @@ func (l *seriesLimiter) reserveBatch(plans []seriesReservationPlan) error {
 		if plan.target == nil || plan.target.active ||
 			l.maxLabels > 0 && labelCount > l.maxLabels ||
 			l.maxLabelBytes > 0 && labelBytes > int64(l.maxLabelBytes) ||
-			charge > 0 && totalCharge > (1<<63-1)-charge {
+			plan.extraBytes < 0 || charge > maxSeriesReservationBytes-plan.extraBytes {
+			return ErrSeriesLimit
+		}
+		charge += plan.extraBytes
+		if charge > 0 && totalCharge > maxSeriesReservationBytes-charge {
 			return ErrSeriesLimit
 		}
 		charges[i] = charge
@@ -126,6 +152,56 @@ func (l *seriesLimiter) reserveBatch(plans []seriesReservationPlan) error {
 		}
 		l.mu.Unlock()
 
+		if cleaned {
+			return ErrSeriesLimit
+		}
+		l.runCleanup()
+		cleaned = true
+	}
+}
+
+func (l *seriesLimiter) resizeReservation(reservation *seriesReservation, name string, businessPairs []string, extraBytes int64) error {
+	charge, labelCount, labelBytes := l.seriesCharge(name, businessPairs)
+	if reservation == nil ||
+		l.maxLabels > 0 && labelCount > l.maxLabels ||
+		l.maxLabelBytes > 0 && labelBytes > int64(l.maxLabelBytes) ||
+		extraBytes < 0 || charge > maxSeriesReservationBytes-extraBytes {
+		return ErrSeriesLimit
+	}
+	charge += extraBytes
+
+	cleaned := false
+	for {
+		l.mu.Lock()
+		if !reservation.active || reservation.owner != l {
+			l.mu.Unlock()
+			return ErrSeriesLimit
+		}
+		delta := charge - reservation.bytes
+		if delta <= 0 {
+			l.bytes.Add(delta)
+			reservation.bytes = charge
+			l.mu.Unlock()
+			return nil
+		}
+		currentBytes := l.bytes.Load()
+		if !cleaned && reachesPressure(currentBytes, delta, l.maxBytes) {
+			now := l.currentTime()
+			if l.lastPressureCleanup.IsZero() || now.Sub(l.lastPressureCleanup) >= time.Minute {
+				l.lastPressureCleanup = now
+				l.mu.Unlock()
+				l.runCleanup()
+				cleaned = true
+				continue
+			}
+		}
+		if !wouldOverflowInt64(currentBytes, delta) && !exceedsLimit(currentBytes, delta, l.maxBytes) {
+			l.bytes.Add(delta)
+			reservation.bytes = charge
+			l.mu.Unlock()
+			return nil
+		}
+		l.mu.Unlock()
 		if cleaned {
 			return ErrSeriesLimit
 		}
@@ -289,7 +365,12 @@ func (l *seriesLimiter) underPressure(currentSeries, currentBytes, seriesCharge,
 }
 
 func (l *seriesLimiter) overLimit(currentSeries, currentBytes, seriesCharge, byteCharge int64) bool {
-	return exceedsLimit(currentSeries, seriesCharge, l.maxSeries) || exceedsLimit(currentBytes, byteCharge, l.maxBytes)
+	return wouldOverflowInt64(currentSeries, seriesCharge) || wouldOverflowInt64(currentBytes, byteCharge) ||
+		exceedsLimit(currentSeries, seriesCharge, l.maxSeries) || exceedsLimit(currentBytes, byteCharge, l.maxBytes)
+}
+
+func wouldOverflowInt64(current, added int64) bool {
+	return current < 0 || added < 0 || current > maxSeriesReservationBytes-added
 }
 
 func reachesPressure(current, added, limit int64) bool {

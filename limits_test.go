@@ -61,6 +61,242 @@ func TestSeriesLimiterExactChargeAndRelease(t *testing.T) {
 	}
 }
 
+func TestHistogramStoreExtraBytesUsesConservativeCheckedFormula(t *testing.T) {
+	tests := []struct {
+		name          string
+		finiteBuckets int64
+		want          int64
+	}{
+		{name: "empty", finiteBuckets: 0, want: 2048 + 64},
+		{name: "one", finiteBuckets: 1, want: 2048 + 64*2},
+		{name: "default", finiteBuckets: int64(len(defaultHistogramBuckets)), want: 2048 + 64*int64(len(defaultHistogramBuckets)+1)},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := histogramStoreExtraBytes(test.finiteBuckets)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != test.want {
+				t.Fatalf("extra bytes = %d, want %d", got, test.want)
+			}
+		})
+	}
+
+	maxFiniteBuckets := (int64(^uint64(0)>>1)-histogramStoreFixedBytes)/histogramStoreBytesPerBucket - 1
+	if _, err := histogramStoreExtraBytes(maxFiniteBuckets); err != nil {
+		t.Fatalf("exact arithmetic boundary rejected: %v", err)
+	}
+	for _, finiteBuckets := range []int64{-1, maxFiniteBuckets + 1} {
+		if _, err := histogramStoreExtraBytes(finiteBuckets); !errors.Is(err, ErrSeriesLimit) {
+			t.Fatalf("bucket count %d error = %v, want ErrSeriesLimit", finiteBuckets, err)
+		}
+	}
+	limiter := newTestSeriesLimiter(10, maxSeriesReservationBytes, 10, 1<<10, nil)
+	maxExtra, err := histogramStoreExtraBytes(maxFiniteBuckets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := limiter.reserveWithExtra("overflow", nil, maxExtra); !errors.Is(err, ErrSeriesLimit) {
+		t.Fatalf("combined charge overflow error = %v, want ErrSeriesLimit", err)
+	}
+	assertLimiterEmpty(t, limiter)
+}
+
+func TestSeriesLimiterUnlimitedTotalsRejectAtomicOverflow(t *testing.T) {
+	t.Run("batch", func(t *testing.T) {
+		limiter := newTestSeriesLimiter(0, 0, 10, 1<<10, nil)
+		limiter.series.Store(maxSeriesReservationBytes)
+		limiter.bytes.Store(maxSeriesReservationBytes)
+		reservation, err := limiter.reserve("overflow_total", nil)
+		if !errors.Is(err, ErrSeriesLimit) {
+			t.Fatalf("reserve error = %v, want ErrSeriesLimit", err)
+		}
+		if reservation.active || limiter.series.Load() != maxSeriesReservationBytes || limiter.bytes.Load() != maxSeriesReservationBytes {
+			t.Fatalf("overflow admission mutated totals: reservation=%+v series=%d bytes=%d", reservation, limiter.series.Load(), limiter.bytes.Load())
+		}
+	})
+
+	t.Run("resize", func(t *testing.T) {
+		limiter := newTestSeriesLimiter(0, 0, 10, 1<<10, nil)
+		base, _, _ := limiter.seriesCharge("latency_seconds", nil)
+		reservation := seriesReservation{bytes: base, active: true, owner: limiter}
+		limiter.series.Store(1)
+		limiter.bytes.Store(maxSeriesReservationBytes - 32)
+		if err := limiter.resizeReservation(&reservation, "latency_seconds", nil, 64); !errors.Is(err, ErrSeriesLimit) {
+			t.Fatalf("resize error = %v, want ErrSeriesLimit", err)
+		}
+		if reservation.bytes != base || limiter.bytes.Load() != maxSeriesReservationBytes-32 {
+			t.Fatalf("overflow resize mutated state: reservation=%+v bytes=%d", reservation, limiter.bytes.Load())
+		}
+	})
+}
+
+func TestHistogramAdmissionChargesExactExtraBeforeStorage(t *testing.T) {
+	tests := []struct {
+		name          string
+		finiteBuckets int
+		insert        func(*HistogramCollector) error
+	}{
+		{name: "empty", finiteBuckets: 0, insert: func(collector *HistogramCollector) error {
+			return collector.tryRegisterHistogram("latency_seconds", nil)
+		}},
+		{name: "one", finiteBuckets: 1, insert: func(collector *HistogramCollector) error {
+			return collector.tryRegisterHistogram("latency_seconds", []float64{1})
+		}},
+		{name: "many", finiteBuckets: 8, insert: func(collector *HistogramCollector) error {
+			return collector.tryRegisterHistogram("latency_seconds", []float64{1, 2, 3, 4, 5, 6, 7, 8})
+		}},
+		{name: "default", finiteBuckets: len(defaultHistogramBuckets), insert: func(collector *HistogramCollector) error {
+			return collector.tryObserve("latency_seconds", 1)
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			probe := newTestSeriesLimiter(10, 1<<20, 10, 1<<10, nil)
+			wantBytes := testHistogramReservationBytes(t, probe, "latency_seconds", test.finiteBuckets)
+
+			exact := newTestSeriesLimiter(10, wantBytes, 10, 1<<10, nil)
+			accepted := NewHistogramCollector("histogram", nil)
+			if err := accepted.setSeriesLimiter(exact); err != nil {
+				t.Fatal(err)
+			}
+			if err := test.insert(accepted); err != nil {
+				t.Fatalf("exact byte limit rejected: %v", err)
+			}
+			if got := exact.bytes.Load(); got != wantBytes {
+				t.Fatalf("accounted bytes = %d, want %d", got, wantBytes)
+			}
+
+			below := newTestSeriesLimiter(10, wantBytes-1, 10, 1<<10, nil)
+			rejected := NewHistogramCollector("histogram", nil)
+			if err := rejected.setSeriesLimiter(below); err != nil {
+				t.Fatal(err)
+			}
+			if err := test.insert(rejected); !errors.Is(err, ErrSeriesLimit) {
+				t.Fatalf("one-below byte limit error = %v, want ErrSeriesLimit", err)
+			}
+			if got := len(rejected.histograms); got != 0 {
+				t.Fatalf("histograms after rejected preflight = %d, want 0", got)
+			}
+			assertLimiterEmpty(t, below)
+		})
+	}
+}
+
+func TestHistogramPrefilledAttachmentUsesInsertionCharge(t *testing.T) {
+	newPrefilled := func(t *testing.T) *HistogramCollector {
+		t.Helper()
+		collector := NewHistogramCollector("histogram", nil)
+		if err := collector.tryRegisterHistogram("custom_seconds", []float64{1, 2, 3}); err != nil {
+			t.Fatal(err)
+		}
+		if err := collector.tryObserve("default_seconds", 1); err != nil {
+			t.Fatal(err)
+		}
+		return collector
+	}
+	collector := newPrefilled(t)
+	probe := newTestSeriesLimiter(10, 1<<20, 10, 1<<10, nil)
+	customBytes := testHistogramReservationBytes(t, probe, "custom_seconds", 3)
+	defaultBytes := testHistogramReservationBytes(t, probe, "default_seconds", len(defaultHistogramBuckets))
+	wantBytes := customBytes + defaultBytes
+	limiter := newTestSeriesLimiter(10, wantBytes, 10, 1<<10, nil)
+	if err := collector.setSeriesLimiter(limiter); err != nil {
+		t.Fatalf("exact prefilled attachment rejected: %v", err)
+	}
+	if got := limiter.bytes.Load(); got != wantBytes {
+		t.Fatalf("prefilled accounted bytes = %d, want %d", got, wantBytes)
+	}
+	if got := collector.histograms["custom_seconds"].reservation.bytes; got != customBytes {
+		t.Fatalf("custom reservation bytes = %d, want %d", got, customBytes)
+	}
+	if got := collector.histograms["default_seconds"].reservation.bytes; got != defaultBytes {
+		t.Fatalf("default reservation bytes = %d, want %d", got, defaultBytes)
+	}
+
+	rejected := newPrefilled(t)
+	below := newTestSeriesLimiter(10, wantBytes-1, 10, 1<<10, nil)
+	if err := rejected.setSeriesLimiter(below); !errors.Is(err, ErrSeriesLimit) {
+		t.Fatalf("one-below prefilled attachment error = %v, want ErrSeriesLimit", err)
+	}
+	assertLimiterEmpty(t, below)
+	if rejected.limiter != nil || rejected.histograms["custom_seconds"].reservation.active || rejected.histograms["default_seconds"].reservation.active {
+		t.Fatal("rejected prefilled attachment mutated collector ownership")
+	}
+}
+
+func TestHistogramReplacementReaccountsStorageTransactionally(t *testing.T) {
+	limiter := newTestSeriesLimiter(1, 1<<20, 10, 1<<10, nil)
+	collector := NewHistogramCollector("histogram", nil)
+	if err := collector.setSeriesLimiter(limiter); err != nil {
+		t.Fatal(err)
+	}
+	if err := collector.tryRegisterHistogram("latency_seconds", []float64{1}); err != nil {
+		t.Fatal(err)
+	}
+	oneBytes := testHistogramReservationBytes(t, limiter, "latency_seconds", 1)
+	manyBytes := testHistogramReservationBytes(t, limiter, "latency_seconds", 8)
+	if got := limiter.bytes.Load(); got != oneBytes {
+		t.Fatalf("initial accounted bytes = %d, want %d", got, oneBytes)
+	}
+	collector.mutex.RLock()
+	before := collector.histograms["latency_seconds"]
+	collector.mutex.RUnlock()
+
+	limiter.maxBytes = manyBytes - 1
+	if err := collector.tryRegisterHistogram("latency_seconds", []float64{1, 2, 3, 4, 5, 6, 7, 8}); !errors.Is(err, ErrSeriesLimit) {
+		t.Fatalf("one-below replacement error = %v, want ErrSeriesLimit", err)
+	}
+	collector.mutex.RLock()
+	afterReject := collector.histograms["latency_seconds"]
+	collector.mutex.RUnlock()
+	if afterReject != before || limiter.bytes.Load() != oneBytes {
+		t.Fatalf("rejected replacement mutated storage: entry changed=%t bytes=%d want=%d", afterReject != before, limiter.bytes.Load(), oneBytes)
+	}
+
+	limiter.maxBytes = manyBytes
+	if err := collector.tryRegisterHistogram("latency_seconds", []float64{1, 2, 3, 4, 5, 6, 7, 8}); err != nil {
+		t.Fatalf("exact replacement rejected: %v", err)
+	}
+	if got := limiter.bytes.Load(); got != manyBytes {
+		t.Fatalf("grown replacement bytes = %d, want %d", got, manyBytes)
+	}
+	emptyBytes := testHistogramReservationBytes(t, limiter, "latency_seconds", 0)
+	if err := collector.tryRegisterHistogram("latency_seconds", nil); err != nil {
+		t.Fatalf("smaller replacement rejected: %v", err)
+	}
+	if got := limiter.bytes.Load(); got != emptyBytes {
+		t.Fatalf("shrunk replacement bytes = %d, want %d", got, emptyBytes)
+	}
+}
+
+func TestHistogramStoreChargeIsReportedInExporterStatus(t *testing.T) {
+	mgr, err := NewManager(limitedManagerConfig(&PrometheusExporterConfig{
+		ListenAddress:          "127.0.0.1:0",
+		MaxStoredSeries:        10,
+		MaxEstimatedStoreBytes: 1 << 20,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := mgr.(*managerImpl)
+	t.Cleanup(manager.Stop)
+	collector := NewHistogramCollector("histogram", nil)
+	if err := manager.RegisterCollectorChecked(collector); err != nil {
+		t.Fatal(err)
+	}
+	if err := collector.tryRegisterHistogram("latency_seconds", []float64{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	wantBytes := testHistogramReservationBytes(t, manager.limiter, "latency_seconds", 2)
+	status := make(map[string]interface{})
+	manager.addExporterStatus(status)
+	if got := status["estimated_store_bytes"]; got != wantBytes {
+		t.Fatalf("status estimated_store_bytes = %v, want %d", got, wantBytes)
+	}
+}
+
 func TestSeriesLimiterReleaseUsesReservationOwner(t *testing.T) {
 	owner := newTestSeriesLimiter(10, 1<<20, 10, 1<<10, nil)
 	other := newTestSeriesLimiter(10, 1<<20, 10, 1<<10, nil)
@@ -1279,6 +1515,16 @@ func newTestSeriesLimiter(maxSeries, maxBytes int64, maxLabels, maxLabelBytes in
 		cleanup:       func() {},
 		now:           time.Now,
 	}
+}
+
+func testHistogramReservationBytes(t *testing.T, limiter *seriesLimiter, name string, finiteBuckets int) int64 {
+	t.Helper()
+	base, _, _ := limiter.seriesCharge(name, nil)
+	extra, err := histogramStoreExtraBytes(int64(finiteBuckets))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base + extra
 }
 
 func assertLimiterEmpty(t *testing.T, limiter *seriesLimiter) {

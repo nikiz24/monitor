@@ -26,6 +26,7 @@ type HistogramCollector struct {
 type histogramEntry struct {
 	metric      prometheus.Histogram
 	reservation seriesReservation
+	extraBytes  int64
 }
 
 type histogramSnapshotEntry struct {
@@ -109,7 +110,11 @@ func (h *HistogramCollector) reservationPlansLocked() []seriesReservationPlan {
 	plans := make([]seriesReservationPlan, 0, len(h.histograms))
 	for name, histogram := range h.histograms {
 		if !histogram.reservation.active {
-			plans = append(plans, seriesReservationPlan{target: &histogram.reservation, name: name})
+			plans = append(plans, seriesReservationPlan{
+				target:     &histogram.reservation,
+				name:       name,
+				extraBytes: histogram.extraBytes,
+			})
 		}
 	}
 	return plans
@@ -141,25 +146,36 @@ func (h *HistogramCollector) tryRegisterHistogram(name string, buckets []float64
 	if err != nil {
 		return err
 	}
+	extraBytes, err := histogramStoreExtraBytes(int64(len(ownedBuckets)))
+	if err != nil {
+		return err
+	}
 
 	h.admissionMu.Lock()
 	defer h.admissionMu.Unlock()
 
 	h.mutex.RLock()
-	_, exists := h.histograms[name]
+	current, exists := h.histograms[name]
 	h.mutex.RUnlock()
 
 	reservation := seriesReservation{}
-	if !exists && h.limiter != nil {
-		reservation, err = h.limiter.reserve(name, nil)
-		if err != nil {
-			return err
+	if h.limiter != nil {
+		if exists {
+			if err := h.limiter.resizeReservation(&current.reservation, name, nil, extraBytes); err != nil {
+				return err
+			}
+		} else {
+			reservation, err = h.limiter.reserveWithExtra(name, nil, extraBytes)
+			if err != nil {
+				return err
+			}
 		}
 	}
 
 	replacement := &histogramEntry{
 		metric:      newPrometheusHistogram(name, ownedBuckets),
 		reservation: reservation,
+		extraBytes:  extraBytes,
 	}
 	var abortedReservation seriesReservation
 	h.mutex.Lock()
@@ -222,10 +238,13 @@ func (h *HistogramCollector) tryObserveMissing(name string, value float64) error
 		if err := validateMetricName(name); err != nil {
 			return err
 		}
+		extraBytes, err := histogramStoreExtraBytes(int64(len(defaultHistogramBuckets)))
+		if err != nil {
+			return err
+		}
 		reservation := seriesReservation{}
 		if h.limiter != nil {
-			var err error
-			reservation, err = h.limiter.reserve(name, nil)
+			reservation, err = h.limiter.reserveWithExtra(name, nil, extraBytes)
 			if err != nil {
 				return err
 			}
@@ -233,6 +252,7 @@ func (h *HistogramCollector) tryObserveMissing(name string, value float64) error
 		histogram = &histogramEntry{
 			metric:      newPrometheusHistogram(name, append([]float64(nil), defaultHistogramBuckets...)),
 			reservation: reservation,
+			extraBytes:  extraBytes,
 		}
 		h.mutex.Lock()
 		if existing, found := h.histograms[name]; found {
