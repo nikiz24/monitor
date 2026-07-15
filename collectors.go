@@ -344,17 +344,21 @@ func (c *CounterCollector) CollectTo(app SnapshotAppender) error {
 // LabeledCounterCollector provides labeled counter metrics
 type LabeledCounterCollector struct {
 	BaseCollector
-	values          map[string]map[uint64][]*labeledCounterValue
-	seriesCount     int
-	mutex           sync.RWMutex
-	admissionMu     sync.Mutex
-	customLabels    map[string]string
-	seriesTTL       time.Duration
-	maxSeries       int
-	lastCleanup     time.Time
-	cleanupInterval time.Duration
-	limiter         *seriesLimiter
-	registrations   collectorRegistrations
+	values                map[string]map[uint64][]*labeledCounterValue
+	seriesCount           int
+	snapshotLabels        int
+	snapshotLabelBytes    int64
+	snapshotMaxLabels     int
+	snapshotMaxLabelBytes int64
+	mutex                 sync.RWMutex
+	admissionMu           sync.Mutex
+	customLabels          map[string]string
+	seriesTTL             time.Duration
+	maxSeries             int
+	lastCleanup           time.Time
+	cleanupInterval       time.Duration
+	limiter               *seriesLimiter
+	registrations         collectorRegistrations
 }
 
 type labeledCounterValue struct {
@@ -680,6 +684,7 @@ func (c *LabeledCounterCollector) tryDelete(metricName string, labels []string) 
 		}
 		if removed != nil {
 			c.seriesCount--
+			c.rebuildSnapshotCapacityHintLocked()
 		}
 		if len(entries) == 0 {
 			delete(c.values, metricName)
@@ -739,37 +744,7 @@ func (c *LabeledCounterCollector) CollectTo(app SnapshotAppender) error {
 		now = time.Now()
 		valueCount = c.valueCountLocked()
 		if reserveCapacity {
-			hint := snapshotCapacityHint{sampleCount: valueCount}
-			for _, entries := range c.values {
-				for _, bucket := range entries {
-					for _, valueEntry := range bucket {
-						labelCount := len(valueEntry.labelPairs) / 2
-						if labelCount > math.MaxInt-hint.labelCount {
-							return ErrSnapshotLimit
-						}
-						hint.labelCount += labelCount
-						if labelCount > hint.maxSampleLabels {
-							hint.maxSampleLabels = labelCount
-						}
-						seriesLabelBytes := int64(0)
-						for _, part := range valueEntry.labelPairs {
-							var ok bool
-							seriesLabelBytes, ok = addEstimate(seriesLabelBytes, int64(len(part)))
-							if !ok {
-								return ErrSnapshotLimit
-							}
-						}
-						var ok bool
-						hint.labelDataBytes, ok = addEstimate(hint.labelDataBytes, seriesLabelBytes)
-						if !ok {
-							return ErrSnapshotLimit
-						}
-						if seriesLabelBytes > hint.maxSampleLabelBytes {
-							hint.maxSampleLabelBytes = seriesLabelBytes
-						}
-					}
-				}
-			}
+			hint := c.snapshotCapacityHintLocked()
 			if err := capacityAppender.reserveSnapshotCapacity(hint); err != nil {
 				return err
 			}
@@ -905,6 +880,9 @@ func (c *LabeledCounterCollector) cleanup(now time.Time, report bool) {
 		}
 	}
 
+	if ttlCleaned > 0 || maxSeriesCleaned > 0 {
+		c.rebuildSnapshotCapacityHintLocked()
+	}
 	finalCount := c.valueCountLocked()
 	maxSeries := c.maxSeries
 	c.mutex.Unlock()
@@ -946,6 +924,60 @@ func (c *LabeledCounterCollector) setValueEntryLocked(metricName string, labelHa
 	}
 	entries[labelHash] = append(entries[labelHash], valueEntry)
 	c.seriesCount++
+	c.addSnapshotTopologyLocked(valueEntry.labelPairs)
+}
+
+func (c *LabeledCounterCollector) snapshotCapacityHintLocked() snapshotCapacityHint {
+	return snapshotCapacityHint{
+		sampleCount:         c.seriesCount,
+		labelCount:          c.snapshotLabels,
+		labelDataBytes:      c.snapshotLabelBytes,
+		maxSampleLabels:     c.snapshotMaxLabels,
+		maxSampleLabelBytes: c.snapshotMaxLabelBytes,
+	}
+}
+
+func (c *LabeledCounterCollector) addSnapshotTopologyLocked(labelPairs []string) {
+	labelCount := len(labelPairs) / 2
+	if labelCount > math.MaxInt-c.snapshotLabels {
+		c.snapshotLabels = math.MaxInt
+	} else {
+		c.snapshotLabels += labelCount
+	}
+	seriesBytes := int64(0)
+	for _, part := range labelPairs {
+		partBytes := int64(len(part))
+		if partBytes > math.MaxInt64-seriesBytes {
+			seriesBytes = math.MaxInt64
+			break
+		}
+		seriesBytes += partBytes
+	}
+	if seriesBytes > math.MaxInt64-c.snapshotLabelBytes {
+		c.snapshotLabelBytes = math.MaxInt64
+	} else {
+		c.snapshotLabelBytes += seriesBytes
+	}
+	if labelCount > c.snapshotMaxLabels {
+		c.snapshotMaxLabels = labelCount
+	}
+	if seriesBytes > c.snapshotMaxLabelBytes {
+		c.snapshotMaxLabelBytes = seriesBytes
+	}
+}
+
+func (c *LabeledCounterCollector) rebuildSnapshotCapacityHintLocked() {
+	c.snapshotLabels = 0
+	c.snapshotLabelBytes = 0
+	c.snapshotMaxLabels = 0
+	c.snapshotMaxLabelBytes = 0
+	for _, entries := range c.values {
+		for _, bucket := range entries {
+			for _, valueEntry := range bucket {
+				c.addSnapshotTopologyLocked(valueEntry.labelPairs)
+			}
+		}
+	}
 }
 
 func (c *LabeledCounterCollector) valueCountLocked() int {

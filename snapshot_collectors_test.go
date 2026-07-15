@@ -501,6 +501,64 @@ func TestLabeledCounterCollectToPreservesCollisionBucketsAndLabelIdentity(t *tes
 	}
 }
 
+func TestLabeledCounterSnapshotCapacityHintTracksLifecycle(t *testing.T) {
+	collector := NewLabeledCounterCollector("lifecycle", nil)
+	collector.SetTTL(0)
+	collector.Inc("requests_total", "method", "GET", "route", "/v1")
+	collector.Inc("requests_total", "status", "200")
+	assertLabeledCounterSnapshotCapacityHint(t, collector, snapshotCapacityHint{
+		sampleCount: 2, labelCount: 3, labelDataBytes: 26,
+		maxSampleLabels: 2, maxSampleLabelBytes: 17,
+	})
+
+	collector.Inc("requests_total", "method", "GET", "route", "/v1")
+	assertLabeledCounterSnapshotCapacityHint(t, collector, snapshotCapacityHint{
+		sampleCount: 2, labelCount: 3, labelDataBytes: 26,
+		maxSampleLabels: 2, maxSampleLabelBytes: 17,
+	})
+
+	collector.Delete("requests_total", "method", "GET", "route", "/v1")
+	assertLabeledCounterSnapshotCapacityHint(t, collector, snapshotCapacityHint{
+		sampleCount: 1, labelCount: 1, labelDataBytes: 9,
+		maxSampleLabels: 1, maxSampleLabelBytes: 9,
+	})
+
+	collector.Inc("requests_total", "zone", "expired", "kind", "worker")
+	setLabeledLastUpdated(t, collector, "requests_total", []string{"zone", "expired", "kind", "worker"}, time.Unix(1, 0))
+	collector.SetTTL(time.Second)
+	collector.ForceCleanup()
+	assertLabeledCounterSnapshotCapacityHint(t, collector, snapshotCapacityHint{
+		sampleCount: 1, labelCount: 1, labelDataBytes: 9,
+		maxSampleLabels: 1, maxSampleLabelBytes: 9,
+	})
+
+	collector.SetTTL(0)
+	collector.Inc("requests_total", "node", "middle")
+	collector.Inc("requests_total", "a", "1", "b", "22", "c", "333")
+	setLabeledLastUpdated(t, collector, "requests_total", []string{"status", "200"}, time.Unix(1, 0))
+	setLabeledLastUpdated(t, collector, "requests_total", []string{"node", "middle"}, time.Unix(2, 0))
+	setLabeledLastUpdated(t, collector, "requests_total", []string{"a", "1", "b", "22", "c", "333"}, time.Unix(3, 0))
+	collector.SetMaxSeries(1)
+	collector.ForceCleanup()
+	assertLabeledCounterSnapshotCapacityHint(t, collector, snapshotCapacityHint{
+		sampleCount: 1, labelCount: 3, labelDataBytes: 9,
+		maxSampleLabels: 3, maxSampleLabelBytes: 9,
+	})
+
+	collector.Delete("requests_total", "a", "1", "b", "22", "c", "333")
+	assertLabeledCounterSnapshotCapacityHint(t, collector, snapshotCapacityHint{})
+}
+
+func assertLabeledCounterSnapshotCapacityHint(t *testing.T, collector *LabeledCounterCollector, want snapshotCapacityHint) {
+	t.Helper()
+	collector.mutex.RLock()
+	got := collector.snapshotCapacityHintLocked()
+	collector.mutex.RUnlock()
+	if got != want {
+		t.Fatalf("snapshot capacity hint = %#v, want %#v", got, want)
+	}
+}
+
 func newLabeledCollectorTestEntry(name string, value float64, metricType MetricType, labels ...string) *labeledCounterValue {
 	entry := &labeledCounterValue{metricName: name, labelPairs: append([]string(nil), labels...)}
 	entry.set(value, metricType)
