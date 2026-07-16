@@ -3,13 +3,14 @@ package monitor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
-	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/eryajf/promwrite"
@@ -36,7 +37,11 @@ type Config struct {
 	CustomLabels map[string]string
 
 	// Optional logger
-	Logger *zap.Logger
+	Logger       *zap.Logger
+	ErrorHandler func(error)
+
+	// Optional Prometheus pull exporter configuration
+	PrometheusExporter *PrometheusExporterConfig
 
 	// DNS resolver options (optional, for advanced use cases)
 	DNSEnable          bool
@@ -69,6 +74,12 @@ type Manager interface {
 	GetMetrics() []Metric
 }
 
+// CheckedCollectorRegistrar exposes collector registration errors without
+// changing the legacy Manager interface.
+type CheckedCollectorRegistrar interface {
+	RegisterCollectorChecked(collector Collector) error
+}
+
 // Collector defines a metrics collector that can provide multiple metrics
 type Collector interface {
 	Collect() []Metric
@@ -96,14 +107,30 @@ const (
 
 // managerImpl is the implementation of Manager
 type managerImpl struct {
-	config     Config
-	collectors []Collector
-	client     *promwrite.Client
-	clientMu   sync.RWMutex
-	ctx        context.Context
-	cancel     context.CancelFunc
-	wg         sync.WaitGroup
-	mutex      sync.RWMutex
+	config            Config
+	exporterConfig    *PrometheusExporterConfig
+	exporter          *exporterServer
+	exporterErrors    *exporterErrorDispatcher
+	snapshotCache     *snapshotCache
+	commonLabels      []SnapshotLabel
+	limiter           *seriesLimiter
+	internal          *internalMetrics
+	collectors        []Collector
+	client            *promwrite.Client
+	clientMu          sync.RWMutex
+	remoteWriteBusy   atomic.Bool
+	ctx               context.Context
+	cancel            context.CancelFunc
+	wg                sync.WaitGroup
+	mutex             sync.RWMutex
+	registrationMu    sync.Mutex
+	registrationToken *collectorRegistrationToken
+	stopped           bool
+	lifecycleMu       sync.Mutex
+	started           bool
+	stopping          bool
+	stopOnce          sync.Once
+	lastExporterErr   *exporterError // guarded by lifecycleMu
 
 	// DNS functionality
 	targetHost  string
@@ -111,6 +138,7 @@ type managerImpl struct {
 	lastResolve time.Time
 	dnsCfg      dnsConfig
 	dnsCache    map[string]dnsCacheEntry
+	lookupIP    func(context.Context, string, string) ([]net.IP, error)
 	dnsMu       sync.Mutex
 }
 
@@ -135,6 +163,10 @@ func NewManager(config Config) (Manager, error) {
 		return nil, fmt.Errorf("service name cannot be empty")
 	}
 
+	if err := validateMetricName(config.Namespace + "_" + config.Subsystem); err != nil {
+		return nil, fmt.Errorf("invalid namespace/subsystem prefix: %w", err)
+	}
+
 	if config.InstanceIP == "" {
 		ip, err := GetOutboundIPv4()
 		if err != nil {
@@ -142,6 +174,24 @@ func NewManager(config Config) (Manager, error) {
 		}
 		config.InstanceIP = ip
 	}
+
+	var exporterConfig *PrometheusExporterConfig
+	if config.PrometheusExporter != nil {
+		normalized, err := normalizeExporterConfig(config.PrometheusExporter)
+		if err != nil {
+			return nil, err
+		}
+		exporterConfig = &normalized
+		if err := validateExporterCustomLabels(config.CustomLabels); err != nil {
+			return nil, err
+		}
+	}
+
+	commonLabels, err := exportedCommonLabels(config)
+	if err != nil {
+		return nil, err
+	}
+	config.CustomLabels = cloneStringMap(config.CustomLabels)
 
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -154,11 +204,14 @@ func NewManager(config Config) (Manager, error) {
 	}
 
 	mgr := &managerImpl{
-		config:     config,
-		collectors: []Collector{},
-		ctx:        ctx,
-		cancel:     cancel,
-		targetHost: host,
+		config:         config,
+		exporterConfig: exporterConfig,
+		commonLabels:   commonLabels,
+		internal:       &internalMetrics{},
+		collectors:     []Collector{},
+		ctx:            ctx,
+		cancel:         cancel,
+		targetHost:     host,
 		dnsCfg: dnsConfig{
 			enabled:         config.DNSEnable,
 			cacheTTL:        pickDuration(config.DNSCacheTTL, 10*time.Minute),
@@ -169,9 +222,59 @@ func NewManager(config Config) (Manager, error) {
 			dohEndpoints:    append([]string(nil), config.DNSDoHEndpoints...),
 		},
 		dnsCache: make(map[string]dnsCacheEntry),
+		lookupIP: net.DefaultResolver.LookupIP,
+		registrationToken: &collectorRegistrationToken{
+			limited:                 exporterConfig != nil,
+			reserveInternalFamilies: exporterConfig != nil,
+		},
+	}
+	mgr.registrationToken.labelNames = make([]string, len(commonLabels))
+	for i, label := range commonLabels {
+		mgr.registrationToken.labelNames[i] = label.Name
+	}
+	if exporterConfig != nil {
+		mgr.exporterErrors = newExporterErrorDispatcher(config.ErrorHandler)
+		mgr.limiter = &seriesLimiter{
+			namespace:     config.Namespace,
+			subsystem:     config.Subsystem,
+			commonLabels:  append([]validatedLabel(nil), commonLabels...),
+			maxSeries:     int64(exporterConfig.MaxStoredSeries),
+			maxBytes:      exporterConfig.MaxEstimatedStoreBytes,
+			maxLabels:     exporterConfig.MaxLabelsPerSeries,
+			maxLabelBytes: exporterConfig.MaxLabelBytesPerSeries,
+			cleanup:       mgr.cleanupExpiringCollectors,
+			now:           time.Now,
+		}
+		mgr.snapshotCache = newSnapshotCache(exporterConfig.SnapshotCacheTTL, func(ctx context.Context) (*snapshot, error) {
+			built, err := mgr.buildSnapshotUnrecorded(ctx)
+			if err != nil {
+				mgr.internal.recordSnapshotEncoding(0, 0, err)
+				return nil, err
+			}
+			if err := encodeExposition(built, exporterConfig.MaxSnapshotBytes); err != nil {
+				mgr.internal.recordSnapshotEncoding(0, 0, err)
+				return nil, err
+			}
+			mgr.internal.recordSnapshotEncoding(int64(len(built.textPayload)), int64(len(built.gzipPayload)), nil)
+			return built, nil
+		})
+		mgr.snapshotCache.onRequest = mgr.internal.recordCacheRequest
+		mgr.snapshotCache.onBuildError = mgr.reportExporterSnapshotError
+		mgr.snapshotCache.onBuildResult = mgr.internal.recordSnapshotBuild
 	}
 	mgr.client = mgr.newRemoteWriteClient()
 	return mgr, nil
+}
+
+func cloneStringMap(values map[string]string) map[string]string {
+	if values == nil {
+		return nil
+	}
+	cloned := make(map[string]string, len(values))
+	for key, value := range values {
+		cloned[key] = value
+	}
+	return cloned
 }
 
 func pickDuration(v time.Duration, def time.Duration) time.Duration {
@@ -183,53 +286,124 @@ func pickDuration(v time.Duration, def time.Duration) time.Duration {
 
 // RegisterCollector implements Manager interface
 func (m *managerImpl) RegisterCollector(collector Collector) {
+	if err := m.registerCollector(collector); err != nil {
+		m.reportCollectorRegistrationError(err)
+	}
+}
+
+// RegisterCollectorChecked registers a collector and returns ownership errors.
+func (m *managerImpl) RegisterCollectorChecked(collector Collector) error {
+	return m.registerCollector(collector)
+}
+
+func (m *managerImpl) registerCollector(collector Collector) error {
+	m.registrationMu.Lock()
+	if m.stopped {
+		m.registrationMu.Unlock()
+		return ErrManagerStopped
+	}
+	if registered, ok := collector.(managerRegisteredCollector); ok {
+		already, err := registered.registerManager(m.registrationToken, m.limiter)
+		if err != nil {
+			m.registrationMu.Unlock()
+			return err
+		}
+		if already {
+			m.registrationMu.Unlock()
+			return nil
+		}
+	}
+
 	m.mutex.Lock()
-	defer m.mutex.Unlock()
 	m.collectors = append(m.collectors, collector)
+	m.mutex.Unlock()
+	m.registrationMu.Unlock()
 
 	if m.config.Logger != nil {
 		m.config.Logger.Debug("Registered metrics collector",
 			zap.String("collector", collector.Name()))
 	}
+	return nil
+}
+
+func (m *managerImpl) reportCollectorRegistrationError(err error) {
+	if m.internal != nil {
+		m.internal.collectorRegistrationErrors.Add(1)
+	}
+	if m.config.Logger != nil {
+		func() {
+			defer func() { _ = recover() }()
+			m.config.Logger.Warn("monitor collector registration rejected", zap.Error(err))
+		}()
+	}
+}
+
+func (m *managerImpl) cleanupExpiringCollectors() {
+	m.mutex.RLock()
+	collectors := append([]Collector(nil), m.collectors...)
+	m.mutex.RUnlock()
+
+	for _, collector := range collectors {
+		if expiring, ok := collector.(admissionCleanupCollector); ok {
+			expiring.cleanupExpiredForAdmission()
+		}
+	}
 }
 
 // Start implements Manager interface
 func (m *managerImpl) Start() error {
-	if m.client == nil && m.config.RemoteWriteURL != "" {
-		m.setClient(m.newRemoteWriteClient())
+	m.lifecycleMu.Lock()
+	if m.stopping {
+		m.lifecycleMu.Unlock()
+		return ErrManagerStopped
 	}
-
-	if m.client == nil {
-		if m.config.Logger != nil {
-			m.config.Logger.Warn("Starting metrics manager without remote write URL")
-		}
+	if m.started {
+		m.lifecycleMu.Unlock()
 		return nil
 	}
 
-	// Periodic write loop
-	m.wg.Add(1)
-	go func() {
-		defer m.wg.Done()
-		interval := m.config.RemoteWriteInterval
-		if interval <= 0 {
-			interval = 15 * time.Second
-		}
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
+	if m.getClient() == nil && m.config.RemoteWriteURL != "" {
+		m.setClient(m.newRemoteWriteClient())
+	}
 
-		for {
-			select {
-			case <-ticker.C:
-				if err := m.writeMetrics(); err != nil {
-					if m.config.Logger != nil {
-						m.config.Logger.Error("Failed to write metrics", zap.Error(err))
-					}
-				}
-			case <-m.ctx.Done():
-				return
-			}
+	if m.exporterConfig != nil {
+		if err := m.startExporter(); err != nil {
+			m.reportExporterLifecycleError(err)
+			m.lifecycleMu.Unlock()
+			return err
 		}
-	}()
+	}
+
+	if m.getClient() == nil {
+		if m.config.Logger != nil {
+			m.config.Logger.Warn("Starting metrics manager without remote write URL")
+		}
+	} else {
+		// Periodic write loop
+		m.wg.Add(1)
+		go func() {
+			defer m.wg.Done()
+			interval := m.config.RemoteWriteInterval
+			if interval <= 0 {
+				interval = 15 * time.Second
+			}
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+
+			for {
+				select {
+				case <-ticker.C:
+					if err := m.writeMetrics(); err != nil {
+						if m.config.Logger != nil {
+							m.config.Logger.Error("Failed to write metrics", zap.Error(err))
+						}
+					}
+				case <-m.ctx.Done():
+					return
+				}
+			}
+		}()
+	}
 
 	// DNS refresh loop
 	if m.dnsCfg.enabled && m.targetHost != "" && net.ParseIP(m.targetHost) == nil {
@@ -249,13 +423,41 @@ func (m *managerImpl) Start() error {
 		}()
 	}
 
+	m.started = true
+	m.lifecycleMu.Unlock()
 	return nil
 }
 
 // Stop implements Manager interface
 func (m *managerImpl) Stop() {
-	m.cancel()
-	m.wg.Wait()
+	m.stopOnce.Do(func() {
+		m.lifecycleMu.Lock()
+		m.stopping = true
+		m.lifecycleMu.Unlock()
+
+		m.stopExporter()
+		m.cancel()
+		m.wg.Wait()
+		m.exporterErrors.Stop()
+		m.detachRegisteredCollectors()
+	})
+}
+
+func (m *managerImpl) detachRegisteredCollectors() {
+	m.registrationMu.Lock()
+	defer m.registrationMu.Unlock()
+	if m.stopped {
+		return
+	}
+	m.stopped = true
+	m.mutex.RLock()
+	collectors := append([]Collector(nil), m.collectors...)
+	m.mutex.RUnlock()
+	for _, collector := range collectors {
+		if registered, ok := collector.(managerRegisteredCollector); ok {
+			registered.unregisterManager(m.registrationToken)
+		}
+	}
 }
 
 // GetMetrics implements Manager interface
@@ -271,46 +473,121 @@ func (m *managerImpl) GetMetrics() []Metric {
 	return metrics
 }
 
+func (m *managerImpl) buildSnapshot(ctx context.Context) (built *snapshot, err error) {
+	started := time.Now()
+	defer func() {
+		m.internal.recordSnapshotBuild(built, err, time.Since(started))
+	}()
+	return m.buildSnapshotUnrecorded(ctx)
+}
+
+func (m *managerImpl) buildSnapshotUnrecorded(ctx context.Context) (*snapshot, error) {
+	return m.buildSnapshotWithProfile(ctx, false)
+}
+
+func (m *managerImpl) buildLegacyRemoteWriteSnapshot(ctx context.Context) (built *snapshot, err error) {
+	started := time.Now()
+	defer func() {
+		m.internal.recordSnapshotBuild(built, err, time.Since(started))
+	}()
+	return m.buildSnapshotWithProfile(ctx, true)
+}
+
+func (m *managerImpl) buildSnapshotWithProfile(ctx context.Context, legacyRemoteWrite bool) (*snapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	m.mutex.RLock()
+	collectors := append([]Collector(nil), m.collectors...)
+	m.mutex.RUnlock()
+
+	maxBytes := int64(0)
+	maxLabels := 0
+	maxLabelBytes := 0
+	if m.exporterConfig != nil {
+		maxBytes = m.exporterConfig.MaxSnapshotBytes
+		maxLabels = m.exporterConfig.MaxLabelsPerSeries
+		maxLabelBytes = m.exporterConfig.MaxLabelBytesPerSeries
+	}
+	builder, err := newSnapshotBuilder(snapshotBuildConfig{
+		capturedAt:        time.Now(),
+		namespace:         m.config.Namespace,
+		subsystem:         m.config.Subsystem,
+		commonLabels:      m.commonLabels,
+		maxBytes:          maxBytes,
+		maxLabels:         maxLabels,
+		maxLabelBytes:     maxLabelBytes,
+		legacyRemoteWrite: legacyRemoteWrite,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !legacyRemoteWrite {
+		if err := m.internal.CollectTo(internalSnapshotAppender{builder: builder}); err != nil {
+			return nil, fmt.Errorf("collector %q: %w", m.internal.Name(), err)
+		}
+	}
+	businessAppender := businessSnapshotAppender{
+		builder:                 builder,
+		reserveInternalFamilies: m.exporterConfig != nil && !legacyRemoteWrite,
+	}
+
+	for _, collector := range collectors {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if fast, ok := collector.(SnapshotCollector); ok {
+			if err := fast.CollectTo(businessAppender); err != nil {
+				return nil, fmt.Errorf("collector %q: %w", collector.Name(), err)
+			}
+		} else {
+			if err := adaptLegacyMetrics(ctx, businessAppender, collector.Collect()); err != nil {
+				return nil, fmt.Errorf("collector %q: %w", collector.Name(), err)
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return builder.Finish()
+}
+
 // writeMetrics sends collected metrics to remote write endpoint
 func (m *managerImpl) writeMetrics() error {
-	// Check if client is available
-	client := m.getClient()
-	if client == nil {
+	if !m.remoteWriteBusy.CompareAndSwap(false, true) {
+		return ErrRemoteWriteBusy
+	}
+	defer m.remoteWriteBusy.Store(false)
+
+	if m.getClient() == nil {
 		return fmt.Errorf("no remote write client configured")
 	}
 
-	metrics := m.GetMetrics()
-	if len(metrics) == 0 {
-		return nil
+	var current *snapshot
+	if m.snapshotCache != nil {
+		cached, release, err := m.snapshotCache.AcquireSnapshot(m.ctx, cachePush)
+		if err == nil {
+			defer release()
+			current = cached.snapshot
+		} else {
+			var publishErr *snapshotPublishError
+			if !errors.As(err, &publishErr) || publishErr.snapshot == nil {
+				return err
+			}
+			current = publishErr.snapshot
+		}
+	} else {
+		built, err := m.buildLegacyRemoteWriteSnapshot(m.ctx)
+		if err != nil {
+			return err
+		}
+		current = built
 	}
-
-	tsList := m.convertToTimeSeries(metrics)
 
 	ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
 	defer cancel()
-
-	req := &promwrite.WriteRequest{
-		TimeSeries: tsList,
-	}
-
-	_, err := client.Write(ctx, req)
-	if err != nil {
-		// On DNS-related failures, try a forced DNS refresh once
-		if m.refreshDNS(true) {
-			client = m.getClient()
-			if client == nil {
-				return fmt.Errorf("writing time series failed after dns refresh: no remote write client configured")
-			}
-			_, retryErr := client.Write(ctx, req)
-			if retryErr == nil {
-				return nil
-			}
-			return fmt.Errorf("writing time series failed after dns refresh: %w", retryErr)
-		}
-		return fmt.Errorf("writing time series failed: %w", err)
-	}
-
-	return nil
+	return m.writeSnapshot(ctx, current)
 }
 
 // RefreshDNS exposes DNS refresh functionality for external use
@@ -318,12 +595,16 @@ func (m *managerImpl) RefreshDNS(force bool) bool {
 	return m.refreshDNS(force)
 }
 
-// refreshDNS resolves the target host and recreates the client if IP set changed
 func (m *managerImpl) refreshDNS(force bool) bool {
+	return m.refreshDNSContext(m.ctx, force)
+}
+
+// refreshDNSContext resolves the target host and recreates the client if IP set changed.
+func (m *managerImpl) refreshDNSContext(ctx context.Context, force bool) bool {
 	m.dnsMu.Lock()
 	defer m.dnsMu.Unlock()
 
-	if m.targetHost == "" {
+	if ctx.Err() != nil || m.targetHost == "" {
 		return false
 	}
 
@@ -355,13 +636,22 @@ func (m *managerImpl) refreshDNS(force bool) bool {
 		err    error
 	)
 	if m.dnsCfg.enabled {
-		newSet, err = m.resolveFastest(m.targetHost)
+		resolveCtx, cancel := context.WithTimeout(ctx, m.dnsCfg.timeout)
+		newSet, err = m.resolveFastestWithContext(resolveCtx, m.targetHost)
+		cancel()
 	} else {
-		sysIPs, e := net.LookupIP(m.targetHost)
+		lookupIP := m.lookupIP
+		if lookupIP == nil {
+			lookupIP = net.DefaultResolver.LookupIP
+		}
+		sysIPs, e := lookupIP(ctx, "ip", m.targetHost)
 		err = e
 		for _, ip := range sysIPs {
 			newSet = append(newSet, ip.String())
 		}
+	}
+	if ctx.Err() != nil {
+		return false
 	}
 
 	if err != nil || len(newSet) == 0 {
@@ -677,50 +967,6 @@ func stringSlicesEqual(a, b []string) bool {
 		}
 	}
 	return true
-}
-
-// convertToTimeSeries converts generic metrics to promwrite time series format
-func (m *managerImpl) convertToTimeSeries(metrics []Metric) []promwrite.TimeSeries {
-	result := make([]promwrite.TimeSeries, 0, len(metrics))
-
-	prefix := fmt.Sprintf("%s_%s", m.config.Namespace, m.config.Subsystem)
-
-	for _, metric := range metrics {
-		expectedCapacity := 4 + len(m.config.CustomLabels) + len(metric.Labels)
-
-		metricName := fmt.Sprintf("%s_%s", prefix, metric.Name)
-
-		labels := make([]promwrite.Label, 0, expectedCapacity)
-		labels = append(labels,
-			promwrite.Label{Name: "__name__", Value: metricName},
-			promwrite.Label{Name: "_instance_", Value: m.config.InstanceIP},
-			promwrite.Label{Name: "instance", Value: m.config.InstanceIP},
-			promwrite.Label{Name: "_target_", Value: m.config.ServiceName},
-		)
-
-		for k, v := range m.config.CustomLabels {
-			labels = append(labels, promwrite.Label{Name: k, Value: v})
-		}
-
-		for k, v := range metric.Labels {
-			labels = append(labels, promwrite.Label{Name: k, Value: v})
-		}
-		sort.Slice(labels, func(i, j int) bool {
-			return labels[i].Name < labels[j].Name
-		})
-
-		ts := promwrite.TimeSeries{
-			Labels: labels,
-			Sample: promwrite.Sample{
-				Time:  metric.Timestamp,
-				Value: metric.Value,
-			},
-		}
-
-		result = append(result, ts)
-	}
-
-	return result
 }
 
 // GetOutboundIPv4 gets the outbound IPv4 address of the local machine

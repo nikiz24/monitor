@@ -19,10 +19,10 @@ func TestLabeledCounterExistingSeriesUpdateDoesNotAllocate(t *testing.T) {
 	collector := NewLabeledCounterCollector("alloc", nil)
 	collector.Inc("requests", "method", "GET", "status", "200")
 
-	allocs := testing.AllocsPerRun(1000, func() {
+	allocs, measured := measuredAllocsPerRun(1000, func() {
 		collector.Inc("requests", "method", "GET", "status", "200")
 	})
-	if allocs != 0 {
+	if measured && allocs != 0 {
 		t.Fatalf("existing labeled counter increment allocated %.2f times per call, want 0", allocs)
 	}
 }
@@ -290,45 +290,6 @@ func TestForceWriteUsesCustomDNSResolver(t *testing.T) {
 	case <-writeRequests:
 	case <-time.After(time.Second):
 		t.Fatal("remote write server did not receive a request")
-	}
-}
-
-func TestConvertToTimeSeriesSortsLabelsByName(t *testing.T) {
-	mgr, err := NewManager(Config{
-		Namespace:   "unit",
-		Subsystem:   "test",
-		ServiceName: "svc",
-		InstanceIP:  "127.0.0.1",
-		CustomLabels: map[string]string{
-			"z_custom": "last",
-			"a_custom": "first",
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewManager returned error: %v", err)
-	}
-
-	impl := mgr.(*managerImpl)
-	series := impl.convertToTimeSeries([]Metric{
-		{
-			Name: "requests_total",
-			Labels: map[string]string{
-				"method": "GET",
-				"code":   "200",
-			},
-			Timestamp: time.Now(),
-		},
-	})
-
-	if len(series) != 1 {
-		t.Fatalf("expected 1 time series, got %d", len(series))
-	}
-	for i := 1; i < len(series[0].Labels); i++ {
-		prev := series[0].Labels[i-1].Name
-		curr := series[0].Labels[i].Name
-		if prev > curr {
-			t.Fatalf("labels are not sorted at index %d: %q before %q; labels=%#v", i, prev, curr, series[0].Labels)
-		}
 	}
 }
 

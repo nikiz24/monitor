@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,78 +34,297 @@ func NewBaseCollector(name string, logger *zap.Logger) BaseCollector {
 // CounterCollector provides simple counter metrics
 type CounterCollector struct {
 	BaseCollector
-	counters map[string]*atomic.Int64
-	types    map[string]MetricType
-	mutex    sync.RWMutex
+	counters                map[string]*counterValue
+	types                   map[string]MetricType
+	mutex                   sync.RWMutex
+	admissionMu             sync.Mutex
+	limiter                 *seriesLimiter
+	registrations           collectorRegistrations
+	reserveInternalFamilies atomic.Bool
+}
+
+type counterValue struct {
+	value       atomic.Int64
+	reservation seriesReservation
 }
 
 // NewCounterCollector creates a new counter collector
 func NewCounterCollector(name string, logger *zap.Logger) *CounterCollector {
 	return &CounterCollector{
 		BaseCollector: NewBaseCollector(name, logger),
-		counters:      make(map[string]*atomic.Int64),
+		counters:      make(map[string]*counterValue),
 		types:         make(map[string]MetricType),
 	}
 }
 
+func (c *CounterCollector) setSeriesLimiter(limiter *seriesLimiter) error {
+	c.admissionMu.Lock()
+	defer c.admissionMu.Unlock()
+
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if limiter == nil {
+		return nil
+	}
+	if c.limiter == limiter {
+		return nil
+	}
+	if c.limiter != nil || collectorHasRegistrations(&c.registrations) {
+		return ErrCollectorLimiterConflict
+	}
+	for name := range c.counters {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return err
+		}
+	}
+	if err := limiter.reserveBatch(c.reservationPlansLocked()); err != nil {
+		return err
+	}
+	c.limiter = limiter
+	c.reserveInternalFamilies.Store(true)
+	return nil
+}
+
+func (c *CounterCollector) registerManager(token *collectorRegistrationToken, limiter *seriesLimiter) (bool, error) {
+	c.admissionMu.Lock()
+	defer c.admissionMu.Unlock()
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
+	already, err := checkCollectorBinding(&c.registrations, token, c.limiter, limiter)
+	if err != nil || already {
+		return already, err
+	}
+	if token.reserveInternalFamilies {
+		for name := range c.counters {
+			if err := validateBusinessMetricFamily(name); err != nil {
+				return false, err
+			}
+		}
+	}
+	if token.limited {
+		if err := limiter.reserveBatch(c.reservationPlansLocked()); err != nil {
+			return false, err
+		}
+		c.limiter = limiter
+	}
+	commitCollectorBinding(&c.registrations, token)
+	if token.reserveInternalFamilies {
+		c.reserveInternalFamilies.Store(true)
+	}
+	return false, nil
+}
+
+func (c *CounterCollector) unregisterManager(token *collectorRegistrationToken) {
+	c.admissionMu.Lock()
+	defer c.admissionMu.Unlock()
+	c.mutex.Lock()
+	if !unregisterCollectorBinding(&c.registrations, token) {
+		c.mutex.Unlock()
+		return
+	}
+	if token.reserveInternalFamilies {
+		c.reserveInternalFamilies.Store(false)
+	}
+	moved := make([]seriesReservation, 0, len(c.counters))
+	for _, counter := range c.counters {
+		moveSeriesReservation(&counter.reservation, &moved)
+	}
+	c.limiter = nil
+	c.mutex.Unlock()
+	releaseMovedReservations(moved)
+}
+
+func (c *CounterCollector) reservationPlansLocked() []seriesReservationPlan {
+	plans := make([]seriesReservationPlan, 0, len(c.counters))
+	for name, counter := range c.counters {
+		if !counter.reservation.active {
+			plans = append(plans, seriesReservationPlan{target: &counter.reservation, name: name})
+		}
+	}
+	return plans
+}
+
 // Inc increments a counter by 1
 func (c *CounterCollector) Inc(name string) {
+	if c.reserveInternalFamilies.Load() {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			reportGlobalMetricError(err)
+			return
+		}
+	}
 	c.mutex.RLock()
 	counter, exists := c.counters[name]
 	c.mutex.RUnlock()
-
-	if !exists {
-		c.mutex.Lock()
-		if counter, exists = c.counters[name]; !exists {
-			counter = &atomic.Int64{}
-			c.counters[name] = counter
-		}
-		c.types[name] = Counter
-		c.mutex.Unlock()
+	if exists {
+		counter.value.Add(1)
+		return
 	}
-
-	counter.Add(1)
+	if err := c.addMissing(name, 1); err != nil {
+		reportGlobalMetricError(err)
+	}
 }
 
 // Add adds a specific value to a counter
 func (c *CounterCollector) Add(name string, delta int64) {
+	if err := c.add(name, delta); err != nil {
+		reportGlobalMetricError(err)
+		return
+	}
+	if delta < 0 {
+		reportGlobalMetricError(ErrNonMonotonicCounter)
+	}
+}
+
+func (c *CounterCollector) tryInc(name string) error {
+	return c.add(name, 1)
+}
+
+func (c *CounterCollector) tryDec(name string) error {
+	if c.reserveInternalFamilies.Load() {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("%w: counter %q cannot be decremented", ErrNonMonotonicCounter, name)
+}
+
+func (c *CounterCollector) tryAdd(name string, delta int64) error {
+	if c.reserveInternalFamilies.Load() {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return err
+		}
+	}
+	if delta < 0 {
+		return fmt.Errorf("%w: negative delta %d for %q", ErrNonMonotonicCounter, delta, name)
+	}
+	return c.add(name, delta)
+}
+
+func (c *CounterCollector) add(name string, delta int64) error {
+	if c.reserveInternalFamilies.Load() {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return err
+		}
+	}
 	c.mutex.RLock()
 	counter, exists := c.counters[name]
 	c.mutex.RUnlock()
+	if exists {
+		counter.value.Add(delta)
+		return nil
+	}
+	return c.addMissing(name, delta)
+}
 
-	if !exists {
-		c.mutex.Lock()
-		if counter, exists = c.counters[name]; !exists {
-			counter = &atomic.Int64{}
-			c.counters[name] = counter
+func (c *CounterCollector) addMissing(name string, delta int64) error {
+	c.admissionMu.Lock()
+	defer c.admissionMu.Unlock()
+
+	c.mutex.RLock()
+	counter, exists := c.counters[name]
+	c.mutex.RUnlock()
+	if exists {
+		if c.reserveInternalFamilies.Load() {
+			if err := validateBusinessMetricFamily(name); err != nil {
+				return err
+			}
 		}
-		c.types[name] = Counter
-		c.mutex.Unlock()
+		counter.value.Add(delta)
+		return nil
+	}
+	if c.reserveInternalFamilies.Load() {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return err
+		}
+	}
+	if err := validateMetricName(name); err != nil {
+		return err
 	}
 
-	counter.Add(delta)
+	reservation := seriesReservation{}
+	if c.limiter != nil {
+		var err error
+		reservation, err = c.limiter.reserve(name, nil)
+		if err != nil {
+			return err
+		}
+	}
+	counter = &counterValue{reservation: reservation}
+	c.mutex.Lock()
+	if existing, exists := c.counters[name]; exists {
+		c.mutex.Unlock()
+		releaseSeriesReservation(&counter.reservation)
+		existing.value.Add(delta)
+		return nil
+	}
+	c.counters[name] = counter
+	c.types[name] = Counter
+	c.mutex.Unlock()
+	counter.value.Add(delta)
+	return nil
 }
 
 // Set sets a counter to a specific value (makes it a gauge)
 func (c *CounterCollector) Set(name string, value int64) {
+	if err := c.trySet(name, value); err != nil {
+		reportGlobalMetricError(err)
+	}
+}
+
+func (c *CounterCollector) trySet(name string, value int64) error {
+	if c.reserveInternalFamilies.Load() {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return err
+		}
+	}
 	c.mutex.RLock()
 	counter, exists := c.counters[name]
 	c.mutex.RUnlock()
 
 	if !exists {
-		c.mutex.Lock()
-		if counter, exists = c.counters[name]; !exists {
-			counter = &atomic.Int64{}
-			c.counters[name] = counter
+		c.admissionMu.Lock()
+		defer c.admissionMu.Unlock()
+
+		c.mutex.RLock()
+		counter, exists = c.counters[name]
+		c.mutex.RUnlock()
+		if c.reserveInternalFamilies.Load() {
+			if err := validateBusinessMetricFamily(name); err != nil {
+				return err
+			}
 		}
-		c.types[name] = Gauge
-		c.mutex.Unlock()
+		if !exists {
+			if err := validateMetricName(name); err != nil {
+				return err
+			}
+			reservation := seriesReservation{}
+			if c.limiter != nil {
+				var err error
+				reservation, err = c.limiter.reserve(name, nil)
+				if err != nil {
+					return err
+				}
+			}
+			counter = &counterValue{reservation: reservation}
+			c.mutex.Lock()
+			if existing, exists := c.counters[name]; exists {
+				c.mutex.Unlock()
+				releaseSeriesReservation(&counter.reservation)
+				counter = existing
+			} else {
+				c.counters[name] = counter
+				c.types[name] = Gauge
+				c.mutex.Unlock()
+			}
+		}
 	}
 
-	counter.Store(value)
+	counter.value.Store(value)
 	c.mutex.Lock()
 	c.types[name] = Gauge
 	c.mutex.Unlock()
+	return nil
 }
 
 // Get gets the current value of a counter
@@ -118,7 +336,7 @@ func (c *CounterCollector) Get(name string) int64 {
 	if !exists {
 		return 0
 	}
-	return counter.Load()
+	return counter.value.Load()
 }
 
 // Collect implements Collector interface
@@ -132,7 +350,7 @@ func (c *CounterCollector) Collect() []Metric {
 	for name, counter := range c.counters {
 		metrics = append(metrics, Metric{
 			Name:       name,
-			Value:      float64(counter.Load()),
+			Value:      float64(counter.value.Load()),
 			Labels:     map[string]string{},
 			MetricType: c.types[name],
 			Timestamp:  now,
@@ -142,16 +360,44 @@ func (c *CounterCollector) Collect() []Metric {
 	return metrics
 }
 
+// CollectTo appends counter metrics directly to a snapshot.
+func (c *CounterCollector) CollectTo(app SnapshotAppender) error {
+	capacityAppender, reserveCapacity := app.(snapshotCapacityAppender)
+	return func() error {
+		c.mutex.RLock()
+		defer c.mutex.RUnlock()
+		if reserveCapacity {
+			if err := capacityAppender.reserveSnapshotCapacity(snapshotCapacityHint{sampleCount: len(c.counters)}); err != nil {
+				return err
+			}
+		}
+		for name, counter := range c.counters {
+			if err := app.AppendScalar(name, c.types[name], float64(counter.value.Load()), nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	}()
+}
+
 // LabeledCounterCollector provides labeled counter metrics
 type LabeledCounterCollector struct {
 	BaseCollector
-	values          map[string]map[uint64][]*labeledCounterValue
-	seriesCount     int
-	mutex           sync.RWMutex
-	seriesTTL       time.Duration
-	maxSeries       int
-	lastCleanup     time.Time
-	cleanupInterval time.Duration
+	values                  map[string]map[uint64][]*labeledCounterValue
+	seriesCount             int
+	snapshotLabels          int
+	snapshotLabelBytes      int64
+	snapshotMaxLabels       int
+	snapshotMaxLabelBytes   int64
+	mutex                   sync.RWMutex
+	admissionMu             sync.Mutex
+	seriesTTL               time.Duration
+	maxSeries               int
+	lastCleanup             time.Time
+	cleanupInterval         time.Duration
+	limiter                 *seriesLimiter
+	registrations           collectorRegistrations
+	reserveInternalFamilies atomic.Bool
 }
 
 type labeledCounterValue struct {
@@ -160,6 +406,7 @@ type labeledCounterValue struct {
 	valueBits   atomic.Uint64
 	lastUpdated atomic.Int64
 	metricType  atomic.Int32
+	reservation seriesReservation
 }
 
 // NewLabeledCounterCollector creates a new labeled counter collector
@@ -190,37 +437,267 @@ func (c *LabeledCounterCollector) SetMaxSeries(n int) {
 
 // ForceCleanup forces immediate cleanup regardless of time intervals
 func (c *LabeledCounterCollector) ForceCleanup() {
-	c.cleanup(time.Now())
+	c.cleanup(time.Now(), true)
+}
+
+func (c *LabeledCounterCollector) cleanupExpiredForAdmission() {
+	c.cleanup(time.Now(), false)
+}
+
+func (c *LabeledCounterCollector) setSeriesLimiter(limiter *seriesLimiter) error {
+	c.admissionMu.Lock()
+	defer c.admissionMu.Unlock()
+
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if limiter == nil {
+		return nil
+	}
+	if c.limiter == limiter {
+		return nil
+	}
+	if c.limiter != nil || collectorHasRegistrations(&c.registrations) {
+		return ErrCollectorLimiterConflict
+	}
+	for name := range c.values {
+		if err := validateBusinessMetricFamily(name); err != nil {
+			return err
+		}
+	}
+	if err := limiter.reserveBatch(c.reservationPlansLocked()); err != nil {
+		return err
+	}
+	c.limiter = limiter
+	c.reserveInternalFamilies.Store(true)
+	return nil
+}
+
+func (c *LabeledCounterCollector) registerManager(token *collectorRegistrationToken, limiter *seriesLimiter) (bool, error) {
+	c.admissionMu.Lock()
+	defer c.admissionMu.Unlock()
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
+	already, err := checkCollectorBinding(&c.registrations, token, c.limiter, limiter)
+	if err != nil || already {
+		return already, err
+	}
+	for name, entries := range c.values {
+		if token.reserveInternalFamilies {
+			if err := validateBusinessMetricFamily(name); err != nil {
+				return false, err
+			}
+		}
+		for _, bucket := range entries {
+			for _, valueEntry := range bucket {
+				if err := validateTokenLabelPairs(valueEntry.labelPairs, token); err != nil {
+					return false, err
+				}
+			}
+		}
+	}
+	if token.limited {
+		if err := limiter.reserveBatch(c.reservationPlansLocked()); err != nil {
+			return false, err
+		}
+		c.limiter = limiter
+	}
+	commitCollectorBinding(&c.registrations, token)
+	if token.reserveInternalFamilies {
+		c.reserveInternalFamilies.Store(true)
+	}
+	return false, nil
+}
+
+func (c *LabeledCounterCollector) unregisterManager(token *collectorRegistrationToken) {
+	c.admissionMu.Lock()
+	defer c.admissionMu.Unlock()
+	c.mutex.Lock()
+	if !unregisterCollectorBinding(&c.registrations, token) {
+		c.mutex.Unlock()
+		return
+	}
+	if token.reserveInternalFamilies {
+		c.reserveInternalFamilies.Store(false)
+	}
+	moved := make([]seriesReservation, 0, c.valueCountLocked())
+	for _, entries := range c.values {
+		for _, bucket := range entries {
+			for _, valueEntry := range bucket {
+				moveSeriesReservation(&valueEntry.reservation, &moved)
+			}
+		}
+	}
+	c.limiter = nil
+	c.mutex.Unlock()
+	releaseMovedReservations(moved)
+}
+
+func (c *LabeledCounterCollector) reservationPlansLocked() []seriesReservationPlan {
+	plans := make([]seriesReservationPlan, 0, c.valueCountLocked())
+	for _, entries := range c.values {
+		for _, bucket := range entries {
+			for _, valueEntry := range bucket {
+				if !valueEntry.reservation.active {
+					plans = append(plans, seriesReservationPlan{
+						target:        &valueEntry.reservation,
+						name:          valueEntry.metricName,
+						businessPairs: valueEntry.labelPairs,
+					})
+				}
+			}
+		}
+	}
+	return plans
 }
 
 // Inc increments a labeled counter
 func (c *LabeledCounterCollector) Inc(metricName string, labels ...string) {
+	if err := c.tryInc(metricName, labels...); err != nil {
+		reportGlobalMetricError(err)
+	}
+}
+
+func (c *LabeledCounterCollector) tryInc(metricName string, labels ...string) error {
+	return c.tryUpdate(metricName, 1, Counter, false, labels)
+}
+
+func (c *LabeledCounterCollector) tryUpdate(metricName string, value float64, metricType MetricType, set bool, labels []string) error {
+	if c.reserveInternalFamilies.Load() {
+		if err := validateBusinessMetricFamily(metricName); err != nil {
+			return err
+		}
+	}
 	labelHash := hashLabels(labels)
 	c.mutex.RLock()
 	valueEntry, exists := c.getValueEntryLocked(metricName, labelHash, labels)
 	c.mutex.RUnlock()
 
 	now := time.Now().UnixNano()
-	if !exists {
-		c.mutex.Lock()
-		if valueEntry, exists = c.getValueEntryLocked(metricName, labelHash, labels); !exists {
-			valueEntry = &labeledCounterValue{
-				metricName: metricName,
-				labelPairs: append([]string(nil), labels...),
-			}
-			valueEntry.metricType.Store(int32(Counter))
-			valueEntry.lastUpdated.Store(now)
-			c.setValueEntryLocked(metricName, labelHash, valueEntry)
+	if exists {
+		if set {
+			valueEntry.set(value, metricType)
+		} else {
+			valueEntry.add(value, metricType)
 		}
-		c.mutex.Unlock()
+		valueEntry.lastUpdated.Store(now)
+		return nil
 	}
 
-	valueEntry.add(1, Counter)
+	c.admissionMu.Lock()
+	defer c.admissionMu.Unlock()
+
+	c.mutex.RLock()
+	valueEntry, exists = c.getValueEntryLocked(metricName, labelHash, labels)
+	c.mutex.RUnlock()
+	if exists {
+		if set {
+			valueEntry.set(value, metricType)
+		} else {
+			valueEntry.add(value, metricType)
+		}
+		valueEntry.lastUpdated.Store(now)
+		return nil
+	}
+	if err := c.validateMissingLabelPairsLocked(metricName, labels); err != nil {
+		return err
+	}
+
+	reservation := seriesReservation{}
+	if c.limiter != nil {
+		var err error
+		reservation, err = c.limiter.reserve(metricName, labels)
+		if err != nil {
+			return err
+		}
+	}
+	valueEntry = &labeledCounterValue{
+		metricName:  metricName,
+		labelPairs:  append([]string(nil), labels...),
+		reservation: reservation,
+	}
+	valueEntry.metricType.Store(int32(metricType))
 	valueEntry.lastUpdated.Store(now)
+	c.mutex.Lock()
+	if existing, exists := c.getValueEntryLocked(metricName, labelHash, labels); exists {
+		c.mutex.Unlock()
+		releaseSeriesReservation(&valueEntry.reservation)
+		if set {
+			existing.set(value, metricType)
+		} else {
+			existing.add(value, metricType)
+		}
+		existing.lastUpdated.Store(now)
+		return nil
+	}
+	c.setValueEntryLocked(metricName, labelHash, valueEntry)
+	c.mutex.Unlock()
+
+	if set {
+		valueEntry.set(value, metricType)
+	} else {
+		valueEntry.add(value, metricType)
+	}
+	valueEntry.lastUpdated.Store(now)
+	return nil
 }
 
 // Dec decrements a labeled counter
 func (c *LabeledCounterCollector) Dec(metricName string, labels ...string) {
+	if err := c.dec(metricName, labels); err != nil {
+		reportGlobalMetricError(err)
+		return
+	}
+	reportGlobalMetricError(ErrNonMonotonicCounter)
+}
+
+func (c *LabeledCounterCollector) tryDec(metricName string, labels ...string) error {
+	if c.reserveInternalFamilies.Load() {
+		if err := validateBusinessMetricFamily(metricName); err != nil {
+			return err
+		}
+	}
+	labelHash := hashLabels(labels)
+	c.mutex.RLock()
+	_, exists := c.getValueEntryLocked(metricName, labelHash, labels)
+	c.mutex.RUnlock()
+	if !exists {
+		c.admissionMu.Lock()
+		c.mutex.RLock()
+		_, exists = c.getValueEntryLocked(metricName, labelHash, labels)
+		c.mutex.RUnlock()
+		if !exists {
+			if err := c.validateMissingLabelPairsLocked(metricName, labels); err != nil {
+				c.admissionMu.Unlock()
+				return err
+			}
+		}
+		c.admissionMu.Unlock()
+	}
+	return fmt.Errorf("%w: counter %q cannot be decremented", ErrNonMonotonicCounter, metricName)
+}
+
+func (c *LabeledCounterCollector) validateMissingLabelPairsLocked(metricName string, labels []string) error {
+	if c.reserveInternalFamilies.Load() {
+		if err := validateBusinessMetricFamily(metricName); err != nil {
+			return err
+		}
+	}
+	if err := validateMetricName(metricName); err != nil {
+		return err
+	}
+	if err := validateLabelPairs(labels, nil); err != nil {
+		return err
+	}
+	return validateRegistrationLabelPairs(labels, c.registrations.labelRefs)
+}
+
+func (c *LabeledCounterCollector) dec(metricName string, labels []string) error {
+	if c.reserveInternalFamilies.Load() {
+		if err := validateBusinessMetricFamily(metricName); err != nil {
+			return err
+		}
+	}
 	labelHash := hashLabels(labels)
 	c.mutex.RLock()
 	valueEntry, exists := c.getValueEntryLocked(metricName, labelHash, labels)
@@ -229,33 +706,31 @@ func (c *LabeledCounterCollector) Dec(metricName string, labels ...string) {
 	if exists {
 		valueEntry.add(-1, Counter)
 		valueEntry.lastUpdated.Store(time.Now().UnixNano())
+		return nil
 	}
+
+	c.admissionMu.Lock()
+	defer c.admissionMu.Unlock()
+	c.mutex.RLock()
+	valueEntry, exists = c.getValueEntryLocked(metricName, labelHash, labels)
+	c.mutex.RUnlock()
+	if exists {
+		valueEntry.add(-1, Counter)
+		valueEntry.lastUpdated.Store(time.Now().UnixNano())
+		return nil
+	}
+	return c.validateMissingLabelPairsLocked(metricName, labels)
 }
 
 // Set sets a labeled counter to a specific value
 func (c *LabeledCounterCollector) Set(metricName string, value float64, labels ...string) {
-	labelHash := hashLabels(labels)
-	c.mutex.RLock()
-	valueEntry, exists := c.getValueEntryLocked(metricName, labelHash, labels)
-	c.mutex.RUnlock()
-
-	now := time.Now().UnixNano()
-	if !exists {
-		c.mutex.Lock()
-		if valueEntry, exists = c.getValueEntryLocked(metricName, labelHash, labels); !exists {
-			valueEntry = &labeledCounterValue{
-				metricName: metricName,
-				labelPairs: append([]string(nil), labels...),
-			}
-			valueEntry.metricType.Store(int32(Gauge))
-			valueEntry.lastUpdated.Store(now)
-			c.setValueEntryLocked(metricName, labelHash, valueEntry)
-		}
-		c.mutex.Unlock()
+	if err := c.trySet(metricName, value, labels...); err != nil {
+		reportGlobalMetricError(err)
 	}
+}
 
-	valueEntry.set(value, Gauge)
-	valueEntry.lastUpdated.Store(now)
+func (c *LabeledCounterCollector) trySet(metricName string, value float64, labels ...string) error {
+	return c.tryUpdate(metricName, value, Gauge, true, labels)
 }
 
 // Get gets the current value of a labeled counter
@@ -273,31 +748,62 @@ func (c *LabeledCounterCollector) Get(metricName string, labels ...string) int64
 
 // Delete removes a specific labeled counter entry
 func (c *LabeledCounterCollector) Delete(metricName string, labels ...string) {
+	if err := c.tryDelete(metricName, labels); err != nil {
+		reportGlobalMetricError(err)
+	}
+}
+
+func (c *LabeledCounterCollector) tryDelete(metricName string, labels []string) error {
 	labelHash := hashLabels(labels)
 	c.mutex.Lock()
-	if entries, ok := c.values[metricName]; ok {
-		bucket := entries[labelHash]
-		removed := false
-		for i, valueEntry := range bucket {
-			if labelsEqual(valueEntry.labelPairs, labels) {
-				bucket = append(bucket[:i], bucket[i+1:]...)
-				if len(bucket) == 0 {
-					delete(entries, labelHash)
-				} else {
-					entries[labelHash] = bucket
-				}
-				removed = true
-				break
+	removed := c.deleteValueEntryLocked(metricName, labelHash, labels)
+	c.mutex.Unlock()
+	if removed != nil {
+		releaseSeriesReservation(&removed.reservation)
+		return nil
+	}
+
+	c.admissionMu.Lock()
+	defer c.admissionMu.Unlock()
+	c.mutex.Lock()
+	removed = c.deleteValueEntryLocked(metricName, labelHash, labels)
+	c.mutex.Unlock()
+	if removed != nil {
+		releaseSeriesReservation(&removed.reservation)
+		return nil
+	}
+	return c.validateMissingLabelPairsLocked(metricName, labels)
+}
+
+func (c *LabeledCounterCollector) deleteValueEntryLocked(metricName string, labelHash uint64, labels []string) *labeledCounterValue {
+	entries, ok := c.values[metricName]
+	if !ok {
+		return nil
+	}
+	bucket := entries[labelHash]
+	var removed *labeledCounterValue
+	for i, valueEntry := range bucket {
+		if labelsEqual(valueEntry.labelPairs, labels) {
+			copy(bucket[i:], bucket[i+1:])
+			bucket[len(bucket)-1] = nil
+			bucket = bucket[:len(bucket)-1]
+			if len(bucket) == 0 {
+				delete(entries, labelHash)
+			} else {
+				entries[labelHash] = bucket
 			}
-		}
-		if removed {
-			c.seriesCount--
-		}
-		if len(entries) == 0 {
-			delete(c.values, metricName)
+			removed = valueEntry
+			break
 		}
 	}
-	c.mutex.Unlock()
+	if removed != nil {
+		c.seriesCount--
+		c.removeSnapshotTopologyLocked(removed.labelPairs)
+	}
+	if len(entries) == 0 {
+		delete(c.values, metricName)
+	}
+	return removed
 }
 
 // Collect implements Collector interface
@@ -323,28 +829,83 @@ func (c *LabeledCounterCollector) Collect() []Metric {
 			}
 		}
 	}
+	c.mutex.RUnlock()
+	c.maybeCleanup(now, valueCount)
+
+	return metrics
+}
+
+// CollectTo appends labeled metrics directly to a snapshot. Cleanup still runs
+// after an append error, matching the timing of a completed legacy collection.
+func (c *LabeledCounterCollector) CollectTo(app SnapshotAppender) error {
+	pairAppender, usePairs := app.(snapshotPairAppender)
+	capacityAppender, reserveCapacity := app.(snapshotCapacityAppender)
+	var now time.Time
+	var valueCount int
+	appendErr := func() error {
+		c.mutex.RLock()
+		defer c.mutex.RUnlock()
+		now = time.Now()
+		valueCount = c.valueCountLocked()
+		if reserveCapacity {
+			hint := c.snapshotCapacityHintLocked()
+			if err := capacityAppender.reserveSnapshotCapacity(hint); err != nil {
+				return err
+			}
+		}
+
+		for _, entries := range c.values {
+			for _, bucket := range entries {
+				for _, valueEntry := range bucket {
+					value := valueEntry.getValue()
+					metricType := MetricType(valueEntry.metricType.Load())
+					if usePairs {
+						if err := pairAppender.appendScalarPairs(valueEntry.metricName, metricType, value, valueEntry.labelPairs); err != nil {
+							return err
+						}
+					} else {
+						labels := make([]SnapshotLabel, len(valueEntry.labelPairs)/2)
+						for i := range labels {
+							labels[i] = SnapshotLabel{
+								Name:  valueEntry.labelPairs[i*2],
+								Value: valueEntry.labelPairs[i*2+1],
+							}
+						}
+						err := app.AppendScalar(valueEntry.metricName, metricType, value, labels)
+						labels = nil
+						if err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
+		return nil
+	}()
+	c.maybeCleanup(now, valueCount)
+	return appendErr
+}
+
+func (c *LabeledCounterCollector) maybeCleanup(now time.Time, valueCount int) {
+	c.mutex.RLock()
 	seriesTTL := c.seriesTTL
 	maxSeries := c.maxSeries
 	cleanupInterval := c.cleanupInterval
 	lastCleanup := c.lastCleanup
 	c.mutex.RUnlock()
 
-	// Periodic cleanup - Force more frequent cleanup for memory protection
 	if seriesTTL > 0 || maxSeries > 0 {
 		if now.Sub(lastCleanup) >= cleanupInterval || maxSeries > 0 && valueCount > maxSeries {
-			c.cleanup(now)
+			c.cleanup(now, true)
 		}
 	}
-
-	return metrics
 }
 
-func (c *LabeledCounterCollector) cleanup(now time.Time) {
+func (c *LabeledCounterCollector) cleanup(now time.Time, report bool) {
 	c.mutex.Lock()
-	defer c.mutex.Unlock()
-
 	initialCount := c.valueCountLocked()
 	c.lastCleanup = now
+	removedReservations := make([]*seriesReservation, 0)
 
 	ttlCleaned := 0
 	maxSeriesCleaned := 0
@@ -359,9 +920,13 @@ func (c *LabeledCounterCollector) cleanup(now time.Time) {
 					if v.lastUpdated.Load() < cutoff {
 						ttlCleaned++
 						c.seriesCount--
+						removedReservations = append(removedReservations, &v.reservation)
 						continue
 					}
 					filtered = append(filtered, v)
+				}
+				for i := len(filtered); i < len(bucket); i++ {
+					bucket[i] = nil
 				}
 				if len(filtered) == 0 {
 					delete(entries, labelHash)
@@ -406,6 +971,7 @@ func (c *LabeledCounterCollector) cleanup(now time.Time) {
 				continue
 			}
 			c.seriesCount--
+			removedReservations = append(removedReservations, &pairs[i].valueEntry.reservation)
 			if len(bucket) == 0 {
 				delete(entries, pairs[i].labelHash)
 			} else {
@@ -418,135 +984,25 @@ func (c *LabeledCounterCollector) cleanup(now time.Time) {
 		}
 	}
 
+	if ttlCleaned > 0 || maxSeriesCleaned > 0 {
+		c.rebuildSnapshotCapacityHintLocked()
+	}
 	finalCount := c.valueCountLocked()
-	if c.logger != nil && (ttlCleaned > 0 || maxSeriesCleaned > 0) {
+	maxSeries := c.maxSeries
+	c.mutex.Unlock()
+
+	for _, reservation := range removedReservations {
+		releaseSeriesReservation(reservation)
+	}
+	if report && c.logger != nil && (ttlCleaned > 0 || maxSeriesCleaned > 0) {
 		c.logger.Info("cleaned up metrics",
 			zap.String("collector", c.name),
 			zap.Int("initial_count", initialCount),
 			zap.Int("final_count", finalCount),
 			zap.Int("ttl_cleaned", ttlCleaned),
 			zap.Int("max_series_cleaned", maxSeriesCleaned),
-			zap.Int("max_series_limit", c.maxSeries))
+			zap.Int("max_series_limit", maxSeries))
 	}
-}
-
-// HistogramCollector provides histogram metrics
-type HistogramCollector struct {
-	BaseCollector
-	histograms map[string]*histogram
-	mutex      sync.RWMutex
-}
-
-type histogram struct {
-	buckets []float64
-	counts  []atomic.Int64
-	sum     float64
-	count   atomic.Int64
-	mutex   sync.RWMutex
-}
-
-// NewHistogramCollector creates a new histogram collector
-func NewHistogramCollector(name string, logger *zap.Logger) *HistogramCollector {
-	return &HistogramCollector{
-		BaseCollector: NewBaseCollector(name, logger),
-		histograms:    make(map[string]*histogram),
-	}
-}
-
-// RegisterHistogram registers a histogram with specified buckets
-func (h *HistogramCollector) RegisterHistogram(name string, buckets []float64) {
-	h.mutex.Lock()
-	defer h.mutex.Unlock()
-
-	bucketCopy := append([]float64(nil), buckets...)
-	sort.Float64s(bucketCopy)
-	h.histograms[name] = &histogram{
-		buckets: bucketCopy,
-		counts:  make([]atomic.Int64, len(bucketCopy)+1), // +1 for infinity bucket
-	}
-}
-
-// Observe records a value in a histogram
-func (h *HistogramCollector) Observe(name string, value float64) {
-	h.mutex.RLock()
-	hist, exists := h.histograms[name]
-	h.mutex.RUnlock()
-
-	if !exists {
-		h.mutex.Lock()
-		if hist, exists = h.histograms[name]; !exists {
-			hist = &histogram{
-				buckets: defaultHistogramBuckets,
-				counts:  make([]atomic.Int64, len(defaultHistogramBuckets)+1),
-			}
-			h.histograms[name] = hist
-		}
-		h.mutex.Unlock()
-	}
-
-	hist.mutex.Lock()
-	hist.sum += value
-	hist.mutex.Unlock()
-
-	hist.count.Add(1)
-
-	// Find appropriate bucket
-	i := sort.Search(len(hist.buckets), func(i int) bool {
-		return value <= hist.buckets[i]
-	})
-	hist.counts[i].Add(1)
-}
-
-// Collect implements Collector interface
-func (h *HistogramCollector) Collect() []Metric {
-	h.mutex.RLock()
-	defer h.mutex.RUnlock()
-
-	now := time.Now()
-	var metrics []Metric
-
-	for name, hist := range h.histograms {
-		// Sum metric
-		metrics = append(metrics, Metric{
-			Name:       name + "_sum",
-			Value:      getSumSafely(hist),
-			Labels:     map[string]string{},
-			MetricType: Histogram,
-			Timestamp:  now,
-		})
-
-		// Count metric
-		metrics = append(metrics, Metric{
-			Name:       name + "_count",
-			Value:      float64(hist.count.Load()),
-			Labels:     map[string]string{},
-			MetricType: Histogram,
-			Timestamp:  now,
-		})
-
-		// Bucket metrics
-		buckets, counts := getBucketsAndCountsSafely(hist)
-		cumulativeSum := int64(0)
-
-		for i := 0; i < len(counts); i++ {
-			cumulativeSum += counts[i]
-
-			le := "+Inf"
-			if i < len(buckets) {
-				le = formatBucketLabel(buckets[i])
-			}
-
-			metrics = append(metrics, Metric{
-				Name:       name + "_bucket",
-				Value:      float64(cumulativeSum),
-				Labels:     map[string]string{"le": le},
-				MetricType: Histogram,
-				Timestamp:  now,
-			})
-		}
-	}
-
-	return metrics
 }
 
 // Helper functions
@@ -572,6 +1028,85 @@ func (c *LabeledCounterCollector) setValueEntryLocked(metricName string, labelHa
 	}
 	entries[labelHash] = append(entries[labelHash], valueEntry)
 	c.seriesCount++
+	c.addSnapshotTopologyLocked(valueEntry.labelPairs)
+}
+
+func (c *LabeledCounterCollector) snapshotCapacityHintLocked() snapshotCapacityHint {
+	return snapshotCapacityHint{
+		sampleCount:         c.seriesCount,
+		labelCount:          c.snapshotLabels,
+		labelDataBytes:      c.snapshotLabelBytes,
+		maxSampleLabels:     c.snapshotMaxLabels,
+		maxSampleLabelBytes: c.snapshotMaxLabelBytes,
+	}
+}
+
+func (c *LabeledCounterCollector) addSnapshotTopologyLocked(labelPairs []string) {
+	labelCount := len(labelPairs) / 2
+	if labelCount > math.MaxInt-c.snapshotLabels {
+		c.snapshotLabels = math.MaxInt
+	} else {
+		c.snapshotLabels += labelCount
+	}
+	seriesBytes := int64(0)
+	for _, part := range labelPairs {
+		partBytes := int64(len(part))
+		if partBytes > math.MaxInt64-seriesBytes {
+			seriesBytes = math.MaxInt64
+			break
+		}
+		seriesBytes += partBytes
+	}
+	if seriesBytes > math.MaxInt64-c.snapshotLabelBytes {
+		c.snapshotLabelBytes = math.MaxInt64
+	} else {
+		c.snapshotLabelBytes += seriesBytes
+	}
+	if labelCount > c.snapshotMaxLabels {
+		c.snapshotMaxLabels = labelCount
+	}
+	if seriesBytes > c.snapshotMaxLabelBytes {
+		c.snapshotMaxLabelBytes = seriesBytes
+	}
+}
+
+func (c *LabeledCounterCollector) removeSnapshotTopologyLocked(labelPairs []string) {
+	if c.seriesCount == 0 {
+		c.snapshotLabels = 0
+		c.snapshotLabelBytes = 0
+		c.snapshotMaxLabels = 0
+		c.snapshotMaxLabelBytes = 0
+		return
+	}
+
+	labelCount := len(labelPairs) / 2
+	c.snapshotLabels = max(c.snapshotLabels-labelCount, 0)
+	seriesBytes := int64(0)
+	for _, part := range labelPairs {
+		partBytes := int64(len(part))
+		if partBytes > math.MaxInt64-seriesBytes {
+			seriesBytes = math.MaxInt64
+			break
+		}
+		seriesBytes += partBytes
+	}
+	c.snapshotLabelBytes = max(c.snapshotLabelBytes-seriesBytes, 0)
+	c.snapshotMaxLabels = min(c.snapshotMaxLabels, c.snapshotLabels)
+	c.snapshotMaxLabelBytes = min(c.snapshotMaxLabelBytes, c.snapshotLabelBytes)
+}
+
+func (c *LabeledCounterCollector) rebuildSnapshotCapacityHintLocked() {
+	c.snapshotLabels = 0
+	c.snapshotLabelBytes = 0
+	c.snapshotMaxLabels = 0
+	c.snapshotMaxLabelBytes = 0
+	for _, entries := range c.values {
+		for _, bucket := range entries {
+			for _, valueEntry := range bucket {
+				c.addSnapshotTopologyLocked(valueEntry.labelPairs)
+			}
+		}
+	}
 }
 
 func (c *LabeledCounterCollector) valueCountLocked() int {
@@ -611,7 +1146,9 @@ func hashLabels(labels []string) uint64 {
 func removeValueEntry(bucket []*labeledCounterValue, valueEntry *labeledCounterValue) ([]*labeledCounterValue, bool) {
 	for i, candidate := range bucket {
 		if candidate == valueEntry {
-			return append(bucket[:i], bucket[i+1:]...), true
+			copy(bucket[i:], bucket[i+1:])
+			bucket[len(bucket)-1] = nil
+			return bucket[:len(bucket)-1], true
 		}
 	}
 	return bucket, false
@@ -661,38 +1198,4 @@ func (v *labeledCounterValue) getValue() float64 {
 
 func (v *labeledCounterValue) snapshot() (float64, MetricType, map[string]string) {
 	return v.getValue(), MetricType(v.metricType.Load()), labelsToMap(v.labelPairs)
-}
-
-// getSumSafely safely gets histogram sum
-func getSumSafely(h *histogram) float64 {
-	h.mutex.RLock()
-	defer h.mutex.RUnlock()
-	return h.sum
-}
-
-// getBucketsAndCountsSafely safely gets histogram buckets and counts
-func getBucketsAndCountsSafely(h *histogram) ([]float64, []int64) {
-	counts := make([]int64, len(h.counts))
-	for i := range h.counts {
-		counts[i] = h.counts[i].Load()
-	}
-	return h.buckets, counts
-}
-
-// formatBucketLabel formats bucket label
-func formatBucketLabel(value float64) string {
-	return strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.6g", value), "0"), ".")
-}
-
-var defaultHistogramBuckets = []float64{
-	0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 7.5,
-	10, 15, 22.5, 33.75, 50.625, 75.9375, 113.90625, 170.859375,
-	256.2890625, 384.43359375, 576.650390625, 864.9755859375, 1297.46337890625,
-	1946.195068359375, 2919.2926025390625, 4378.93890380859375, 6568.408355712891,
-	9852.612533569336, 14778.918800354004, 22168.378200531006, 33252.5673007965,
-	49878.85095119475, 74818.27642679212, 112227.41464018819, 168341.12196028227,
-	252511.6829404234, 378767.5244106351, 568151.2866159527, 852226.9299239291,
-	1278340.3948858936, 1917510.5923288405, 2876265.888493261, 4314398.832739891,
-	6471598.249109836, 9707397.373664754, 14561096.060497131, 21841644.090745698,
-	32762466.136118546, 49143699.20417782, 73715548.80626673,
 }
