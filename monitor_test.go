@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/http"
@@ -13,6 +14,9 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestLabeledCounterExistingSeriesUpdateDoesNotAllocate(t *testing.T) {
@@ -196,6 +200,158 @@ func TestInitCanRetryAfterFailureAndReinitializeAfterShutdown(t *testing.T) {
 	if err := HealthCheck(); err != nil {
 		t.Fatalf("HealthCheck after reinitialize returned error: %v", err)
 	}
+}
+
+func TestRegisterSystemMetricsCollectorIsIdempotentPerGlobalManager(t *testing.T) {
+	Shutdown()
+	t.Cleanup(Shutdown)
+
+	config := Config{
+		Namespace:   "unit",
+		Subsystem:   "system_metrics",
+		ServiceName: "service",
+		InstanceIP:  "127.0.0.1",
+	}
+	if err := Init(config); err != nil {
+		t.Fatalf("Init returned error: %v", err)
+	}
+	if err := RegisterSystemMetricsCollector(nil); err != nil {
+		t.Fatalf("first registration returned error: %v", err)
+	}
+	if err := RegisterSystemMetricsCollector(nil); err != nil {
+		t.Fatalf("second registration returned error: %v", err)
+	}
+	first := assertSingleSystemMetricsCollectorAndLegacySnapshot(t)
+
+	Shutdown()
+
+	if err := Init(config); err != nil {
+		t.Fatalf("Init after Shutdown returned error: %v", err)
+	}
+	if current := getGlobalManager(); current == first {
+		t.Fatal("Init after Shutdown reused the previous global manager")
+	}
+	if err := RegisterSystemMetricsCollector(nil); err != nil {
+		t.Fatalf("first registration on new manager returned error: %v", err)
+	}
+	if err := RegisterSystemMetricsCollector(nil); err != nil {
+		t.Fatalf("second registration on new manager returned error: %v", err)
+	}
+	assertSingleSystemMetricsCollectorAndLegacySnapshot(t)
+}
+
+func TestRegisterSystemMetricsCollectorConcurrentCallsRegisterOnce(t *testing.T) {
+	Shutdown()
+	t.Cleanup(Shutdown)
+
+	if err := Init(Config{
+		Namespace:   "unit",
+		Subsystem:   "system_metrics_concurrent",
+		ServiceName: "service",
+		InstanceIP:  "127.0.0.1",
+	}); err != nil {
+		t.Fatalf("Init returned error: %v", err)
+	}
+
+	const callers = 32
+	start := make(chan struct{})
+	errs := make(chan error, callers)
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			errs <- RegisterSystemMetricsCollector(nil)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		if err != nil {
+			t.Errorf("concurrent registration returned error: %v", err)
+		}
+	}
+	assertSingleSystemMetricsCollectorAndLegacySnapshot(t)
+}
+
+func TestRegisterSystemMetricsCollectorLoggerHookCanReenter(t *testing.T) {
+	Shutdown()
+	t.Cleanup(Shutdown)
+
+	core, _ := observer.New(zap.DebugLevel)
+	var once sync.Once
+	var reentryErr error
+	hookEntered := make(chan struct{}, 1)
+	armed := false
+	logger := zap.New(core, zap.Hooks(func(entry zapcore.Entry) error {
+		if !armed || entry.Message != "Registered metrics collector" {
+			return nil
+		}
+		once.Do(func() {
+			hookEntered <- struct{}{}
+			reentryErr = RegisterSystemMetricsCollector(nil)
+		})
+		return nil
+	}))
+	if err := Init(Config{
+		Namespace:   "unit",
+		Subsystem:   "system_metrics_reentrant_logger",
+		ServiceName: "service",
+		InstanceIP:  "127.0.0.1",
+		Logger:      logger,
+	}); err != nil {
+		t.Fatalf("Init returned error: %v", err)
+	}
+	armed = true
+
+	result := make(chan error, 1)
+	go func() {
+		result <- RegisterSystemMetricsCollector(nil)
+	}()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("outer registration returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RegisterSystemMetricsCollector deadlocked in logger hook reentry")
+	}
+	select {
+	case <-hookEntered:
+	default:
+		t.Fatal("registration logger hook was not invoked")
+	}
+	if reentryErr != nil {
+		t.Fatalf("reentrant registration returned error: %v", reentryErr)
+	}
+	assertSingleSystemMetricsCollectorAndLegacySnapshot(t)
+}
+
+func assertSingleSystemMetricsCollectorAndLegacySnapshot(t *testing.T) *managerImpl {
+	t.Helper()
+
+	manager, ok := getGlobalManager().(*managerImpl)
+	if !ok {
+		t.Fatalf("global manager type = %T, want *managerImpl", getGlobalManager())
+	}
+	manager.mutex.RLock()
+	count := 0
+	for _, collector := range manager.collectors {
+		if _, ok := collector.(*SystemMetricsCollector); ok {
+			count++
+		}
+	}
+	manager.mutex.RUnlock()
+	if count != 1 {
+		t.Fatalf("system metrics collector count = %d, want 1", count)
+	}
+	if _, err := manager.buildLegacyRemoteWriteSnapshot(context.Background()); err != nil {
+		t.Fatalf("buildLegacyRemoteWriteSnapshot returned error: %v", err)
+	}
+	return manager
 }
 
 func TestLabeledCounterCollectorConcurrentUse(t *testing.T) {

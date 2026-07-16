@@ -132,6 +132,9 @@ type managerImpl struct {
 	stopOnce          sync.Once
 	lastExporterErr   *exporterError // guarded by lifecycleMu
 
+	systemMetricsMu         sync.Mutex
+	systemMetricsRegistered bool
+
 	// DNS functionality
 	targetHost  string
 	resolvedIPs []string
@@ -297,20 +300,31 @@ func (m *managerImpl) RegisterCollectorChecked(collector Collector) error {
 }
 
 func (m *managerImpl) registerCollector(collector Collector) error {
+	registered, err := m.registerCollectorWithoutLogging(collector)
+	if err != nil {
+		return err
+	}
+	if registered {
+		m.logCollectorRegistration(collector)
+	}
+	return nil
+}
+
+func (m *managerImpl) registerCollectorWithoutLogging(collector Collector) (bool, error) {
 	m.registrationMu.Lock()
 	if m.stopped {
 		m.registrationMu.Unlock()
-		return ErrManagerStopped
+		return false, ErrManagerStopped
 	}
 	if registered, ok := collector.(managerRegisteredCollector); ok {
 		already, err := registered.registerManager(m.registrationToken, m.limiter)
 		if err != nil {
 			m.registrationMu.Unlock()
-			return err
+			return false, err
 		}
 		if already {
 			m.registrationMu.Unlock()
-			return nil
+			return false, nil
 		}
 	}
 
@@ -318,10 +332,32 @@ func (m *managerImpl) registerCollector(collector Collector) error {
 	m.collectors = append(m.collectors, collector)
 	m.mutex.Unlock()
 	m.registrationMu.Unlock()
+	return true, nil
+}
 
+func (m *managerImpl) logCollectorRegistration(collector Collector) {
 	if m.config.Logger != nil {
 		m.config.Logger.Debug("Registered metrics collector",
 			zap.String("collector", collector.Name()))
+	}
+}
+
+func (m *managerImpl) registerSystemMetricsCollector(logger *zap.Logger) error {
+	m.systemMetricsMu.Lock()
+	if m.systemMetricsRegistered {
+		m.systemMetricsMu.Unlock()
+		return nil
+	}
+	collector := NewSystemMetricsCollector(logger)
+	registered, err := m.registerCollectorWithoutLogging(collector)
+	if err != nil {
+		m.systemMetricsMu.Unlock()
+		return err
+	}
+	m.systemMetricsRegistered = true
+	m.systemMetricsMu.Unlock()
+	if registered {
+		m.logCollectorRegistration(collector)
 	}
 	return nil
 }

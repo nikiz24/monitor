@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"fmt"
 	"os"
 	"runtime"
 	"strconv"
@@ -93,8 +94,20 @@ func (s *SystemMetricsCollector) CollectTo(app SnapshotAppender) error {
 
 // RegisterSystemMetricsCollector registers the system metrics collector with the global monitor
 func RegisterSystemMetricsCollector(logger *zap.Logger) error {
+	manager := getGlobalManager()
+	if manager == nil {
+		return fmt.Errorf("global monitor is not initialized")
+	}
+	if impl, ok := manager.(*managerImpl); ok {
+		return impl.registerSystemMetricsCollector(logger)
+	}
+
 	collector := NewSystemMetricsCollector(logger)
-	return RegisterCollector(collector)
+	if registrar, ok := manager.(CheckedCollectorRegistrar); ok {
+		return registrar.RegisterCollectorChecked(collector)
+	}
+	manager.RegisterCollector(collector)
+	return nil
 }
 
 // GCStats represents garbage collection statistics
