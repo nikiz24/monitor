@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -255,6 +256,7 @@ func TestRemoteWriteAndPullUseIdenticalSDKLabels(t *testing.T) {
 			"_target_":   "sdk-service",
 			"region":     "cn-north",
 			"route":      "/v1/chat",
+			"source":     "worker-a",
 		} {
 			if got := labels[name]; got != want {
 				t.Fatalf("Remote Write label %q = %q, want %q in %#v", name, got, want, labels)
@@ -275,8 +277,8 @@ func TestRemoteWriteBatchLimitCountsExpandedHistogramSeries(t *testing.T) {
 	manager := newRemoteWriteManager(t, recorder.URL(), 2, nil)
 	snapshot := buildRemoteWriteHistogramSnapshot(t)
 
-	if got := remoteSeriesCount(snapshot); got != 5 {
-		t.Fatalf("remoteSeriesCount = %d, want 5", got)
+	if got := remoteSeriesCountValidated(snapshot); got != 5 {
+		t.Fatalf("remoteSeriesCountValidated = %d, want 5", got)
 	}
 	if err := manager.writeSnapshot(context.Background(), snapshot); err != nil {
 		t.Fatalf("writeSnapshot returned error: %v", err)
@@ -292,6 +294,155 @@ func TestRemoteWriteBatchLimitCountsExpandedHistogramSeries(t *testing.T) {
 		"app_test_latency_count",
 	}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("expanded histogram names = %v, want %v", got, want)
+	}
+}
+
+func TestRangeRemoteSeriesExpandsSourceLabelsForScalarAndHistogram(t *testing.T) {
+	builder, err := newSnapshotBuilder(snapshotBuildConfig{
+		capturedAt:   time.Unix(1_700_000_000, 0),
+		namespace:    "app",
+		subsystem:    "test",
+		commonLabels: []SnapshotLabel{{Name: "middle", Value: "common"}},
+		maxBytes:     16 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceID, err := builder.internSourceLabelSet([]SnapshotLabel{
+		{Name: "_instance_", Value: "worker-1"},
+		{Name: "source", Value: "source-a"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appender := sourceSnapshotAppender{builder: builder, sourceLabelSetID: sourceID}
+	business := []SnapshotLabel{{Name: "route", Value: "/v1"}}
+	if err := appender.AppendScalar("requests", Gauge, 3, business); err != nil {
+		t.Fatal(err)
+	}
+	if err := appender.AppendHistogram("latency", testClassicHistogram(2, false), business); err != nil {
+		t.Fatal(err)
+	}
+	built, err := builder.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var series []promwrite.TimeSeries
+	if err := rangeRemoteSeries(built, func(item promwrite.TimeSeries) error {
+		series = append(series, item)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := len(series), remoteSeriesCountValidated(built); got != want {
+		t.Fatalf("series count = %d, want %d", got, want)
+	}
+	for _, item := range series {
+		labels := make(map[string]string, len(item.Labels))
+		previous := ""
+		for index, label := range item.Labels {
+			if index > 0 && label.Name <= previous {
+				t.Fatalf("Remote Write labels are not strictly sorted: %#v", item.Labels)
+			}
+			previous = label.Name
+			labels[label.Name] = label.Value
+		}
+		for name, want := range map[string]string{
+			"_instance_": "worker-1",
+			"middle":     "common",
+			"route":      "/v1",
+			"source":     "source-a",
+		} {
+			if got := labels[name]; got != want {
+				t.Fatalf("series %q label %q = %q, want %q in %#v", labels["__name__"], name, got, want, labels)
+			}
+		}
+		if strings.HasSuffix(labels["__name__"], "_bucket") {
+			if _, ok := labels["le"]; !ok {
+				t.Fatalf("bucket series has no le label: %#v", labels)
+			}
+		} else if _, ok := labels["le"]; ok {
+			t.Fatalf("non-bucket series has le label: %#v", labels)
+		}
+	}
+}
+
+func TestRangeRemoteSeriesRejectsMalformedSourceLabelsBeforeYield(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*snapshot)
+	}{
+		{
+			name: "sample ID",
+			mutate: func(value *snapshot) {
+				value.Samples[0].SourceLabelSetID = 2
+			},
+		},
+		{
+			name: "set range",
+			mutate: func(value *snapshot) {
+				value.SourceLabelSets[0].LabelStart = math.MaxUint32
+			},
+		},
+		{
+			name: "business conflict",
+			mutate: func(value *snapshot) {
+				value.SourceLabels[0].Name = "route"
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			value := &snapshot{
+				Families:        []snapshotFamily{{Name: "metric", MetricType: Gauge, SampleCount: 1}},
+				Samples:         []snapshotSample{{Value: 1, LabelCount: 1, SourceLabelSetID: 1}},
+				Labels:          []snapshotLabel{{Name: "route", Value: "/v1"}},
+				SourceLabelSets: []snapshotLabelSet{{LabelCount: 1}},
+				SourceLabels:    []snapshotLabel{{Name: "source", Value: "worker-1"}},
+			}
+			test.mutate(value)
+			yielded := 0
+			err := rangeRemoteSeries(value, func(promwrite.TimeSeries) error {
+				yielded++
+				return nil
+			})
+			if err == nil || !strings.Contains(err.Error(), "source") {
+				t.Fatalf("range error = %v, want source validation error", err)
+			}
+			if yielded != 0 {
+				t.Fatalf("yielded %d series before malformed source error, want 0", yielded)
+			}
+		})
+	}
+}
+
+func TestRemoteLabelsAllocatesExactlyOnceWithSourceLabels(t *testing.T) {
+	value := &snapshot{
+		CommonLabels:    []snapshotLabel{{Name: "middle", Value: "common"}},
+		SourceLabelSets: []snapshotLabelSet{{LabelCount: 1}},
+		SourceLabels:    []snapshotLabel{{Name: "source", Value: "worker-1"}},
+		Labels:          []snapshotLabel{{Name: "route", Value: "/v1"}},
+	}
+	sample := snapshotSample{LabelCount: 1, SourceLabelSetID: 1}
+	extra := SnapshotLabel{Name: "le", Value: "1"}
+	for _, test := range []struct {
+		name  string
+		extra *SnapshotLabel
+	}{
+		{name: "scalar"},
+		{name: "histogram bucket", extra: &extra},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var labels []promwrite.Label
+			allocs := testing.AllocsPerRun(1_000, func() {
+				labels = remoteLabelsValidated(value, sample, "app_test_metric", test.extra)
+			})
+			if allocs != 1 {
+				t.Fatalf("remoteLabels allocations = %.0f, want exactly 1", allocs)
+			}
+			runtime.KeepAlive(labels)
+		})
 	}
 }
 
@@ -382,6 +533,7 @@ func TestRemoteWriteUsesUncachedSnapshotWhenPullGenerationsAreBusy(t *testing.T)
 
 	built, refs := newWeakTrackedSnapshot()
 	built.CapturedAt = time.Unix(1_700_000_000, 123_000_000)
+	built.Families = built.Families[:1]
 	built.Families[0] = snapshotFamily{Name: "app_test_value", MetricType: Gauge, SampleCount: 1}
 	built.Samples = []snapshotSample{{Value: 7}}
 	setSnapshotCacheBuild(cache, func(context.Context) (*snapshot, error) {
@@ -679,6 +831,36 @@ func TestRemoteWriteSnapshotUsesOneCapturedAt(t *testing.T) {
 	}
 }
 
+func TestRemoteWriteWrappersValidateCanonicalExactlyOnce(t *testing.T) {
+	validateOnce := func(calls *int) func(*snapshot) error {
+		return func(*snapshot) error {
+			*calls++
+			return nil
+		}
+	}
+
+	t.Run("write snapshot", func(t *testing.T) {
+		calls := 0
+		manager := &managerImpl{}
+		if err := manager.writeSnapshotWithValidator(context.Background(), &snapshot{}, validateOnce(&calls)); err != nil {
+			t.Fatal(err)
+		}
+		if calls != 1 {
+			t.Fatalf("canonical validator calls = %d, want 1", calls)
+		}
+	})
+
+	t.Run("range series", func(t *testing.T) {
+		calls := 0
+		if err := rangeRemoteSeriesWithValidator(&snapshot{}, func(promwrite.TimeSeries) error { return nil }, validateOnce(&calls)); err != nil {
+			t.Fatal(err)
+		}
+		if calls != 1 {
+			t.Fatalf("canonical validator calls = %d, want 1", calls)
+		}
+	})
+}
+
 func TestRemoteWriteCacheSingleflightSharesPushAndPullBuild(t *testing.T) {
 	recorder := newRemoteWriteRecorder(t, nil)
 	defer recorder.Close()
@@ -803,7 +985,6 @@ func TestRemoteWriteStopsInFlightRequestOnManagerCancellation(t *testing.T) {
 
 func TestRangeRemoteSeriesStopsWithoutMaterializingRemainingSeries(t *testing.T) {
 	snapshot := buildScalarSnapshot(t, 100_000)
-	snapshot.Samples[len(snapshot.Samples)-1].Histogram = &dto.Histogram{}
 	wantErr := errors.New("batch full")
 	yielded := 0
 	err := rangeRemoteSeries(snapshot, func(promwrite.TimeSeries) error {
@@ -819,6 +1000,85 @@ func TestRangeRemoteSeriesStopsWithoutMaterializingRemainingSeries(t *testing.T)
 	if yielded != 10_000 {
 		t.Fatalf("yielded series = %d, want early stop at one default batch", yielded)
 	}
+}
+
+func TestRangeRemoteSeriesRejectsLaterMalformedCanonicalSnapshotBeforeYield(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*snapshot)
+	}{
+		{name: "family coverage gap", mutate: func(value *snapshot) { value.Families[0].SampleCount = 1 }},
+		{name: "family order", mutate: func(value *snapshot) {
+			value.Families[0].Name, value.Families[1].Name = value.Families[1].Name, value.Families[0].Name
+		}},
+		{name: "invalid family name", mutate: func(value *snapshot) { value.Families[0].Name = "bad-name" }},
+		{name: "later unsupported type", mutate: func(value *snapshot) { value.Families[1].MetricType = MetricType(99) }},
+		{name: "zero sample family", mutate: func(value *snapshot) { value.Families[0].SampleCount = 0 }},
+		{name: "duplicate sample", mutate: func(value *snapshot) {
+			value.Samples[1].LabelStart = value.Samples[0].LabelStart
+			value.Samples[1].LabelCount = value.Samples[0].LabelCount
+		}},
+		{name: "sample order", mutate: func(value *snapshot) {
+			value.Labels[int(value.Samples[1].LabelStart)].Value = "0"
+		}},
+		{name: "invalid common label", mutate: func(value *snapshot) {
+			value.CommonLabels = []snapshotLabel{{Name: "bad-name", Value: "value"}}
+		}},
+		{name: "invalid business label", mutate: func(value *snapshot) {
+			value.Labels[int(value.Samples[1].LabelStart)].Name = "bad-name"
+		}},
+		{name: "later scalar histogram data", mutate: func(value *snapshot) {
+			value.Samples[1].Histogram = testClassicHistogram(1, false)
+		}},
+		{name: "later nil histogram", mutate: func(value *snapshot) {
+			value.Families[1].MetricType = Histogram
+			value.Samples[2].Histogram = nil
+		}},
+		{name: "later malformed histogram", mutate: func(value *snapshot) {
+			value.Families[1].MetricType = Histogram
+			value.Samples[2].Histogram = testClassicHistogram(1, false)
+			value.Samples[2].Histogram.Bucket[0] = nil
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			value := buildRemoteWritePreflightSnapshot(t)
+			test.mutate(value)
+			yielded := 0
+			err := rangeRemoteSeries(value, func(promwrite.TimeSeries) error {
+				yielded++
+				return nil
+			})
+			if err == nil {
+				t.Fatal("malformed canonical snapshot was accepted")
+			}
+			if yielded != 0 {
+				t.Fatalf("yielded %d series before canonical validation error, want 0", yielded)
+			}
+		})
+	}
+}
+
+func buildRemoteWritePreflightSnapshot(t *testing.T) *snapshot {
+	t.Helper()
+	builder, err := newSnapshotBuilder(snapshotBuildConfig{namespace: "app", subsystem: "test", maxBytes: 8 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := builder.AppendScalar("alpha", Gauge, 1, []SnapshotLabel{{Name: "series", Value: "1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := builder.AppendScalar("alpha", Gauge, 2, []SnapshotLabel{{Name: "series", Value: "2"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := builder.AppendScalar("zeta", Gauge, 3, []SnapshotLabel{{Name: "series", Value: "3"}}); err != nil {
+		t.Fatal(err)
+	}
+	value, err := builder.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return value
 }
 
 type sequenceSnapshotCollector struct {
@@ -895,28 +1155,28 @@ func newRemoteWriteManagerWithConfig(t *testing.T, config Config, collector Coll
 
 func buildRemoteWriteParitySnapshot(t *testing.T) *snapshot {
 	t.Helper()
-	commonLabels, err := exportedCommonLabels(Config{
-		ServiceName: "sdk-service",
-		InstanceIP:  "10.0.0.8",
-		CustomLabels: map[string]string{
-			"region": "cn-north",
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	builder, err := newSnapshotBuilder(snapshotBuildConfig{
 		capturedAt:   time.Unix(1_700_000_000, 123_000_000),
 		namespace:    "app",
 		subsystem:    "test",
-		commonLabels: commonLabels,
+		commonLabels: []SnapshotLabel{{Name: "region", Value: "cn-north"}},
 		maxBytes:     8 << 20,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	sourceID, err := builder.internSourceLabelSet([]SnapshotLabel{
+		{Name: "_instance_", Value: "10.0.0.8"},
+		{Name: "instance", Value: "10.0.0.8"},
+		{Name: "_target_", Value: "sdk-service"},
+		{Name: "source", Value: "worker-a"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appender := sourceSnapshotAppender{builder: builder, sourceLabelSetID: sourceID}
 	businessLabels := []SnapshotLabel{{Name: "route", Value: "/v1/chat"}}
-	if err := builder.AppendScalar("requests_total", Counter, 7, businessLabels); err != nil {
+	if err := appender.AppendScalar("requests_total", Counter, 7, businessLabels); err != nil {
 		t.Fatal(err)
 	}
 	histogram := prometheus.NewHistogram(prometheus.HistogramOpts{
@@ -931,12 +1191,17 @@ func buildRemoteWriteParitySnapshot(t *testing.T) *snapshot {
 		t.Fatal(err)
 	}
 	metric.Histogram.CreatedTimestamp = nil
-	if err := builder.AppendHistogram("latency", metric.Histogram, businessLabels); err != nil {
+	if err := appender.AppendHistogram("latency", metric.Histogram, businessLabels); err != nil {
 		t.Fatal(err)
 	}
 	result, err := builder.Finish()
 	if err != nil {
 		t.Fatal(err)
+	}
+	for index, sample := range result.Samples {
+		if sample.SourceLabelSetID != sourceID {
+			t.Fatalf("sample %d source label set ID = %d, want %d", index, sample.SourceLabelSetID, sourceID)
+		}
 	}
 	return result
 }

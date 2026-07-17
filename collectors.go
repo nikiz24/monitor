@@ -367,7 +367,10 @@ func (c *CounterCollector) CollectTo(app SnapshotAppender) error {
 		c.mutex.RLock()
 		defer c.mutex.RUnlock()
 		if reserveCapacity {
-			if err := capacityAppender.reserveSnapshotCapacity(snapshotCapacityHint{sampleCount: len(c.counters)}); err != nil {
+			if err := capacityAppender.reserveSnapshotCapacity(snapshotCapacityHint{
+				sampleCount: len(c.counters),
+				familyCount: len(c.counters),
+			}); err != nil {
 				return err
 			}
 		}
@@ -1034,6 +1037,7 @@ func (c *LabeledCounterCollector) setValueEntryLocked(metricName string, labelHa
 func (c *LabeledCounterCollector) snapshotCapacityHintLocked() snapshotCapacityHint {
 	return snapshotCapacityHint{
 		sampleCount:         c.seriesCount,
+		familyCount:         len(c.values),
 		labelCount:          c.snapshotLabels,
 		labelDataBytes:      c.snapshotLabelBytes,
 		maxSampleLabels:     c.snapshotMaxLabels,

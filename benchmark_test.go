@@ -14,6 +14,174 @@ import (
 )
 
 var benchmarkLabeledSnapshotSink *snapshot
+var benchmarkAggregationSnapshotSink *snapshot
+
+func BenchmarkAggregation100000Series(b *testing.B) {
+	for _, sourceCount := range []int{100, 500} {
+		b.Run(strconv.Itoa(sourceCount)+"_sources", func(b *testing.B) {
+			benchmarkAggregationRunner(b, 100_000, sourceCount, 128<<20)
+		})
+	}
+}
+
+func BenchmarkAggregation1000000Series500Sources(b *testing.B) {
+	benchmarkAggregationRunner(b, 1_000_000, 500, 1<<30)
+}
+
+func benchmarkAggregationRunner(b *testing.B, seriesCount, sourceCount int, maxSnapshotBytes int64) {
+	b.Helper()
+	runner, local, fixtureBytes := newAggregationBenchmarkFixture(b, seriesCount, sourceCount, maxSnapshotBytes)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	var result *aggregationBuildResult
+	for range b.N {
+		var err error
+		result, err = runner.run(context.Background(), local)
+		if err != nil {
+			b.Fatal(err)
+		}
+		benchmarkAggregationSnapshotSink = result.Snapshot
+	}
+	b.StopTimer()
+
+	if result == nil || result.Snapshot == nil {
+		b.Fatal("aggregation runner returned no snapshot")
+	}
+	if got := len(result.Snapshot.Samples); got != seriesCount {
+		b.Fatalf("samples = %d, want %d", got, seriesCount)
+	}
+	if got := len(result.Snapshot.SourceLabelSets); got != sourceCount {
+		b.Fatalf("source label sets = %d, want %d", got, sourceCount)
+	}
+	if got, want := len(result.Snapshot.SourceLabels), sourceCount*5; got != want {
+		b.Fatalf("source labels = %d, want %d", got, want)
+	}
+	for sourceIndex, labelSet := range result.Snapshot.SourceLabelSets {
+		if labelSet.LabelCount != 5 {
+			b.Fatalf("source label set %d has %d labels, want 5", sourceIndex, labelSet.LabelCount)
+		}
+	}
+	if result.Partial || result.SucceededSources != int64(sourceCount) || result.FailedSources != 0 {
+		b.Fatalf("source result = %+v, want %d successes", result, sourceCount)
+	}
+	b.ReportMetric(float64(sourceCount), "sources")
+	b.ReportMetric(float64(seriesCount), "series")
+	b.ReportMetric(float64(result.Snapshot.EstimatedBytes), "canonical_B")
+	b.ReportMetric(float64(fixtureBytes), "fixture_B")
+	b.ReportMetric(float64(seriesCount)*float64(b.N)/b.Elapsed().Seconds(), "series/s")
+}
+
+type aggregationBenchmarkProvider struct {
+	results []SourceSnapshotResult
+}
+
+func (*aggregationBenchmarkProvider) Name() string { return "ordered-sources" }
+
+func (p *aggregationBenchmarkProvider) GatherSnapshots(ctx context.Context, emit SnapshotEmitFunc) error {
+	for _, result := range p.results {
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
+		if err := emit(result); err != nil {
+			return err
+		}
+	}
+	return context.Cause(ctx)
+}
+
+func newAggregationBenchmarkFixture(b *testing.B, seriesCount, sourceCount int, maxSnapshotBytes int64) (*aggregationRunner, SourceSnapshotResult, int64) {
+	b.Helper()
+	if sourceCount < 2 || seriesCount <= 0 || seriesCount%sourceCount != 0 {
+		b.Fatalf("series/source topology = %d/%d, want at least two sources and exact division", seriesCount, sourceCount)
+	}
+	seriesPerSource := seriesCount / sourceCount
+	if seriesPerSource%2 != 0 {
+		b.Fatalf("series per source = %d, want an even Gauge/Counter split", seriesPerSource)
+	}
+
+	seriesLabels := make([]string, seriesPerSource/2)
+	for index := range seriesLabels {
+		seriesLabels[index] = strconv.Itoa(index)
+	}
+	results := make([]SourceSnapshotResult, sourceCount)
+	var fixtureBytes int64
+	for sourceIndex := range results {
+		value := aggregationBenchmarkRegistrySnapshot(b, seriesPerSource, seriesLabels)
+		fixtureBytes += value.snapshot.EstimatedBytes
+		results[sourceIndex] = SourceSnapshotResult{
+			Source:   aggregationBenchmarkSource(sourceIndex),
+			Snapshot: value,
+		}
+	}
+
+	provider := &aggregationBenchmarkProvider{results: results[1:]}
+	config := DefaultAggregationConfig()
+	config.Providers = []SnapshotProvider{provider}
+	config.GatherTimeout = 10 * time.Minute
+	config.Limits.MaxSources = int64(sourceCount)
+	config.Limits.MaxSeries = int64(seriesCount)
+	config.Limits.MaxExpandedSeries = int64(seriesCount)
+	config.Limits.MaxSnapshotBytes = maxSnapshotBytes
+	runner, err := newAggregationRunner(config)
+	if err != nil {
+		b.Fatal(err)
+	}
+	return runner, results[0], fixtureBytes
+}
+
+func aggregationBenchmarkRegistrySnapshot(b *testing.B, seriesPerSource int, seriesLabels []string) *RegistrySnapshot {
+	b.Helper()
+	capturedAt := time.Unix(1, 0)
+	builder, err := newSnapshotBuilder(snapshotBuildConfig{
+		capturedAt:       capturedAt,
+		namespace:        "benchmark",
+		subsystem:        "aggregation",
+		maxSeries:        seriesPerSource,
+		unqualifiedNames: true,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	var appender SnapshotAppender = builder
+	labels := []SnapshotLabel{{Name: "series"}}
+	for index, value := range seriesLabels {
+		labels[0].Value = value
+		if err := appender.AppendScalar("active", Gauge, float64(index), labels); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for index, value := range seriesLabels {
+		labels[0].Value = value
+		if err := appender.AppendScalar("requests_total", Counter, float64(index), labels); err != nil {
+			b.Fatal(err)
+		}
+	}
+	canonical, err := builder.Finish()
+	if err != nil {
+		b.Fatal(err)
+	}
+	return &RegistrySnapshot{
+		SchemaVersion: RegistrySnapshotSchemaVersionV1,
+		CapturedAt:    capturedAt,
+		Namespace:     "benchmark",
+		Subsystem:     "aggregation",
+		snapshot:      canonical,
+	}
+}
+
+func aggregationBenchmarkSource(index int) SourceDescriptor {
+	return SourceDescriptor{
+		SourceID:    "source-" + strconv.Itoa(index),
+		ServiceName: "aggregation-benchmark",
+		InstanceIP: "192.0." + strconv.Itoa(index/250) + "." +
+			strconv.Itoa(index%250+1),
+		CustomLabels: map[string]string{
+			"environment": "benchmark",
+			"region":      "test",
+		},
+	}
+}
 
 func BenchmarkSnapshotBuild100KCanonical(b *testing.B) {
 	manager, _ := newTask12ExporterManager100000Series(b, 128<<20)

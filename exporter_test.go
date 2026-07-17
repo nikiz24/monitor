@@ -907,7 +907,7 @@ func TestExporterErrorHandlerCanStopManagerWithoutShutdownTimeout(t *testing.T) 
 	}
 }
 
-func TestExporterCanceledWaitersStillReportPublicationFailureOnce(t *testing.T) {
+func TestExporterAllCanceledWaitersSuppressAbandonedPublicationFailure(t *testing.T) {
 	collector := newThirdBuildBlockingCollector()
 	var callbackCalls atomic.Int64
 	cfg := exporterManagerConfig(&PrometheusExporterConfig{
@@ -977,9 +977,12 @@ func TestExporterCanceledWaitersStillReportPublicationFailureOnce(t *testing.T) 
 	}
 	waitForInFlight(t, impl.exporter, 0)
 	close(collector.thirdRelease)
-	waitForAtomicAtLeast(t, &callbackCalls, 1)
-	if got := callbackCalls.Load(); got != 1 {
-		t.Fatalf("ErrorHandler calls = %d, want one after all waiters canceled", got)
+	impl.snapshotCache.builds.Wait()
+	if got := callbackCalls.Load(); got != 0 {
+		t.Fatalf("ErrorHandler calls = %d, want abandoned cancellation suppressed", got)
+	}
+	if current := impl.snapshotCache.current.Load(); current != competing {
+		t.Fatalf("abandoned build replaced competing generation: current %p, want %p", current, competing)
 	}
 }
 
@@ -1197,7 +1200,6 @@ func TestExporterClientCancellationDoesNotCancelSharedBuild(t *testing.T) {
 		firstResult <- requestErr
 	}()
 	<-collector.started
-	cancelFirst()
 
 	secondResult := make(chan exporterHTTPResult, 1)
 	go func() {
@@ -1210,7 +1212,8 @@ func TestExporterClientCancellationDoesNotCancelSharedBuild(t *testing.T) {
 		}
 		secondResult <- result
 	}()
-	time.Sleep(20 * time.Millisecond)
+	waitForSnapshotBuildWaiters(t, impl.snapshotCache, 2)
+	cancelFirst()
 	close(collector.release)
 
 	if err := <-firstResult; err == nil {

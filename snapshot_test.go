@@ -435,6 +435,275 @@ func TestSnapshotBuilderUsesExactComparisonForHashCollisions(t *testing.T) {
 	}
 }
 
+func TestSnapshotSampleLayoutIncludesSourceLabelSetID(t *testing.T) {
+	if strconv.IntSize != 64 {
+		t.Skip("snapshot sample layout assertion is for 64-bit targets")
+	}
+	if got := unsafe.Sizeof(snapshotSample{}); got != 40 {
+		t.Fatalf("snapshotSample size = %d, want 40", got)
+	}
+	sample := snapshotSample{SourceLabelSetID: sourceLabelSetID(7)}
+	if sample.SourceLabelSetID != 7 {
+		t.Fatalf("source label set ID = %d, want 7", sample.SourceLabelSetID)
+	}
+}
+
+func TestSnapshotBaseEstimateCoversFixedSnapshotValue(t *testing.T) {
+	fixedBytes := int64(unsafe.Sizeof(snapshot{}))
+	if snapshotBaseEstimate < fixedBytes {
+		t.Fatalf("snapshotBaseEstimate = %d, want at least fixed snapshot size %d", snapshotBaseEstimate, fixedBytes)
+	}
+}
+
+func TestSnapshotBuilderInternsSourceLabelSets(t *testing.T) {
+	b := newTestSnapshotBuilder(t)
+
+	emptyID, err := b.internSourceLabelSet(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if emptyID != 0 || len(b.sourceLabelSets) != 0 || len(b.sourceLabels) != 0 {
+		t.Fatalf("empty set = id %d, %d sets, %d labels; want 0/0/0", emptyID, len(b.sourceLabelSets), len(b.sourceLabels))
+	}
+
+	input := []SnapshotLabel{{Name: "source_zone", Value: "west"}, {Name: "_instance_", Value: "worker-1"}}
+	firstID, err := b.internSourceLabelSet(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input[0].Value = "mutated"
+	secondID, err := b.internSourceLabelSet([]SnapshotLabel{{Name: "_instance_", Value: "worker-1"}, {Name: "source_zone", Value: "west"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstID != 1 || secondID != firstID {
+		t.Fatalf("interned IDs = %d and %d, want 1 and 1", firstID, secondID)
+	}
+	if len(b.sourceLabelSets) != 1 || len(b.sourceLabels) != 2 {
+		t.Fatalf("interned backing = %d sets and %d labels, want 1 and 2", len(b.sourceLabelSets), len(b.sourceLabels))
+	}
+	want := []snapshotLabel{{Name: "_instance_", Value: "worker-1"}, {Name: "source_zone", Value: "west"}}
+	if !reflect.DeepEqual(b.sourceLabels, want) {
+		t.Fatalf("source labels = %#v, want sorted copied %#v", b.sourceLabels, want)
+	}
+}
+
+func TestSnapshotBuilderValidatesSourceLabelSets(t *testing.T) {
+	for _, name := range []string{"_instance_", "instance", "_target_", "custom"} {
+		t.Run("allows_"+name, func(t *testing.T) {
+			b := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) { config.commonLabels = nil })
+			if _, err := b.internSourceLabelSet([]SnapshotLabel{{Name: name, Value: "value"}}); err != nil {
+				t.Fatalf("intern allowed source label %q: %v", name, err)
+			}
+		})
+	}
+
+	tests := []struct {
+		name   string
+		labels []SnapshotLabel
+		want   error
+	}{
+		{name: "metric name", labels: []SnapshotLabel{{Name: "__name__", Value: "value"}}, want: ErrLabelConflict},
+		{name: "histogram bucket", labels: []SnapshotLabel{{Name: "le", Value: "value"}}, want: ErrLabelConflict},
+		{name: "summary quantile", labels: []SnapshotLabel{{Name: "quantile", Value: "value"}}, want: ErrLabelConflict},
+		{name: "invalid name", labels: []SnapshotLabel{{Name: "bad-name", Value: "value"}}, want: ErrInvalidLabels},
+		{name: "invalid utf8", labels: []SnapshotLabel{{Name: "source", Value: string([]byte{0xff})}}, want: ErrInvalidLabels},
+		{name: "duplicate", labels: []SnapshotLabel{{Name: "source", Value: "a"}, {Name: "source", Value: "b"}}, want: ErrLabelConflict},
+		{name: "common conflict", labels: []SnapshotLabel{{Name: "zone", Value: "west"}}, want: ErrLabelConflict},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestSnapshotBuilder(t)
+			if _, err := b.internSourceLabelSet(tt.labels); !errors.Is(err, tt.want) {
+				t.Fatalf("intern error = %v, want %v", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestSourceSnapshotAppenderAppliesCombinedLabelLimitsAndConflicts(t *testing.T) {
+	var _ SnapshotAppender = sourceSnapshotAppender{}
+	var _ snapshotPairAppender = sourceSnapshotAppender{}
+	var _ snapshotCapacityAppender = sourceSnapshotAppender{}
+
+	b := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) {
+		config.commonLabels = []SnapshotLabel{{Name: "zone", Value: "west"}}
+		config.maxLabels = 3
+		config.maxLabelBytes = len("zone") + len("west") + len("source") + len("worker-1") + len("route") + len("a")
+	})
+	id, err := b.internSourceLabelSet([]SnapshotLabel{{Name: "source", Value: "worker-1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appender := sourceSnapshotAppender{builder: b, sourceLabelSetID: id}
+	if err := appender.AppendScalar("value", Gauge, 1, []SnapshotLabel{{Name: "source", Value: "business"}}); !errors.Is(err, ErrLabelConflict) {
+		t.Fatalf("source/business conflict error = %v, want ErrLabelConflict", err)
+	}
+	if err := appender.AppendScalar("value", Gauge, 1, []SnapshotLabel{{Name: "route", Value: "a"}}); err != nil {
+		t.Fatalf("combined labels at limits rejected: %v", err)
+	}
+	if err := appender.AppendScalar("value", Gauge, 2, []SnapshotLabel{{Name: "route", Value: "b"}, {Name: "status", Value: "ok"}}); !errors.Is(err, ErrSnapshotLimit) {
+		t.Fatalf("combined label count error = %v, want ErrSnapshotLimit", err)
+	}
+
+	tooSmall := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) {
+		config.commonLabels = []SnapshotLabel{{Name: "zone", Value: "west"}}
+		config.maxLabels = 1
+	})
+	if _, err := tooSmall.internSourceLabelSet([]SnapshotLabel{{Name: "source", Value: "worker-1"}}); !errors.Is(err, ErrSnapshotLimit) {
+		t.Fatalf("common plus source intern error = %v, want ErrSnapshotLimit", err)
+	}
+}
+
+func TestSnapshotBuilderSourceLabelInternerUsesExactCollisionComparison(t *testing.T) {
+	b := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) { config.commonLabels = nil })
+	b.hashSourceLabelSet = func([]snapshotLabel) uint64 { return 11 }
+
+	first, err := b.internSourceLabelSet([]SnapshotLabel{{Name: "source", Value: "first"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := b.internSourceLabelSet([]SnapshotLabel{{Name: "source", Value: "second"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := b.internSourceLabelSet([]SnapshotLabel{{Name: "source", Value: "first"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != 1 || second != 2 || again != first {
+		t.Fatalf("collision IDs = %d, %d, %d; want 1, 2, 1", first, second, again)
+	}
+}
+
+func TestSnapshotBuilderDetectsDuplicateAcrossSourceBusinessSegmentation(t *testing.T) {
+	b := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) { config.commonLabels = nil })
+	b.hashSeries = func(string, []snapshotLabel) uint64 { return 7 }
+	leftID, err := b.internSourceLabelSet([]SnapshotLabel{{Name: "alpha", Value: "1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rightID, err := b.internSourceLabelSet([]SnapshotLabel{{Name: "beta", Value: "2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	differentID, err := b.internSourceLabelSet([]SnapshotLabel{{Name: "gamma", Value: "3"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := (sourceSnapshotAppender{builder: b, sourceLabelSetID: leftID}).AppendScalar(
+		"value", Gauge, 1, []SnapshotLabel{{Name: "beta", Value: "2"}},
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := (sourceSnapshotAppender{builder: b, sourceLabelSetID: rightID}).AppendScalar(
+		"value", Gauge, 2, []SnapshotLabel{{Name: "alpha", Value: "1"}},
+	); !errors.Is(err, ErrDuplicateSeries) {
+		t.Fatalf("cross-segment duplicate error = %v, want ErrDuplicateSeries", err)
+	}
+	if err := (sourceSnapshotAppender{builder: b, sourceLabelSetID: differentID}).AppendScalar(
+		"value", Gauge, 3, []SnapshotLabel{{Name: "alpha", Value: "1"}},
+	); err != nil {
+		t.Fatalf("different complete labels rejected under forced collision: %v", err)
+	}
+}
+
+func TestSnapshotBuilderDefaultHashDetectsDuplicateAcrossSourceBusinessSegmentation(t *testing.T) {
+	b := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) { config.commonLabels = nil })
+	leftID, err := b.internSourceLabelSet([]SnapshotLabel{{Name: "alpha", Value: "1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rightID, err := b.internSourceLabelSet([]SnapshotLabel{{Name: "beta", Value: "2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := (sourceSnapshotAppender{builder: b, sourceLabelSetID: leftID}).AppendScalar(
+		"value", Gauge, 1, []SnapshotLabel{{Name: "beta", Value: "2"}},
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := (sourceSnapshotAppender{builder: b, sourceLabelSetID: rightID}).AppendScalar(
+		"value", Gauge, 2, []SnapshotLabel{{Name: "alpha", Value: "1"}},
+	); !errors.Is(err, ErrDuplicateSeries) {
+		t.Fatalf("default merged hash duplicate error = %v, want ErrDuplicateSeries", err)
+	}
+}
+
+func TestSnapshotBuilderDefaultHashMatchesPlainAndSourceSegmentationWithCommonLabels(t *testing.T) {
+	b := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) {
+		config.commonLabels = []SnapshotLabel{{Name: "zone", Value: "west"}}
+	})
+	if err := b.AppendScalar("value", Gauge, 1, []SnapshotLabel{{Name: "source", Value: "worker-1"}}); err != nil {
+		t.Fatal(err)
+	}
+	sourceID, err := b.internSourceLabelSet([]SnapshotLabel{{Name: "source", Value: "worker-1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := (sourceSnapshotAppender{builder: b, sourceLabelSetID: sourceID}).AppendScalar("value", Gauge, 2, nil); !errors.Is(err, ErrDuplicateSeries) {
+		t.Fatalf("plain/source segmented duplicate error = %v, want ErrDuplicateSeries", err)
+	}
+}
+
+func TestSnapshotBuilderSortsByMergedSourceAndBusinessLabels(t *testing.T) {
+	b := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) {
+		config.commonLabels = []SnapshotLabel{{Name: "middle", Value: "common"}}
+	})
+	firstSource, err := b.internSourceLabelSet([]SnapshotLabel{{Name: "zulu", Value: "1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondSource, err := b.internSourceLabelSet([]SnapshotLabel{{Name: "alpha", Value: "1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := (sourceSnapshotAppender{builder: b, sourceLabelSetID: firstSource}).AppendScalar(
+		"value", Gauge, 1, []SnapshotLabel{{Name: "alpha", Value: "2"}},
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := (sourceSnapshotAppender{builder: b, sourceLabelSetID: secondSource}).AppendScalar(
+		"value", Gauge, 2, []SnapshotLabel{{Name: "zulu", Value: "2"}},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	built, err := b.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := []float64{built.Samples[0].Value, built.Samples[1].Value}; !reflect.DeepEqual(got, []float64{2, 1}) {
+		t.Fatalf("sample order = %v, want merged-label order [2 1]", got)
+	}
+	if len(built.SourceLabelSets) != 2 || len(built.SourceLabels) != 2 {
+		t.Fatalf("published source backing = %d sets/%d labels, want 2/2", len(built.SourceLabelSets), len(built.SourceLabels))
+	}
+	for _, sample := range built.Samples {
+		if sample.SourceLabelSetID == 0 {
+			t.Fatalf("published sample lost source label set ID: %#v", sample)
+		}
+	}
+	for _, label := range built.SourceLabels {
+		if !stringAliasesSnapshotArena(label.Name, built.labelArena) || !stringAliasesSnapshotArena(label.Value, built.labelArena) {
+			t.Fatalf("source label %#v does not alias compact snapshot arena", label)
+		}
+	}
+}
+
+func stringAliasesSnapshotArena(value, arena string) bool {
+	if value == "" {
+		return true
+	}
+	if arena == "" {
+		return false
+	}
+	valueStart := uintptr(unsafe.Pointer(unsafe.StringData(value)))
+	arenaStart := uintptr(unsafe.Pointer(unsafe.StringData(arena)))
+	return valueStart >= arenaStart && valueStart+uintptr(len(value)) <= arenaStart+uintptr(len(arena))
+}
+
 func TestSnapshotBuilderPlansFirstCollisionBacking(t *testing.T) {
 	b := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) {
 		config.commonLabels = nil
@@ -588,8 +857,9 @@ func TestSnapshotBuilderInternsFamilyNameOnce(t *testing.T) {
 			t.Fatalf("append %d under one-name budget: %v", i, err)
 		}
 	}
-	if len(b.families) != 1 || len(b.familyIDs) != 1 {
-		t.Fatalf("family intern state = %d families, %d IDs; want 1 and 1", len(b.families), len(b.familyIDs))
+	if len(b.families) != 1 || len(b.familyIDs) != 1 || len(b.canonicalFamilyIDs) != 1 {
+		t.Fatalf("family intern state = %d families, %d structured IDs, %d canonical IDs; want 1/1/1",
+			len(b.families), len(b.familyIDs), len(b.canonicalFamilyIDs))
 	}
 	if got := retainedBuilderFamilyNameBackings(b); got != 1 {
 		t.Fatalf("builder retained %d distinct family-name backings for one family, want 1", got)
@@ -640,7 +910,33 @@ func retainedBuilderFamilyNameBackings(b *snapshotBuilder) int {
 			addStringField(reflect.ValueOf(ref), "name")
 		}
 	}
+	for name := range b.canonicalFamilyIDs {
+		addString(name)
+	}
 	return len(backings)
+}
+
+func TestSnapshotBuilderCanonicalAliasDoesNotCacheStructuredAlias(t *testing.T) {
+	b := newTestSnapshotBuilder(t, func(config *snapshotBuildConfig) {
+		config.namespace = "a"
+		config.subsystem = "b_c"
+		config.commonLabels = nil
+	})
+	if err := b.AppendScalar("d", Counter, 1, []SnapshotLabel{{Name: "kind", Value: "local"}}); err != nil {
+		t.Fatal(err)
+	}
+	aliasKey := snapshotFamilyIndexKey{namespace: "a_b", subsystem: "c", name: "d"}
+	if err := b.appendOwnedScalarWithSourceLabelSet("a_b_c_d", aliasKey, Counter, 2,
+		[]SnapshotLabel{{Name: "kind", Value: "provider"}}, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.families) != 1 || len(b.familyIDs) != 1 || len(b.canonicalFamilyIDs) != 1 {
+		t.Fatalf("alias indexes = %d families/%d structured/%d canonical, want 1/1/1",
+			len(b.families), len(b.familyIDs), len(b.canonicalFamilyIDs))
+	}
+	if _, cached := b.familyIDs[aliasKey]; cached {
+		t.Fatal("canonical alias was cached in the structured family index")
+	}
 }
 
 func TestSnapshotBuilderRejectsFamilyTypeConflictAndSummary(t *testing.T) {
@@ -951,7 +1247,7 @@ func TestSnapshotBuilderDuplicatePublicRollbackRestoresLabelBacking(t *testing.T
 }
 
 func TestSnapshotBuilderLogicalEstimateBoundaries(t *testing.T) {
-	const conservativeBase = int64(256)
+	conservativeBase := snapshotBaseEstimate
 	const constructionBudget = int64(1 << 20)
 	config := snapshotBuildConfig{
 		capturedAt: time.Unix(1_700_000_000, 123),
@@ -1250,7 +1546,7 @@ func TestSnapshotBuilderFinishTransfersSampleAndLabelBacking(t *testing.T) {
 	if unsafe.Pointer(unsafe.SliceData(result.Labels)) != labelBacking {
 		t.Fatal("Finish copied the complete label backing instead of transferring ownership")
 	}
-	if b.samples != nil || b.labels != nil || b.families != nil || b.familyIDs != nil || b.series != nil ||
+	if b.samples != nil || b.labels != nil || b.families != nil || b.familyIDs != nil || b.canonicalFamilyIDs != nil || b.series != nil ||
 		b.collisionSeries != nil || b.commonNames != nil || b.hashSeries != nil {
 		t.Fatal("finished builder retained snapshot or indexing state")
 	}
@@ -1274,6 +1570,14 @@ func TestSnapshotBuilderPrivateCapacityHintRejectsBeforeAllocation(t *testing.T)
 		{
 			name: "negative",
 			hint: snapshotCapacityHint{sampleCount: -1},
+		},
+		{
+			name: "negative family count",
+			hint: snapshotCapacityHint{sampleCount: 1, familyCount: -1},
+		},
+		{
+			name: "families exceed samples",
+			hint: snapshotCapacityHint{sampleCount: 1, familyCount: 2},
 		},
 		{
 			name: "sample arithmetic overflow",
@@ -1378,6 +1682,7 @@ func TestSnapshotCapacityPlansRejectRuntimeUnallocatableBackings(t *testing.T) {
 		{name: "family slice", plan: snapshotCapacityPlan{familyCapacity: unallocatableCapacity(int64(unsafe.Sizeof(builderFamily{})))}},
 		{name: "series map", plan: snapshotCapacityPlan{seriesCapacity: unallocatableCapacity(snapshotSeriesIndexCapacityEstimate)}},
 		{name: "family index map", plan: snapshotCapacityPlan{familyIndexCapacity: unallocatableCapacity(snapshotFamilyIndexCapacityEstimate)}},
+		{name: "canonical family index map", plan: snapshotCapacityPlan{canonicalFamilyIndexCapacity: unallocatableCapacity(snapshotCanonicalFamilyIndexCapacityEstimate)}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if _, err := b.newCapacityBackingBytes(tt.plan); !errors.Is(err, ErrSnapshotLimit) {
@@ -1452,6 +1757,7 @@ func TestSnapshotBuilderPrivateCapacityHintReservesWithoutBypassingValidation(t 
 	})
 	hint := snapshotCapacityHint{
 		sampleCount:         100,
+		familyCount:         100,
 		labelCount:          300,
 		labelDataBytes:      1_000,
 		maxSampleLabels:     3,
@@ -1460,8 +1766,11 @@ func TestSnapshotBuilderPrivateCapacityHintReservesWithoutBypassingValidation(t 
 	if err := b.reserveSnapshotCapacity(hint); err != nil {
 		t.Fatal(err)
 	}
-	if cap(b.samples) < hint.sampleCount || cap(b.labels) < hint.labelCount {
-		t.Fatalf("reserved capacities = samples %d labels %d, want at least %d and %d", cap(b.samples), cap(b.labels), hint.sampleCount, hint.labelCount)
+	if cap(b.samples) < hint.sampleCount || cap(b.families) < hint.familyCount ||
+		b.familyIndexCapacity < hint.familyCount || b.canonicalFamilyIndexCapacity < hint.familyCount ||
+		cap(b.labels) < hint.labelCount {
+		t.Fatalf("reserved capacities = samples %d families %d family indexes %d/%d labels %d, want at least %#v",
+			cap(b.samples), cap(b.families), b.familyIndexCapacity, b.canonicalFamilyIndexCapacity, cap(b.labels), hint)
 	}
 	if err := b.AppendScalar("bad-name", Gauge, 1, nil); !errors.Is(err, ErrInvalidMetricName) {
 		t.Fatalf("reserved invalid-name error = %v", err)

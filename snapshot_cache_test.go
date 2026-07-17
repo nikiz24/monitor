@@ -145,7 +145,9 @@ func TestSnapshotCacheCallerCancellationDoesNotCancelSharedBuild(t *testing.T) {
 		}
 	}
 
-	firstCtx, cancelFirst := context.WithCancel(context.WithValue(context.Background(), contextKey{}, "caller"))
+	callerCtx, cancelCaller := context.WithTimeout(context.WithValue(context.Background(), contextKey{}, "caller"), time.Hour)
+	defer cancelCaller()
+	firstCtx, cancelFirst := context.WithCancel(callerCtx)
 	firstResult := make(chan error, 1)
 	go func() {
 		_, err := cache.Get(firstCtx, cachePull)
@@ -168,6 +170,9 @@ func TestSnapshotCacheCallerCancellationDoesNotCancelSharedBuild(t *testing.T) {
 	if got := ownedCtx.Value(contextKey{}); got != nil {
 		t.Fatalf("shared build inherited caller context value %v", got)
 	}
+	if deadline, ok := ownedCtx.Deadline(); ok {
+		t.Fatalf("shared build inherited caller deadline %v", deadline)
+	}
 	select {
 	case <-ownedCtx.Done():
 		t.Fatal("caller cancellation canceled shared build context")
@@ -180,6 +185,267 @@ func TestSnapshotCacheCallerCancellationDoesNotCancelSharedBuild(t *testing.T) {
 	if got := builds.Load(); got != 1 {
 		t.Fatalf("build count = %d, want 1", got)
 	}
+}
+
+func TestSnapshotCacheSingleWaiterCancellationCancelsSharedBuild(t *testing.T) {
+	started := make(chan struct{})
+	buildCause := make(chan error, 1)
+	cache := newSnapshotCache(time.Second, func(ctx context.Context) (*snapshot, error) {
+		close(started)
+		<-ctx.Done()
+		buildCause <- context.Cause(ctx)
+		return nil, context.Cause(ctx)
+	})
+	defer cache.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() {
+		_, err := cache.Get(ctx, cachePull)
+		result <- err
+	}()
+	<-started
+	cancel()
+
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Get error = %v, want context.Canceled", err)
+	}
+	select {
+	case cause := <-buildCause:
+		if !errors.Is(cause, context.Canceled) {
+			t.Fatalf("shared build cause = %v, want context.Canceled", cause)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("last waiter cancellation did not cancel shared build")
+	}
+	if current := cache.current.Load(); current != nil {
+		t.Fatalf("canceled build published cache entry %p", current)
+	}
+}
+
+func TestSnapshotCacheWaiterCancellationReturnsCustomCause(t *testing.T) {
+	started := make(chan struct{})
+	cache := newSnapshotCache(time.Second, func(ctx context.Context) (*snapshot, error) {
+		close(started)
+		<-ctx.Done()
+		return nil, context.Cause(ctx)
+	})
+	defer cache.Close()
+
+	want := errors.New("caller stopped waiting")
+	ctx, cancel := context.WithCancelCause(context.Background())
+	result := make(chan error, 1)
+	go func() {
+		_, err := cache.Get(ctx, cachePull)
+		result <- err
+	}()
+	<-started
+	cancel(want)
+
+	if err := <-result; !errors.Is(err, want) {
+		t.Fatalf("Get error = %v, want custom cause %v", err, want)
+	}
+}
+
+func TestSnapshotCacheAllWaitersCancelSharedBuild(t *testing.T) {
+	started := make(chan struct{})
+	buildCause := make(chan error, 1)
+	cache := newSnapshotCache(time.Second, func(ctx context.Context) (*snapshot, error) {
+		close(started)
+		<-ctx.Done()
+		buildCause <- context.Cause(ctx)
+		return nil, context.Cause(ctx)
+	})
+	defer cache.Close()
+
+	firstCause := errors.New("first waiter canceled")
+	firstCtx, cancelFirst := context.WithCancelCause(context.Background())
+	secondCause := errors.New("second waiter canceled")
+	secondCtx, cancelSecond := context.WithCancelCause(context.Background())
+	firstResult := make(chan error, 1)
+	secondResult := make(chan error, 1)
+	go func() {
+		_, err := cache.Get(firstCtx, cachePull)
+		firstResult <- err
+	}()
+	<-started
+	go func() {
+		_, err := cache.Get(secondCtx, cachePush)
+		secondResult <- err
+	}()
+	waitForSnapshotBuildWaiters(t, cache, 2)
+
+	cancelFirst(firstCause)
+	if err := <-firstResult; !errors.Is(err, firstCause) {
+		t.Fatalf("first Get error = %v, want %v", err, firstCause)
+	}
+	select {
+	case cause := <-buildCause:
+		t.Fatalf("first waiter cancellation ended shared build with %v", cause)
+	default:
+	}
+
+	cancelSecond(secondCause)
+	if err := <-secondResult; !errors.Is(err, secondCause) {
+		t.Fatalf("second Get error = %v, want %v", err, secondCause)
+	}
+	select {
+	case cause := <-buildCause:
+		if !errors.Is(cause, secondCause) {
+			t.Fatalf("shared build cause = %v, want last waiter cause %v", cause, secondCause)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("all waiter cancellation did not end shared build")
+	}
+}
+
+func TestSnapshotCacheAbandonedBuildCannotPublishAndNewWaiterRetries(t *testing.T) {
+	var builds atomic.Int64
+	firstStarted := make(chan context.Context, 1)
+	firstRelease := make(chan struct{})
+	var releaseFirst sync.Once
+	secondStarted := make(chan struct{})
+	cache := newSnapshotCache(time.Second, func(ctx context.Context) (*snapshot, error) {
+		switch builds.Add(1) {
+		case 1:
+			firstStarted <- ctx
+			<-firstRelease
+			return &snapshot{textPayload: []byte("abandoned")}, nil
+		case 2:
+			close(secondStarted)
+			return &snapshot{textPayload: []byte("replacement")}, nil
+		default:
+			return nil, errors.New("unexpected extra build")
+		}
+	})
+	t.Cleanup(func() {
+		releaseFirst.Do(func() { close(firstRelease) })
+		cache.Close()
+	})
+
+	var misses atomic.Int64
+	secondRequested := make(chan struct{})
+	cache.onRequest = func(_ cacheConsumer, result cacheResult) {
+		if result == cacheMiss && misses.Add(1) == 2 {
+			close(secondRequested)
+		}
+	}
+	var buildResults, buildErrors atomic.Int64
+	cache.onBuildResult = func(*snapshot, error, time.Duration) { buildResults.Add(1) }
+	cache.onBuildError = func(error) { buildErrors.Add(1) }
+
+	firstCtx, cancelFirst := context.WithCancel(context.Background())
+	firstResult := make(chan error, 1)
+	go func() {
+		_, err := cache.Get(firstCtx, cachePull)
+		firstResult <- err
+	}()
+	sharedCtx := <-firstStarted
+	cancelFirst()
+	if err := <-firstResult; !errors.Is(err, context.Canceled) {
+		t.Fatalf("abandoning Get error = %v, want context.Canceled", err)
+	}
+	select {
+	case <-sharedCtx.Done():
+	default:
+		t.Fatal("abandoned build context was not canceled")
+	}
+
+	secondResult := make(chan struct {
+		entry *cachedSnapshot
+		err   error
+	}, 1)
+	go func() {
+		entry, err := cache.Get(context.Background(), cachePush)
+		secondResult <- struct {
+			entry *cachedSnapshot
+			err   error
+		}{entry: entry, err: err}
+	}()
+	<-secondRequested
+	runtime.Gosched()
+	if got := builds.Load(); got != 1 {
+		t.Fatalf("build count while abandoned build was running = %d, want 1", got)
+	}
+	select {
+	case <-secondStarted:
+		t.Fatal("new waiter started a concurrent build before abandoned build exited")
+	default:
+	}
+	select {
+	case result := <-secondResult:
+		t.Fatalf("new waiter returned before abandoned build exited: (%p, %v)", result.entry, result.err)
+	default:
+	}
+
+	releaseFirst.Do(func() { close(firstRelease) })
+	result := <-secondResult
+	if result.err != nil || result.entry == nil {
+		t.Fatalf("retry Get = (%p, %v), want successful replacement", result.entry, result.err)
+	}
+	if got := string(result.entry.textPayload); got != "replacement" {
+		t.Fatalf("published payload = %q, want replacement", got)
+	}
+	if current := cache.current.Load(); current != result.entry {
+		t.Fatalf("current entry = %p, want replacement %p", current, result.entry)
+	}
+	if got := builds.Load(); got != 2 {
+		t.Fatalf("build count = %d, want 2", got)
+	}
+	if got := misses.Load(); got != 2 {
+		t.Fatalf("request miss count = %d, want one per Get", got)
+	}
+	if got := buildResults.Load(); got != 2 {
+		t.Fatalf("build result callbacks = %d, want one per generation", got)
+	}
+	if got := buildErrors.Load(); got != 0 {
+		t.Fatalf("build error callbacks = %d, want abandoned cancellation suppressed", got)
+	}
+}
+
+func TestSnapshotCacheWaiterCanCancelWhileAbandonedBuildExits(t *testing.T) {
+	var builds atomic.Int64
+	firstStarted := make(chan struct{})
+	firstRelease := make(chan struct{})
+	var releaseFirst sync.Once
+	cache := newSnapshotCache(time.Second, func(context.Context) (*snapshot, error) {
+		builds.Add(1)
+		close(firstStarted)
+		<-firstRelease
+		return &snapshot{textPayload: []byte("abandoned")}, nil
+	})
+	t.Cleanup(func() {
+		releaseFirst.Do(func() { close(firstRelease) })
+		cache.Close()
+	})
+
+	firstCtx, cancelFirst := context.WithCancel(context.Background())
+	firstResult := make(chan error, 1)
+	go func() {
+		_, err := cache.Get(firstCtx, cachePull)
+		firstResult <- err
+	}()
+	<-firstStarted
+	cancelFirst()
+	if err := <-firstResult; !errors.Is(err, context.Canceled) {
+		t.Fatalf("abandoning Get error = %v, want context.Canceled", err)
+	}
+
+	want := errors.New("new waiter stopped")
+	secondCtx, cancelSecond := context.WithCancelCause(context.Background())
+	secondResult := make(chan error, 1)
+	go func() {
+		_, err := cache.Get(secondCtx, cachePush)
+		secondResult <- err
+	}()
+	cancelSecond(want)
+	if err := <-secondResult; !errors.Is(err, want) {
+		t.Fatalf("new waiter error = %v, want %v", err, want)
+	}
+	if got := builds.Load(); got != 1 {
+		t.Fatalf("build count before abandoned build exit = %d, want 1", got)
+	}
+	releaseFirst.Do(func() { close(firstRelease) })
 }
 
 func TestSnapshotCacheExpiryUsesGenerationIdentity(t *testing.T) {
@@ -579,6 +845,41 @@ func TestSnapshotCacheCloseRejectsBuildThatIgnoresCancellation(t *testing.T) {
 	}
 }
 
+func TestSnapshotCacheCloseCancelsSharedBuildAndWaitingGet(t *testing.T) {
+	started := make(chan struct{})
+	buildCause := make(chan error, 1)
+	cache := newSnapshotCache(time.Hour, func(ctx context.Context) (*snapshot, error) {
+		close(started)
+		<-ctx.Done()
+		buildCause <- context.Cause(ctx)
+		return nil, context.Cause(ctx)
+	})
+
+	getResult := make(chan error, 1)
+	go func() {
+		_, err := cache.Get(context.Background(), cachePull)
+		getResult <- err
+	}()
+	<-started
+	cache.Close()
+
+	if cause := <-buildCause; !errors.Is(cause, context.Canceled) {
+		t.Fatalf("shared build cause = %v, want context.Canceled", cause)
+	}
+	if err := <-getResult; !errors.Is(err, context.Canceled) {
+		t.Fatalf("waiting Get error = %v, want context.Canceled", err)
+	}
+	cache.buildCoordinator.mu.Lock()
+	call := cache.buildCoordinator.current
+	cache.buildCoordinator.mu.Unlock()
+	if call != nil {
+		t.Fatalf("Close retained completed build call %p", call)
+	}
+	if cache.build != nil {
+		t.Fatal("Close retained provider build closure")
+	}
+}
+
 func TestSnapshotCacheGetRejectsFreshEntryAfterCloseLinearizes(t *testing.T) {
 	cache := newSnapshotCache(time.Hour, nil)
 	if _, err := cache.publish(&snapshot{CapturedAt: time.Now()}); err != nil {
@@ -643,6 +944,135 @@ func TestSnapshotCacheCloseIsConcurrentAndIdempotent(t *testing.T) {
 	case <-cache.ctx.Done():
 	default:
 		t.Fatal("concurrent Close did not cancel owned context")
+	}
+}
+
+func TestSnapshotCacheCloseGetAndPublicationDoNotDeadlock(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	returning := make(chan struct{})
+	cache := newSnapshotCache(time.Hour, func(context.Context) (*snapshot, error) {
+		close(started)
+		<-release
+		close(returning)
+		return &snapshot{CapturedAt: time.Now()}, nil
+	})
+
+	var misses atomic.Int64
+	secondRequested := make(chan struct{})
+	cache.onRequest = func(_ cacheConsumer, result cacheResult) {
+		if result == cacheMiss && misses.Add(1) == 2 {
+			close(secondRequested)
+		}
+	}
+	firstResult := make(chan error, 1)
+	go func() {
+		_, err := cache.Get(context.Background(), cachePull)
+		firstResult <- err
+	}()
+	<-started
+
+	cache.buildCoordinator.mu.Lock()
+	close(release)
+	<-returning
+	<-time.After(2 * time.Millisecond)
+
+	secondResult := make(chan error, 1)
+	go func() {
+		_, err := cache.Get(context.Background(), cachePush)
+		secondResult <- err
+	}()
+	<-secondRequested
+	waitForBuildGateReader(t, cache)
+
+	closeStarted := make(chan struct{})
+	closed := make(chan struct{})
+	go func() {
+		close(closeStarted)
+		cache.Close()
+		close(closed)
+	}()
+	<-closeStarted
+	waitForBuildGateWriter(t, cache)
+	cache.buildCoordinator.mu.Unlock()
+
+	select {
+	case <-firstResult:
+	case <-time.After(time.Second):
+		t.Fatal("first Get deadlocked during build publication")
+	}
+	select {
+	case <-secondResult:
+	case <-time.After(time.Second):
+		t.Fatal("second Get deadlocked during build publication")
+	}
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("Close deadlocked during build publication")
+	}
+}
+
+func TestSnapshotCacheCompletionCancellationRaceClearsCallResult(t *testing.T) {
+	const iterations = 256
+	for iteration := range iterations {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		cache := newSnapshotCache(time.Hour, func(context.Context) (*snapshot, error) {
+			close(started)
+			<-release
+			return &snapshot{textPayload: []byte("race")}, nil
+		})
+		cause := errors.New("race waiter canceled")
+		ctx, cancel := context.WithCancelCause(context.Background())
+		result := make(chan error, 1)
+		go func() {
+			_, err := cache.Get(ctx, cachePull)
+			result <- err
+		}()
+		<-started
+		cache.buildCoordinator.mu.Lock()
+		call := cache.buildCoordinator.current
+		cache.buildCoordinator.mu.Unlock()
+		if call == nil {
+			t.Fatalf("iteration %d: missing active build call", iteration)
+		}
+
+		startRace := make(chan struct{})
+		var race sync.WaitGroup
+		race.Add(2)
+		go func() {
+			defer race.Done()
+			<-startRace
+			cancel(cause)
+		}()
+		go func() {
+			defer race.Done()
+			<-startRace
+			close(release)
+		}()
+		close(startRace)
+		err := <-result
+		race.Wait()
+		if err != nil && !errors.Is(err, cause) {
+			t.Fatalf("iteration %d: Get error = %v, want success or %v", iteration, err, cause)
+		}
+		<-call.done
+		callDone := call.done
+		cache.buildCoordinator.mu.Lock()
+		waiters := call.waiters
+		completed := call.completed
+		retainedResult := call.result
+		retainedErr := call.err
+		cache.buildCoordinator.mu.Unlock()
+		if waiters != 0 || !completed {
+			t.Fatalf("iteration %d: completed call state = waiters %d completed %t", iteration, waiters, completed)
+		}
+		if retainedResult != nil || retainedErr != nil {
+			t.Fatalf("iteration %d: completed call retained result (%p, %v)", iteration, retainedResult, retainedErr)
+		}
+		cache.Close()
+		runtime.KeepAlive(callDone)
 	}
 }
 
@@ -910,6 +1340,64 @@ func TestSnapshotCacheFailedThirdPublicationIsCollectibleAndNotCached(t *testing
 	}
 }
 
+func TestSnapshotCacheCompletedCallDoesNotRetainRejectedSnapshot(t *testing.T) {
+	base := time.Unix(100, 0)
+	started := make(chan struct{})
+	releaseBuild := make(chan struct{})
+	var rejected weakSnapshotStorageRefs
+	cache := newSnapshotCache(time.Hour, func(context.Context) (*snapshot, error) {
+		built, refs := newWeakTrackedSnapshot()
+		rejected = refs
+		close(started)
+		<-releaseBuild
+		return built, nil
+	})
+	cache.now = func() time.Time { return base }
+
+	first, err := cache.publish(&snapshot{textPayload: []byte("first")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, releaseFirst, err := cache.acquirePayload(first, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := cache.publish(&snapshot{textPayload: []byte("second")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, releaseSecond, err := cache.acquirePayload(second, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache.now = func() time.Time { return base.Add(time.Hour) }
+
+	getDone := make(chan struct{})
+	go func() {
+		got, err := cache.Get(context.Background(), cachePush)
+		if got != nil || !errors.Is(err, ErrRetiredPayloadBusy) {
+			t.Errorf("rejected Get = (%p, %v), want ErrRetiredPayloadBusy", got, err)
+		}
+		close(getDone)
+	}()
+	<-started
+	cache.buildCoordinator.mu.Lock()
+	call := cache.buildCoordinator.current
+	cache.buildCoordinator.mu.Unlock()
+	if call == nil {
+		t.Fatal("missing active call for rejected publication")
+	}
+	close(releaseBuild)
+	<-getDone
+
+	forceTwoGCs()
+	assertWeakSnapshotStorageCleared(t, rejected)
+	runtime.KeepAlive(call)
+	releaseFirst()
+	releaseSecond()
+	cache.Close()
+}
+
 func TestSnapshotCacheBlockedErrorHandlerDoesNotRetainRejectedSnapshot(t *testing.T) {
 	callbackStarted := make(chan struct{})
 	releaseCallback := make(chan struct{})
@@ -967,12 +1455,22 @@ func TestSnapshotCacheBlockedErrorHandlerDoesNotRetainRejectedSnapshot(t *testin
 }
 
 func TestSnapshotCacheHasNoRetiredHistoryContainer(t *testing.T) {
-	typeOfCache := reflect.TypeFor[snapshotCache]()
-	for i := range typeOfCache.NumField() {
-		field := typeOfCache.Field(i)
-		if field.Type.Kind() == reflect.Map || field.Type.Kind() == reflect.Slice {
-			t.Fatalf("snapshotCache field %q is an unbounded history-capable %s", field.Name, field.Type.Kind())
+	for _, typeOfState := range []reflect.Type{
+		reflect.TypeFor[snapshotCache](),
+		reflect.TypeFor[snapshotBuildCoordinator](),
+		reflect.TypeFor[snapshotBuildCall](),
+	} {
+		for i := range typeOfState.NumField() {
+			field := typeOfState.Field(i)
+			if field.Type.Kind() == reflect.Map || field.Type.Kind() == reflect.Slice {
+				t.Fatalf("%s field %q is an unbounded history-capable %s", typeOfState, field.Name, field.Type.Kind())
+			}
 		}
+	}
+	typeOfCoordinator := reflect.TypeFor[snapshotBuildCoordinator]()
+	current, ok := typeOfCoordinator.FieldByName("current")
+	if !ok || current.Type != reflect.TypeFor[*snapshotBuildCall]() {
+		t.Fatalf("build coordinator current field = (%v, %t), want one *snapshotBuildCall", current.Type, ok)
 	}
 	cache := newSnapshotCache(time.Hour, nil)
 	if cache.retiredGenerations != 0 {
@@ -1346,6 +1844,53 @@ func assertWeakSnapshotStorageCleared(t *testing.T, refs weakSnapshotStorageRefs
 func forceTwoGCs() {
 	runtime.GC()
 	runtime.GC()
+}
+
+func waitForSnapshotBuildWaiters(t *testing.T, cache *snapshotCache, want int) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		cache.buildCoordinator.mu.Lock()
+		call := cache.buildCoordinator.current
+		got := 0
+		if call != nil {
+			got = call.waiters
+		}
+		cache.buildCoordinator.mu.Unlock()
+		if got == want {
+			return
+		}
+		runtime.Gosched()
+	}
+	t.Fatalf("shared build waiter count did not reach %d", want)
+}
+
+func waitForBuildGateReader(t *testing.T, cache *snapshotCache) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if cache.buildGate.TryLock() {
+			cache.buildGate.Unlock()
+			runtime.Gosched()
+			continue
+		}
+		return
+	}
+	t.Fatal("Get did not acquire build gate read lock")
+}
+
+func waitForBuildGateWriter(t *testing.T, cache *snapshotCache) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if cache.buildGate.TryRLock() {
+			cache.buildGate.RUnlock()
+			runtime.Gosched()
+			continue
+		}
+		return
+	}
+	t.Fatal("Close did not wait for build gate write lock")
 }
 
 type snapshotCacheLifecycleCollector struct {

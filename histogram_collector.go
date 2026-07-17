@@ -335,7 +335,16 @@ func (h *HistogramCollector) Collect() []Metric {
 
 // CollectTo appends one consistent structured histogram per registered name.
 func (h *HistogramCollector) CollectTo(app SnapshotAppender) error {
-	for _, item := range h.snapshotEntries() {
+	entries := h.snapshotEntries()
+	if capacityAppender, ok := app.(snapshotCapacityAppender); ok {
+		if err := capacityAppender.reserveSnapshotCapacity(snapshotCapacityHint{
+			sampleCount: len(entries),
+			familyCount: len(entries),
+		}); err != nil {
+			return err
+		}
+	}
+	for _, item := range entries {
 		histogram, err := writePrometheusHistogram(item.name, item.entry)
 		if err != nil {
 			return err

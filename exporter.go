@@ -534,7 +534,7 @@ func (m *managerImpl) stopExporter() {
 		}
 		exporter.beforeWrite.Store(nil)
 	}
-	if m.snapshotCache != nil {
+	if m.aggregationConfig == nil && m.snapshotCache != nil {
 		m.snapshotCache.Close()
 	}
 }

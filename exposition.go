@@ -42,11 +42,13 @@ type expositionWriteCloser interface {
 }
 
 type expositionOps struct {
-	newEncoder    func(io.Writer) (expositionEncoder, error)
-	newGzipWriter func(io.Writer) (expositionWriteCloser, error)
+	validateCanonical func(*snapshot) error
+	newEncoder        func(io.Writer) (expositionEncoder, error)
+	newGzipWriter     func(io.Writer) (expositionWriteCloser, error)
 }
 
 var defaultExpositionOps = expositionOps{
+	validateCanonical: validateCanonicalSnapshot,
 	newEncoder: func(writer io.Writer) (expositionEncoder, error) {
 		// Canonical validation has already enforced legacy metric and label
 		// names. Disabling name escaping avoids expfmt constructing a second
@@ -258,7 +260,7 @@ func encodeExpositionWithOps(snapshot *snapshot, maxBytes int64, ops expositionO
 		}
 	}()
 
-	plan, err := planExposition(snapshot, maxBytes)
+	plan, err := planExpositionWithValidator(snapshot, maxBytes, ops.validateCanonical)
 	if err != nil {
 		return err
 	}
@@ -279,7 +281,7 @@ func encodeExpositionWithOps(snapshot *snapshot, maxBytes int64, ops expositionO
 	}
 	workspace := newFamilyDTOWorkspace(plan.dtoWorkspace)
 	for familyIndex := range snapshot.Families {
-		if err := encodeSnapshotFamilyChunks(encoder, &workspace, snapshot, familyIndex, metadataWriter); err != nil {
+		if err := encodeSnapshotFamilyChunksValidated(encoder, &workspace, snapshot, familyIndex, metadataWriter); err != nil {
 			_ = encoder.Close()
 			return err
 		}
@@ -338,18 +340,30 @@ func shouldCompactGzipPayload(plan expositionPlan, maxBytes int64, payload []byt
 }
 
 func encodeSnapshotFamily(encoder expositionEncoder, workspace *familyDTOWorkspace, snapshot *snapshot, familyIndex int) error {
-	return encodeSnapshotFamilyChunks(encoder, workspace, snapshot, familyIndex, nil)
+	if err := validateCanonicalSnapshot(snapshot); err != nil {
+		return err
+	}
+	return encodeSnapshotFamilyChunksValidated(encoder, workspace, snapshot, familyIndex, nil)
 }
 
 func encodeSnapshotFamilyChunks(encoder expositionEncoder, workspace *familyDTOWorkspace, snapshot *snapshot, familyIndex int, metadataWriter *expositionMetadataWriter) error {
+	if err := validateCanonicalSnapshot(snapshot); err != nil {
+		return err
+	}
+	return encodeSnapshotFamilyChunksValidated(encoder, workspace, snapshot, familyIndex, metadataWriter)
+}
+
+func encodeSnapshotFamilyChunksValidated(encoder expositionEncoder, workspace *familyDTOWorkspace, snapshot *snapshot, familyIndex int, metadataWriter *expositionMetadataWriter) error {
 	if snapshot == nil || familyIndex < 0 || familyIndex >= len(snapshot.Families) {
-		workspace.clear()
+		if workspace != nil {
+			workspace.clear()
+		}
 		return fmt.Errorf("malformed snapshot: family index %d out of range", familyIndex)
 	}
 	familySampleCount := int(snapshot.Families[familyIndex].SampleCount)
 	for offset := 0; offset < familySampleCount; offset += expositionFamilyChunkSeries {
 		count := min(expositionFamilyChunkSeries, familySampleCount-offset)
-		family, err := snapshotFamilyDTOChunk(workspace, snapshot, familyIndex, offset, count)
+		family, err := snapshotFamilyDTOChunkValidated(workspace, snapshot, familyIndex, offset, count)
 		if err != nil {
 			workspace.clear()
 			return err
@@ -368,10 +382,17 @@ func encodeSnapshotFamilyChunks(encoder expositionEncoder, workspace *familyDTOW
 }
 
 func planExposition(snapshot *snapshot, maxBytes int64) (expositionPlan, error) {
+	return planExpositionWithValidator(snapshot, maxBytes, validateCanonicalSnapshot)
+}
+
+func planExpositionWithValidator(snapshot *snapshot, maxBytes int64, validate func(*snapshot) error) (expositionPlan, error) {
+	if snapshot == nil {
+		return expositionPlan{}, fmt.Errorf("malformed snapshot: nil canonical snapshot")
+	}
 	if maxBytes <= 0 || snapshot.EstimatedBytes < 0 || snapshot.EstimatedBytes > maxBytes {
 		return expositionPlan{}, ErrSnapshotLimit
 	}
-	textCapacity, dtoWorkspace, err := validateAndEstimateExposition(snapshot)
+	textCapacity, dtoWorkspace, err := validateAndEstimateExpositionWithValidator(snapshot, validate)
 	if err != nil {
 		return expositionPlan{}, err
 	}
@@ -417,32 +438,118 @@ func planExposition(snapshot *snapshot, maxBytes int64) (expositionPlan, error) 
 	}, nil
 }
 
-func validateAndEstimateExposition(snapshot *snapshot) (textCapacity int64, dtoWorkspace familyDTOWorkspacePlan, err error) {
-	commonBody, commonPairs, err := validateExpositionLabels(snapshot.CommonLabels, true)
-	if err != nil {
-		return 0, dtoWorkspace, err
+func validateCanonicalSnapshot(snapshot *snapshot) error {
+	if snapshot == nil {
+		return fmt.Errorf("malformed snapshot: nil canonical snapshot")
 	}
+	if err := validateSnapshotLabels(snapshot.CommonLabels, true); err != nil {
+		return err
+	}
+	if err := validateCanonicalSourceLabelSets(snapshot); err != nil {
+		return err
+	}
+
 	expectedSampleStart := uint64(0)
 	previousFamilyName := ""
 	for familyIndex := range snapshot.Families {
 		family := snapshot.Families[familyIndex]
 		if !validPrometheusName(family.Name, true) {
-			return 0, dtoWorkspace, fmt.Errorf("%w: snapshot family %d name %q", ErrInvalidMetricName, familyIndex, family.Name)
+			return fmt.Errorf("%w: snapshot family %d name %q", ErrInvalidMetricName, familyIndex, family.Name)
 		}
 		if familyIndex > 0 && family.Name <= previousFamilyName {
-			return 0, dtoWorkspace, fmt.Errorf("malformed snapshot: family %q is not in strict name order", family.Name)
+			return fmt.Errorf("malformed snapshot: family %q is not in strict name order", family.Name)
 		}
 		previousFamilyName = family.Name
 		if _, err := dtoType(family.MetricType); err != nil {
-			return 0, dtoWorkspace, err
+			return err
 		}
 		start := uint64(family.SampleStart)
 		count := uint64(family.SampleCount)
 		end := start + count
 		if count == 0 || start != expectedSampleStart || end < start || end > uint64(len(snapshot.Samples)) {
-			return 0, dtoWorkspace, fmt.Errorf("malformed snapshot: family %q sample range [%d,%d) for %d samples", family.Name, start, end, len(snapshot.Samples))
+			return fmt.Errorf("malformed snapshot: family %q sample range [%d,%d) for %d samples", family.Name, start, end, len(snapshot.Samples))
 		}
 		expectedSampleStart = end
+
+		var previousSample snapshotSample
+		hasPreviousSample := false
+		for sampleIndex := start; sampleIndex < end; sampleIndex++ {
+			sample := snapshot.Samples[sampleIndex]
+			sourceLabels, err := snapshotSourceLabels(snapshot, sample.SourceLabelSetID)
+			if err != nil {
+				return fmt.Errorf("sample %d: %w", sampleIndex, err)
+			}
+			labelStart := uint64(sample.LabelStart)
+			labelEnd := labelStart + uint64(sample.LabelCount)
+			if labelEnd < labelStart || labelEnd > uint64(len(snapshot.Labels)) {
+				return fmt.Errorf("malformed snapshot: sample %d label range [%d,%d) for %d labels", sampleIndex, labelStart, labelEnd, len(snapshot.Labels))
+			}
+			labels := snapshot.Labels[labelStart:labelEnd]
+			if err := validateSnapshotLabels(labels, false); err != nil {
+				return fmt.Errorf("sample %d: %w", sampleIndex, err)
+			}
+			if err := validateCommonLabelConflicts(snapshot.CommonLabels, labels); err != nil {
+				return fmt.Errorf("sample %d: %w", sampleIndex, err)
+			}
+			if err := validateCommonLabelConflicts(sourceLabels, labels); err != nil {
+				return fmt.Errorf("sample %d source labels: %w", sampleIndex, err)
+			}
+			if hasPreviousSample {
+				order := comparePublishedSampleLabels(
+					snapshot.CommonLabels, snapshot.SourceLabelSets, snapshot.SourceLabels, snapshot.Labels,
+					previousSample, sample,
+				)
+				if order == 0 {
+					return fmt.Errorf("%w: family %q sample %d", ErrDuplicateSeries, family.Name, sampleIndex)
+				}
+				if order > 0 {
+					return fmt.Errorf("malformed snapshot: family %q samples are not in label order", family.Name)
+				}
+			}
+			previousSample = sample
+			hasPreviousSample = true
+
+			switch family.MetricType {
+			case Counter, Gauge:
+				if sample.Histogram != nil {
+					return fmt.Errorf("malformed snapshot: scalar family %q sample %d has histogram data", family.Name, sampleIndex)
+				}
+			case Histogram:
+				if _, _, err := validateAndEstimateSnapshotHistogram(sample.Histogram); err != nil {
+					return fmt.Errorf("family %q sample %d: %w", family.Name, sampleIndex, err)
+				}
+			}
+		}
+	}
+	if expectedSampleStart != uint64(len(snapshot.Samples)) {
+		return fmt.Errorf("malformed snapshot: families cover %d of %d samples", expectedSampleStart, len(snapshot.Samples))
+	}
+	return nil
+}
+
+func validateAndEstimateExposition(snapshot *snapshot) (textCapacity int64, dtoWorkspace familyDTOWorkspacePlan, err error) {
+	return validateAndEstimateExpositionWithValidator(snapshot, validateCanonicalSnapshot)
+}
+
+func validateAndEstimateExpositionWithValidator(snapshot *snapshot, validate func(*snapshot) error) (textCapacity int64, dtoWorkspace familyDTOWorkspacePlan, err error) {
+	if validate == nil {
+		return 0, dtoWorkspace, fmt.Errorf("malformed snapshot: nil canonical validator")
+	}
+	if err := validate(snapshot); err != nil {
+		return 0, dtoWorkspace, err
+	}
+	return estimateExpositionValidated(snapshot)
+}
+
+func estimateExpositionValidated(snapshot *snapshot) (textCapacity int64, dtoWorkspace familyDTOWorkspacePlan, err error) {
+	commonBody, commonPairs, err := estimateValidatedExpositionLabels(snapshot.CommonLabels)
+	if err != nil {
+		return 0, dtoWorkspace, err
+	}
+	for familyIndex := range snapshot.Families {
+		family := snapshot.Families[familyIndex]
+		start := uint64(family.SampleStart)
+		end := start + uint64(family.SampleCount)
 
 		familyText, ok := addEstimate(int64(len("# TYPE ")), int64(len(family.Name)))
 		if !ok {
@@ -455,38 +562,34 @@ func validateAndEstimateExposition(snapshot *snapshot) (textCapacity int64, dtoW
 		chunkLabelPairs := int64(0)
 		chunkSampleLabelPairs := int64(0)
 		chunkSamples := 0
-		var previousLabels []snapshotLabel
 		for sampleIndex := start; sampleIndex < end; sampleIndex++ {
 			sample := snapshot.Samples[sampleIndex]
+			sourceLabels := publishedSourceLabels(snapshot.SourceLabelSets, snapshot.SourceLabels, sample.SourceLabelSetID)
 			labelStart := uint64(sample.LabelStart)
 			labelEnd := labelStart + uint64(sample.LabelCount)
-			if labelEnd < labelStart || labelEnd > uint64(len(snapshot.Labels)) {
-				return 0, dtoWorkspace, fmt.Errorf("malformed snapshot: sample %d label range [%d,%d) for %d labels", sampleIndex, labelStart, labelEnd, len(snapshot.Labels))
-			}
 			labels := snapshot.Labels[labelStart:labelEnd]
-			labelBody, labelPairs, err := validateExpositionLabels(labels, false)
+			labelBody, labelPairs, err := estimateValidatedExpositionLabels(labels)
 			if err != nil {
-				return 0, dtoWorkspace, fmt.Errorf("sample %d: %w", sampleIndex, err)
+				return 0, dtoWorkspace, err
 			}
-			if err := validateCommonLabelConflicts(snapshot.CommonLabels, labels); err != nil {
-				return 0, dtoWorkspace, fmt.Errorf("sample %d: %w", sampleIndex, err)
-			}
-			if sampleIndex > start {
-				order := compareSnapshotLabels(previousLabels, labels)
-				if order == 0 {
-					return 0, dtoWorkspace, fmt.Errorf("%w: family %q sample %d", ErrDuplicateSeries, family.Name, sampleIndex)
-				}
-				if order > 0 {
-					return 0, dtoWorkspace, fmt.Errorf("malformed snapshot: family %q samples are not in label order", family.Name)
-				}
-			}
-			previousLabels = labels
 
-			combinedBody, ok := addEstimate(commonBody, labelBody)
+			sourceBody, sourcePairs, err := estimateValidatedExpositionLabels(sourceLabels)
+			if err != nil {
+				return 0, dtoWorkspace, err
+			}
+			combinedBody, ok := addEstimate(commonBody, sourceBody)
 			if !ok {
 				return 0, dtoWorkspace, ErrSnapshotLimit
 			}
-			combinedPairs, ok := addEstimate(commonPairs, labelPairs)
+			combinedBody, ok = addEstimate(combinedBody, labelBody)
+			if !ok {
+				return 0, dtoWorkspace, ErrSnapshotLimit
+			}
+			combinedPairs, ok := addEstimate(commonPairs, sourcePairs)
+			if !ok {
+				return 0, dtoWorkspace, ErrSnapshotLimit
+			}
+			combinedPairs, ok = addEstimate(combinedPairs, labelPairs)
 			if !ok {
 				return 0, dtoWorkspace, ErrSnapshotLimit
 			}
@@ -508,9 +611,6 @@ func validateAndEstimateExposition(snapshot *snapshot) (textCapacity int64, dtoW
 			}
 			switch family.MetricType {
 			case Counter, Gauge:
-				if sample.Histogram != nil {
-					return 0, dtoWorkspace, fmt.Errorf("malformed snapshot: scalar family %q sample %d has histogram data", family.Name, sampleIndex)
-				}
 				lineBytes, ok := scalarSampleTextCapacity(int64(len(family.Name)), baseLabelSection)
 				if !ok {
 					return 0, dtoWorkspace, ErrSnapshotLimit
@@ -520,11 +620,7 @@ func validateAndEstimateExposition(snapshot *snapshot) (textCapacity int64, dtoW
 					return 0, dtoWorkspace, ErrSnapshotLimit
 				}
 			case Histogram:
-				bucketCount, _, err := validateAndEstimateSnapshotHistogram(sample.Histogram)
-				if err != nil {
-					return 0, dtoWorkspace, fmt.Errorf("family %q sample %d: %w", family.Name, sampleIndex, err)
-				}
-				histogramBytes, ok := histogramSampleTextCapacity(int64(len(family.Name)), baseLabelSection, combinedBody, int64(bucketCount))
+				histogramBytes, ok := histogramSampleTextCapacity(int64(len(family.Name)), baseLabelSection, combinedBody, int64(len(sample.Histogram.Bucket)))
 				if !ok {
 					return 0, dtoWorkspace, ErrSnapshotLimit
 				}
@@ -534,7 +630,11 @@ func validateAndEstimateExposition(snapshot *snapshot) (textCapacity int64, dtoW
 				}
 			}
 			if chunkSamples == expositionFamilyChunkSeries || sampleIndex+1 == end {
-				chunkPairStructs, ok := addEstimate(commonPairs, chunkSampleLabelPairs)
+				chunkPairStructs, ok := addEstimate(commonPairs, int64(len(snapshot.SourceLabels)))
+				if !ok {
+					return 0, dtoWorkspace, ErrSnapshotLimit
+				}
+				chunkPairStructs, ok = addEstimate(chunkPairStructs, chunkSampleLabelPairs)
 				if !ok || chunkLabelPairs > int64(math.MaxInt) || chunkPairStructs > int64(math.MaxInt) {
 					return 0, dtoWorkspace, ErrSnapshotLimit
 				}
@@ -557,9 +657,6 @@ func validateAndEstimateExposition(snapshot *snapshot) (textCapacity int64, dtoW
 			return 0, dtoWorkspace, ErrSnapshotLimit
 		}
 	}
-	if expectedSampleStart != uint64(len(snapshot.Samples)) {
-		return 0, dtoWorkspace, fmt.Errorf("malformed snapshot: families cover %d of %d samples", expectedSampleStart, len(snapshot.Samples))
-	}
 	workingBytes, ok := familyDTOWorkspaceBytes(dtoWorkspace)
 	if !ok {
 		return 0, dtoWorkspace, ErrSnapshotLimit
@@ -568,23 +665,48 @@ func validateAndEstimateExposition(snapshot *snapshot) (textCapacity int64, dtoW
 	return textCapacity, dtoWorkspace, nil
 }
 
-func validateExpositionLabels(labels []snapshotLabel, common bool) (bodyBytes, pairCount int64, err error) {
-	previousName := ""
-	for index := range labels {
-		label := labels[index]
-		if !validPrometheusName(label.Name, false) {
-			return 0, 0, fmt.Errorf("%w: invalid label name %q", ErrInvalidLabels, label.Name)
+func validateCanonicalSourceLabelSets(snapshot *snapshot) error {
+	expectedStart := uint64(0)
+	for index, set := range snapshot.SourceLabelSets {
+		start := uint64(set.LabelStart)
+		end := start + uint64(set.LabelCount)
+		if set.LabelCount == 0 || start != expectedStart || end < start || end > uint64(len(snapshot.SourceLabels)) {
+			return fmt.Errorf("malformed snapshot: source label set %d range [%d,%d) for %d labels", index+1, start, end, len(snapshot.SourceLabels))
 		}
-		if !utf8.ValidString(label.Value) {
-			return 0, 0, fmt.Errorf("%w: label %q has an invalid UTF-8 value", ErrInvalidLabels, label.Name)
+		labels := snapshot.SourceLabels[start:end]
+		if err := validateSnapshotLabels(labels, true); err != nil {
+			return fmt.Errorf("source label set %d: %w", index+1, err)
 		}
-		if index > 0 && label.Name <= previousName {
-			return 0, 0, fmt.Errorf("%w: duplicate or unsorted label %q", ErrLabelConflict, label.Name)
+		if err := validateCommonLabelConflicts(snapshot.CommonLabels, labels); err != nil {
+			return fmt.Errorf("source label set %d: %w", index+1, err)
 		}
-		previousName = label.Name
-		if label.Name == "__name__" || label.Name == "le" || label.Name == "quantile" || !common && isReservedLabel(label.Name) {
-			return 0, 0, fmt.Errorf("%w: label %q is reserved", ErrLabelConflict, label.Name)
-		}
+		expectedStart = end
+	}
+	if expectedStart != uint64(len(snapshot.SourceLabels)) {
+		return fmt.Errorf("malformed snapshot: source label sets cover %d of %d labels", expectedStart, len(snapshot.SourceLabels))
+	}
+	return nil
+}
+
+func snapshotSourceLabels(snapshot *snapshot, id sourceLabelSetID) ([]snapshotLabel, error) {
+	if id == 0 {
+		return nil, nil
+	}
+	index := uint64(id - 1)
+	if index >= uint64(len(snapshot.SourceLabelSets)) {
+		return nil, fmt.Errorf("malformed snapshot: source label set ID %d out of range", id)
+	}
+	set := snapshot.SourceLabelSets[index]
+	start := uint64(set.LabelStart)
+	end := start + uint64(set.LabelCount)
+	if end < start || end > uint64(len(snapshot.SourceLabels)) {
+		return nil, fmt.Errorf("malformed snapshot: source label set ID %d range [%d,%d)", id, start, end)
+	}
+	return snapshot.SourceLabels[start:end], nil
+}
+
+func estimateValidatedExpositionLabels(labels []snapshotLabel) (bodyBytes, pairCount int64, err error) {
+	for _, label := range labels {
 		escapedValueBound, ok := multiplyEstimate(int64(len(label.Value)), 2)
 		if !ok {
 			return 0, 0, ErrSnapshotLimit
@@ -593,8 +715,6 @@ func validateExpositionLabels(labels []snapshotLabel, common bool) (bodyBytes, p
 		if !ok {
 			return 0, 0, ErrSnapshotLimit
 		}
-		// Separator, equals, two quotes. The final brace is charged once by
-		// the caller when at least one label is present.
 		pairBytes, ok = addEstimate(pairBytes, 4)
 		if !ok {
 			return 0, 0, ErrSnapshotLimit
@@ -606,6 +726,27 @@ func validateExpositionLabels(labels []snapshotLabel, common bool) (bodyBytes, p
 		pairCount++
 	}
 	return bodyBytes, pairCount, nil
+}
+
+func validateSnapshotLabels(labels []snapshotLabel, sdkOwned bool) error {
+	previousName := ""
+	for index := range labels {
+		label := labels[index]
+		if !validPrometheusName(label.Name, false) {
+			return fmt.Errorf("%w: invalid label name %q", ErrInvalidLabels, label.Name)
+		}
+		if !utf8.ValidString(label.Value) {
+			return fmt.Errorf("%w: label %q has an invalid UTF-8 value", ErrInvalidLabels, label.Name)
+		}
+		if index > 0 && label.Name <= previousName {
+			return fmt.Errorf("%w: duplicate or unsorted label %q", ErrLabelConflict, label.Name)
+		}
+		previousName = label.Name
+		if label.Name == "__name__" || label.Name == "le" || label.Name == "quantile" || !sdkOwned && isReservedLabel(label.Name) {
+			return fmt.Errorf("%w: label %q is reserved", ErrLabelConflict, label.Name)
+		}
+	}
+	return nil
 }
 
 func validateCommonLabelConflicts(common, labels []snapshotLabel) error {
@@ -752,13 +893,23 @@ func gzipPayloadCapacity(textCapacity int64) (int64, bool) {
 }
 
 func snapshotFamilyDTO(workspace *familyDTOWorkspace, snapshot *snapshot, familyIndex int) (result *dto.MetricFamily, err error) {
+	if err := validateCanonicalSnapshot(snapshot); err != nil {
+		return nil, err
+	}
 	if snapshot == nil || familyIndex < 0 || familyIndex >= len(snapshot.Families) {
 		return nil, fmt.Errorf("malformed snapshot: family index %d out of range", familyIndex)
 	}
-	return snapshotFamilyDTOChunk(workspace, snapshot, familyIndex, 0, int(snapshot.Families[familyIndex].SampleCount))
+	return snapshotFamilyDTOChunkValidated(workspace, snapshot, familyIndex, 0, int(snapshot.Families[familyIndex].SampleCount))
 }
 
 func snapshotFamilyDTOChunk(workspace *familyDTOWorkspace, snapshot *snapshot, familyIndex, relativeStart, count int) (result *dto.MetricFamily, err error) {
+	if err := validateCanonicalSnapshot(snapshot); err != nil {
+		return nil, err
+	}
+	return snapshotFamilyDTOChunkValidated(workspace, snapshot, familyIndex, relativeStart, count)
+}
+
+func snapshotFamilyDTOChunkValidated(workspace *familyDTOWorkspace, snapshot *snapshot, familyIndex, relativeStart, count int) (result *dto.MetricFamily, err error) {
 	if workspace == nil {
 		return nil, fmt.Errorf("convert Prometheus family: nil DTO workspace")
 	}
@@ -772,14 +923,10 @@ func snapshotFamilyDTOChunk(workspace *familyDTOWorkspace, snapshot *snapshot, f
 		return nil, fmt.Errorf("malformed snapshot: family index %d out of range", familyIndex)
 	}
 	family := &snapshot.Families[familyIndex]
-	metricType, err := dtoType(family.MetricType)
-	if err != nil {
-		return nil, err
-	}
+	metricType := dtoTypeValidated(family.MetricType)
 	familyStart := int(family.SampleStart)
 	familyCount := int(family.SampleCount)
-	if familyStart < 0 || familyCount <= 0 || familyCount > len(snapshot.Samples) || familyStart > len(snapshot.Samples)-familyCount ||
-		relativeStart < 0 || count <= 0 || count > familyCount || relativeStart > familyCount-count || count > cap(workspace.metrics) {
+	if relativeStart < 0 || count <= 0 || count > familyCount || relativeStart > familyCount-count || count > cap(workspace.metrics) {
 		return nil, fmt.Errorf("malformed snapshot: family %q sample range", family.Name)
 	}
 	start := familyStart + relativeStart
@@ -787,15 +934,21 @@ func snapshotFamilyDTOChunk(workspace *familyDTOWorkspace, snapshot *snapshot, f
 	totalSampleLabelPairs := 0
 	for sampleIndex := start; sampleIndex < start+count; sampleIndex++ {
 		sample := snapshot.Samples[sampleIndex]
-		if len(snapshot.CommonLabels) > math.MaxInt-int(sample.LabelCount) ||
-			totalLabelPairs > math.MaxInt-len(snapshot.CommonLabels)-int(sample.LabelCount) ||
+		sourceLabels := publishedSourceLabels(snapshot.SourceLabelSets, snapshot.SourceLabels, sample.SourceLabelSetID)
+		if len(snapshot.CommonLabels) > math.MaxInt-len(sourceLabels) ||
+			len(snapshot.CommonLabels)+len(sourceLabels) > math.MaxInt-int(sample.LabelCount) ||
+			totalLabelPairs > math.MaxInt-len(snapshot.CommonLabels)-len(sourceLabels)-int(sample.LabelCount) ||
 			totalSampleLabelPairs > math.MaxInt-int(sample.LabelCount) {
 			return nil, ErrSnapshotLimit
 		}
-		totalLabelPairs += len(snapshot.CommonLabels) + int(sample.LabelCount)
+		totalLabelPairs += len(snapshot.CommonLabels) + len(sourceLabels) + int(sample.LabelCount)
 		totalSampleLabelPairs += int(sample.LabelCount)
 	}
-	pairStructCount := len(snapshot.CommonLabels) + totalSampleLabelPairs
+	if len(snapshot.CommonLabels) > math.MaxInt-len(snapshot.SourceLabels) ||
+		len(snapshot.CommonLabels)+len(snapshot.SourceLabels) > math.MaxInt-totalSampleLabelPairs {
+		return nil, ErrSnapshotLimit
+	}
+	pairStructCount := len(snapshot.CommonLabels) + len(snapshot.SourceLabels) + totalSampleLabelPairs
 	if pairStructCount > cap(workspace.labelPairs) || totalLabelPairs > cap(workspace.labelPointers) {
 		return nil, ErrSnapshotLimit
 	}
@@ -817,8 +970,6 @@ func snapshotFamilyDTOChunk(workspace *familyDTOWorkspace, snapshot *snapshot, f
 		}
 		workspace.gauges = workspace.gauges[:count]
 	case Histogram:
-	default:
-		return nil, fmt.Errorf("unsupported metric type %d", family.MetricType)
 	}
 	workspace.family = dto.MetricFamily{
 		Name:   &family.Name,
@@ -830,29 +981,39 @@ func snapshotFamilyDTOChunk(workspace *familyDTOWorkspace, snapshot *snapshot, f
 		label := &snapshot.CommonLabels[index]
 		workspace.labelPairs[index] = dto.LabelPair{Name: &label.Name, Value: &label.Value}
 	}
+	for index := range snapshot.SourceLabels {
+		label := &snapshot.SourceLabels[index]
+		workspace.labelPairs[len(snapshot.CommonLabels)+index] = dto.LabelPair{Name: &label.Name, Value: &label.Value}
+	}
 	pairOffset := 0
-	samplePairOffset := len(snapshot.CommonLabels)
+	samplePairOffset := len(snapshot.CommonLabels) + len(snapshot.SourceLabels)
 	for relativeIndex := 0; relativeIndex < count; relativeIndex++ {
 		sample := &snapshot.Samples[start+relativeIndex]
+		sourceLabels := publishedSourceLabels(snapshot.SourceLabelSets, snapshot.SourceLabels, sample.SourceLabelSetID)
+		sourceLabelStart := 0
+		if sample.SourceLabelSetID != 0 {
+			sourceLabelStart = int(snapshot.SourceLabelSets[int(sample.SourceLabelSetID)-1].LabelStart)
+		}
 		labelStart := int(sample.LabelStart)
 		labelCount := int(sample.LabelCount)
-		if labelStart < 0 || labelCount < 0 || labelStart > len(snapshot.Labels)-labelCount {
-			return nil, fmt.Errorf("malformed snapshot: sample %d label range", start+relativeIndex)
-		}
 		sampleLabels := snapshot.Labels[labelStart : labelStart+labelCount]
 		metricLabelStart := pairOffset
-		commonIndex := 0
-		sampleLabelIndex := 0
-		for commonIndex < len(snapshot.CommonLabels) || sampleLabelIndex < len(sampleLabels) {
-			if sampleLabelIndex >= len(sampleLabels) || commonIndex < len(snapshot.CommonLabels) && snapshot.CommonLabels[commonIndex].Name < sampleLabels[sampleLabelIndex].Name {
-				workspace.labelPointers[pairOffset] = &workspace.labelPairs[commonIndex]
-				commonIndex++
-			} else {
-				label := &sampleLabels[sampleLabelIndex]
+		cursor := newSnapshotLabelMergeCursor(snapshot.CommonLabels, sourceLabels, sampleLabels)
+		for {
+			_, stream, streamIndex, ok := cursor.nextFrom()
+			if !ok {
+				break
+			}
+			switch stream {
+			case 0:
+				workspace.labelPointers[pairOffset] = &workspace.labelPairs[streamIndex]
+			case 1:
+				workspace.labelPointers[pairOffset] = &workspace.labelPairs[len(snapshot.CommonLabels)+sourceLabelStart+streamIndex]
+			case 2:
+				label := &sampleLabels[streamIndex]
 				workspace.labelPairs[samplePairOffset] = dto.LabelPair{Name: &label.Name, Value: &label.Value}
 				workspace.labelPointers[pairOffset] = &workspace.labelPairs[samplePairOffset]
 				samplePairOffset++
-				sampleLabelIndex++
 			}
 			pairOffset++
 		}
@@ -865,14 +1026,24 @@ func snapshotFamilyDTOChunk(workspace *familyDTOWorkspace, snapshot *snapshot, f
 			workspace.gauges[relativeIndex].Value = &sample.Value
 			workspace.metrics[relativeIndex].Gauge = &workspace.gauges[relativeIndex]
 		case Histogram:
-			if sample.Histogram == nil {
-				return nil, fmt.Errorf("malformed snapshot: histogram family %q sample %d is nil", family.Name, start+relativeIndex)
-			}
 			workspace.metrics[relativeIndex].Histogram = sample.Histogram
 		}
 		workspace.metricPointers[relativeIndex] = &workspace.metrics[relativeIndex]
 	}
 	return &workspace.family, nil
+}
+
+func dtoTypeValidated(metricType MetricType) dto.MetricType {
+	switch metricType {
+	case Counter:
+		return dto.MetricType_COUNTER
+	case Gauge:
+		return dto.MetricType_GAUGE
+	case Histogram:
+		return dto.MetricType_HISTOGRAM
+	default:
+		panic("validated snapshot has unsupported metric type")
+	}
 }
 
 func dtoType(metricType MetricType) (dto.MetricType, error) {

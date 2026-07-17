@@ -33,6 +33,7 @@ type seriesLimiter struct {
 	namespace           string
 	subsystem           string
 	commonLabels        []validatedLabel
+	unqualifiedNames    bool
 	maxSeries           int64
 	maxBytes            int64
 	maxLabels           int
@@ -404,7 +405,10 @@ func releaseMovedReservations(reservations []seriesReservation) {
 }
 
 func (l *seriesLimiter) seriesCharge(name string, businessPairs []string) (int64, int, int64) {
-	charge := int64(256) + int64(len(l.namespace)) + 1 + int64(len(l.subsystem)) + 1 + int64(len(name))
+	charge := int64(256) + int64(len(name))
+	if !l.unqualifiedNames {
+		charge += int64(len(l.namespace)) + 1 + int64(len(l.subsystem)) + 1
+	}
 	labelCount := len(l.commonLabels) + len(businessPairs)/2
 	var labelBytes int64
 	for _, label := range l.commonLabels {

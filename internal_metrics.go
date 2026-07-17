@@ -57,6 +57,23 @@ const (
 	remoteWriteResultCount
 )
 
+type aggregationGenerationResult uint8
+
+const (
+	aggregationGenerationSuccess aggregationGenerationResult = iota
+	aggregationGenerationPartial
+	aggregationGenerationFailure
+	aggregationGenerationResultCount
+)
+
+type aggregationSourceResult uint8
+
+const (
+	aggregationSourceSuccess aggregationSourceResult = iota
+	aggregationSourceFailure
+	aggregationSourceResultCount
+)
+
 type droppedSeriesReason uint8
 
 const (
@@ -65,17 +82,21 @@ const (
 )
 
 const (
-	internalMetricSnapshotBuilds       = "monitor_snapshot_builds_total"
-	internalMetricSnapshotDuration     = "monitor_snapshot_build_duration_seconds"
-	internalMetricSnapshotSeries       = "monitor_snapshot_series"
-	internalMetricSnapshotBytes        = "monitor_snapshot_bytes"
-	internalMetricCacheRequests        = "monitor_snapshot_cache_requests_total"
-	internalMetricExporterRequests     = "monitor_exporter_requests_total"
-	internalMetricExporterInFlight     = "monitor_exporter_requests_in_flight"
-	internalMetricErrors               = "monitor_metric_errors_total"
-	internalMetricDroppedSeries        = "monitor_dropped_series_total"
-	internalMetricRemoteWriteBatches   = "monitor_remote_write_batches_total"
-	internalMetricRemoteWriteBatchSize = "monitor_remote_write_batch_series"
+	internalMetricSnapshotBuilds           = "monitor_snapshot_builds_total"
+	internalMetricSnapshotDuration         = "monitor_snapshot_build_duration_seconds"
+	internalMetricSnapshotSeries           = "monitor_snapshot_series"
+	internalMetricSnapshotBytes            = "monitor_snapshot_bytes"
+	internalMetricCacheRequests            = "monitor_snapshot_cache_requests_total"
+	internalMetricExporterRequests         = "monitor_exporter_requests_total"
+	internalMetricExporterInFlight         = "monitor_exporter_requests_in_flight"
+	internalMetricErrors                   = "monitor_metric_errors_total"
+	internalMetricDroppedSeries            = "monitor_dropped_series_total"
+	internalMetricRemoteWriteBatches       = "monitor_remote_write_batches_total"
+	internalMetricRemoteWriteBatchSize     = "monitor_remote_write_batch_series"
+	internalMetricAggregationGenerations   = "monitor_aggregation_generations_total"
+	internalMetricAggregationSourceResults = "monitor_aggregation_source_results_total"
+	internalMetricAggregationSources       = "monitor_aggregation_sources"
+	internalMetricAggregationDuration      = "monitor_aggregation_duration_seconds"
 
 	internalMetricLabelResult   = "result"
 	internalMetricLabelKind     = "kind"
@@ -96,6 +117,16 @@ var internalMetricFamilyNames = [...]string{
 	internalMetricDroppedSeries,
 	internalMetricRemoteWriteBatches,
 	internalMetricRemoteWriteBatchSize,
+}
+
+// aggregationInternalMetricFamilyNames is deliberately separate from the
+// legacy self schema. Aggregation=nil managers must keep accepting these names
+// as ordinary business metric families.
+var aggregationInternalMetricFamilyNames = [...]string{
+	internalMetricAggregationGenerations,
+	internalMetricAggregationSourceResults,
+	internalMetricAggregationSources,
+	internalMetricAggregationDuration,
 }
 
 var internalMetricLabelNames = [...]string{
@@ -132,6 +163,9 @@ const internalMetricSeriesCount = int(snapshotResultCount) + 2 + int(snapshotByt
 	int(cacheConsumerCount)*int(cacheResultCount) + int(exporterCodeCount) + 1 +
 	int(metricErrorReasonCount) + int(droppedSeriesReasonCount) +
 	int(remoteWriteResultCount) + 1
+
+const aggregationInternalMetricSeriesCount = int(aggregationGenerationResultCount) +
+	2*int(aggregationSourceResultCount) + 1
 
 var (
 	internalSnapshotResultLabels = [snapshotResultCount][1]SnapshotLabel{
@@ -176,6 +210,15 @@ var (
 		{{Name: internalMetricLabelResult, Value: "success"}},
 		{{Name: internalMetricLabelResult, Value: "failure"}},
 	}
+	internalAggregationGenerationResultLabels = [aggregationGenerationResultCount][1]SnapshotLabel{
+		{{Name: internalMetricLabelResult, Value: "success"}},
+		{{Name: internalMetricLabelResult, Value: "partial"}},
+		{{Name: internalMetricLabelResult, Value: "failure"}},
+	}
+	internalAggregationSourceResultLabels = [aggregationSourceResultCount][1]SnapshotLabel{
+		{{Name: internalMetricLabelResult, Value: "success"}},
+		{{Name: internalMetricLabelResult, Value: "failure"}},
+	}
 )
 
 type internalMetrics struct {
@@ -193,6 +236,10 @@ type internalMetrics struct {
 	exporterInFlight            atomic.Int64
 	remoteWriteBatches          [remoteWriteResultCount]atomic.Uint64
 	remoteWriteBatchSeries      atomic.Int64
+	aggregationGenerations      [aggregationGenerationResultCount]atomic.Uint64
+	aggregationSourceResults    [aggregationSourceResultCount]atomic.Uint64
+	aggregationSources          [aggregationSourceResultCount]atomic.Int64
+	aggregationDurationNanos    atomic.Uint64
 }
 
 var _ SnapshotCollector = (*internalMetrics)(nil)
@@ -202,6 +249,67 @@ func (*internalMetrics) Name() string { return "monitor_internal" }
 // Collect is intentionally empty: SDK self-metrics bypass public collection
 // and are appended directly to canonical snapshots through CollectTo.
 func (*internalMetrics) Collect() []Metric { return nil }
+
+func (*internalMetrics) reserveAggregationCapacity(app SnapshotAppender) error {
+	capacityAppender, ok := app.(snapshotCapacityAppender)
+	if !ok {
+		return nil
+	}
+	return capacityAppender.reserveSnapshotCapacity(internalAggregationCapacityHint())
+}
+
+func internalAggregationCapacityHint() snapshotCapacityHint {
+	hint := snapshotCapacityHint{
+		sampleCount: internalMetricSeriesCount + aggregationInternalMetricSeriesCount,
+		familyCount: len(internalMetricFamilyNames) + len(aggregationInternalMetricFamilyNames),
+	}
+	addLabels := func(labels []SnapshotLabel) {
+		labelBytes := int64(0)
+		for _, label := range labels {
+			labelBytes += int64(len(label.Name) + len(label.Value))
+		}
+		hint.labelCount += len(labels)
+		hint.labelDataBytes += labelBytes
+		if len(labels) > hint.maxSampleLabels {
+			hint.maxSampleLabels = len(labels)
+		}
+		if labelBytes > hint.maxSampleLabelBytes {
+			hint.maxSampleLabelBytes = labelBytes
+		}
+	}
+	for result := snapshotResult(0); result < snapshotResultCount; result++ {
+		addLabels(internalSnapshotResultLabels[result][:])
+	}
+	for kind := snapshotByteKind(0); kind < snapshotByteKindCount; kind++ {
+		addLabels(internalSnapshotByteKindLabels[kind][:])
+	}
+	for consumer := cacheConsumer(0); consumer < cacheConsumerCount; consumer++ {
+		for result := cacheResult(0); result < cacheResultCount; result++ {
+			addLabels(internalCacheRequestLabels[consumer][result][:])
+		}
+	}
+	for code := exporterCode(0); code < exporterCodeCount; code++ {
+		addLabels(internalExporterCodeLabels[code][:])
+	}
+	for reason := metricErrorReason(0); reason < metricErrorReasonCount; reason++ {
+		addLabels(internalMetricErrorReasonLabels[reason][:])
+	}
+	for reason := droppedSeriesReason(0); reason < droppedSeriesReasonCount; reason++ {
+		addLabels(internalDroppedSeriesReasonLabels[reason][:])
+	}
+	for result := remoteWriteResult(0); result < remoteWriteResultCount; result++ {
+		addLabels(internalRemoteWriteResultLabels[result][:])
+	}
+	for result := aggregationGenerationResult(0); result < aggregationGenerationResultCount; result++ {
+		addLabels(internalAggregationGenerationResultLabels[result][:])
+	}
+	for repeat := 0; repeat < 2; repeat++ {
+		for result := aggregationSourceResult(0); result < aggregationSourceResultCount; result++ {
+			addLabels(internalAggregationSourceResultLabels[result][:])
+		}
+	}
+	return hint
+}
 
 func (m *internalMetrics) CollectTo(app SnapshotAppender) error {
 	for result := snapshotResult(0); result < snapshotResultCount; result++ {
@@ -261,6 +369,55 @@ func (m *internalMetrics) CollectTo(app SnapshotAppender) error {
 	}
 	return app.AppendScalar(internalMetricRemoteWriteBatchSize, Gauge,
 		float64(m.remoteWriteBatchSeries.Load()), nil)
+}
+
+// CollectAggregationTo appends aggregation-only self-metrics. Callers must
+// invoke it only while building a transport-active aggregation generation.
+func (m *internalMetrics) CollectAggregationTo(app SnapshotAppender) error {
+	for result := aggregationGenerationResult(0); result < aggregationGenerationResultCount; result++ {
+		if err := app.AppendScalar(internalMetricAggregationGenerations, Counter,
+			float64(m.aggregationGenerations[result].Load()), internalAggregationGenerationResultLabels[result][:]); err != nil {
+			return err
+		}
+	}
+	for result := aggregationSourceResult(0); result < aggregationSourceResultCount; result++ {
+		if err := app.AppendScalar(internalMetricAggregationSourceResults, Counter,
+			float64(m.aggregationSourceResults[result].Load()), internalAggregationSourceResultLabels[result][:]); err != nil {
+			return err
+		}
+	}
+	for result := aggregationSourceResult(0); result < aggregationSourceResultCount; result++ {
+		if err := app.AppendScalar(internalMetricAggregationSources, Gauge,
+			float64(m.aggregationSources[result].Load()), internalAggregationSourceResultLabels[result][:]); err != nil {
+			return err
+		}
+	}
+	return app.AppendScalar(internalMetricAggregationDuration, Gauge,
+		float64(m.aggregationDurationNanos.Load())/float64(time.Second), nil)
+}
+
+func (m *internalMetrics) recordAggregationBuild(built *snapshot, err error, duration time.Duration) {
+	if duration < 0 {
+		duration = 0
+	}
+	m.aggregationDurationNanos.Store(uint64(duration))
+	if err != nil {
+		m.aggregationGenerations[aggregationGenerationFailure].Add(1)
+		return
+	}
+
+	result := aggregationGenerationSuccess
+	if built != nil && (built.aggregation.Partial || built.aggregation.FailedSources > 0) {
+		result = aggregationGenerationPartial
+	}
+	m.aggregationGenerations[result].Add(1)
+	if built == nil || !built.aggregation.Valid {
+		return
+	}
+	m.aggregationSourceResults[aggregationSourceSuccess].Add(uint64(built.aggregation.SucceededSources))
+	m.aggregationSourceResults[aggregationSourceFailure].Add(uint64(built.aggregation.FailedSources))
+	m.aggregationSources[aggregationSourceSuccess].Store(built.aggregation.SucceededSources)
+	m.aggregationSources[aggregationSourceFailure].Store(built.aggregation.FailedSources)
 }
 
 func (m *internalMetrics) recordMetricError(reason metricErrorReason) {

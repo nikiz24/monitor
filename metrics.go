@@ -43,6 +43,14 @@ type Config struct {
 	// Optional Prometheus pull exporter configuration
 	PrometheusExporter *PrometheusExporterConfig
 
+	// Optional transport-independent registry limits. Nil preserves the
+	// unbounded v0.2.1 registry behavior.
+	RegistryLimits *RegistryLimits
+
+	// Optional multi-source structured snapshot aggregation. Nil preserves the
+	// v0.2.1 manager paths.
+	Aggregation *AggregationConfig
+
 	// DNS resolver options (optional, for advanced use cases)
 	DNSEnable          bool
 	DNSCacheTTL        time.Duration
@@ -109,6 +117,9 @@ const (
 type managerImpl struct {
 	config            Config
 	exporterConfig    *PrometheusExporterConfig
+	registryLimits    *RegistryLimits
+	aggregationConfig *normalizedAggregationConfig
+	aggregationRunner *aggregationRunner
 	exporter          *exporterServer
 	exporterErrors    *exporterErrorDispatcher
 	snapshotCache     *snapshotCache
@@ -189,6 +200,31 @@ func NewManager(config Config) (Manager, error) {
 			return nil, err
 		}
 	}
+	var registryLimits *RegistryLimits
+	if config.RegistryLimits != nil {
+		normalized, err := normalizeRegistryLimits(config.RegistryLimits)
+		if err != nil {
+			return nil, err
+		}
+		registryLimits = &normalized
+		config.RegistryLimits = registryLimits
+	}
+	var aggregationConfig *normalizedAggregationConfig
+	if config.Aggregation != nil {
+		normalized, err := normalizeAggregationConfig(*config.Aggregation)
+		if err != nil {
+			return nil, err
+		}
+		if registryLimits != nil {
+			normalized.limits.MaxSeries = minInt64(normalized.limits.MaxSeries, int64(registryLimits.MaxSnapshotSeries))
+			normalized.limits.MaxSnapshotBytes = minInt64(normalized.limits.MaxSnapshotBytes, registryLimits.MaxSnapshotBytes)
+			normalized.limits.MaxLabelsPerSeries = minInt64(normalized.limits.MaxLabelsPerSeries, int64(registryLimits.MaxLabelsPerSeries))
+			normalized.limits.MaxLabelBytesPerSeries = minInt64(normalized.limits.MaxLabelBytesPerSeries, int64(registryLimits.MaxLabelBytesPerSeries))
+		}
+		aggregationConfig = &normalized
+		owned := normalized.ownedPublicConfig()
+		config.Aggregation = &owned
+	}
 
 	commonLabels, err := exportedCommonLabels(config)
 	if err != nil {
@@ -207,14 +243,16 @@ func NewManager(config Config) (Manager, error) {
 	}
 
 	mgr := &managerImpl{
-		config:         config,
-		exporterConfig: exporterConfig,
-		commonLabels:   commonLabels,
-		internal:       &internalMetrics{},
-		collectors:     []Collector{},
-		ctx:            ctx,
-		cancel:         cancel,
-		targetHost:     host,
+		config:            config,
+		exporterConfig:    exporterConfig,
+		registryLimits:    registryLimits,
+		aggregationConfig: aggregationConfig,
+		commonLabels:      commonLabels,
+		internal:          &internalMetrics{},
+		collectors:        []Collector{},
+		ctx:               ctx,
+		cancel:            cancel,
+		targetHost:        host,
 		dnsCfg: dnsConfig{
 			enabled:         config.DNSEnable,
 			cacheTTL:        pickDuration(config.DNSCacheTTL, 10*time.Minute),
@@ -227,7 +265,7 @@ func NewManager(config Config) (Manager, error) {
 		dnsCache: make(map[string]dnsCacheEntry),
 		lookupIP: net.DefaultResolver.LookupIP,
 		registrationToken: &collectorRegistrationToken{
-			limited:                 exporterConfig != nil,
+			limited:                 exporterConfig != nil || registryLimits != nil,
 			reserveInternalFamilies: exporterConfig != nil,
 		},
 	}
@@ -235,26 +273,96 @@ func NewManager(config Config) (Manager, error) {
 	for i, label := range commonLabels {
 		mgr.registrationToken.labelNames[i] = label.Name
 	}
-	if exporterConfig != nil {
-		mgr.exporterErrors = newExporterErrorDispatcher(config.ErrorHandler)
-		mgr.limiter = &seriesLimiter{
-			namespace:     config.Namespace,
-			subsystem:     config.Subsystem,
-			commonLabels:  append([]validatedLabel(nil), commonLabels...),
-			maxSeries:     int64(exporterConfig.MaxStoredSeries),
-			maxBytes:      exporterConfig.MaxEstimatedStoreBytes,
-			maxLabels:     exporterConfig.MaxLabelsPerSeries,
-			maxLabelBytes: exporterConfig.MaxLabelBytesPerSeries,
-			cleanup:       mgr.cleanupExpiringCollectors,
-			now:           time.Now,
+	if exporterConfig != nil || registryLimits != nil {
+		var maxSeries int64
+		var maxBytes int64
+		var maxLabels int
+		var maxLabelBytes int
+		if registryLimits != nil {
+			maxSeries = int64(registryLimits.MaxStoredSeries)
+			maxBytes = registryLimits.MaxEstimatedStoreBytes
+			maxLabels = registryLimits.MaxLabelsPerSeries
+			maxLabelBytes = registryLimits.MaxLabelBytesPerSeries
 		}
+		namespace := ""
+		subsystem := ""
+		var limiterCommonLabels []validatedLabel
+		unqualifiedNames := true
+		if exporterConfig != nil {
+			maxSeries = int64(exporterConfig.MaxStoredSeries)
+			maxBytes = exporterConfig.MaxEstimatedStoreBytes
+			maxLabels = exporterConfig.MaxLabelsPerSeries
+			maxLabelBytes = exporterConfig.MaxLabelBytesPerSeries
+			namespace = config.Namespace
+			subsystem = config.Subsystem
+			limiterCommonLabels = append([]validatedLabel(nil), commonLabels...)
+			unqualifiedNames = false
+			if registryLimits != nil {
+				maxSeries = int64(minInt(exporterConfig.MaxStoredSeries, registryLimits.MaxStoredSeries))
+				maxBytes = minInt64(exporterConfig.MaxEstimatedStoreBytes, registryLimits.MaxEstimatedStoreBytes)
+				maxLabels = minInt(exporterConfig.MaxLabelsPerSeries, registryLimits.MaxLabelsPerSeries)
+				maxLabelBytes = minInt(exporterConfig.MaxLabelBytesPerSeries, registryLimits.MaxLabelBytesPerSeries)
+			}
+		}
+		mgr.limiter = &seriesLimiter{
+			namespace:        namespace,
+			subsystem:        subsystem,
+			commonLabels:     limiterCommonLabels,
+			unqualifiedNames: unqualifiedNames,
+			maxSeries:        maxSeries,
+			maxBytes:         maxBytes,
+			maxLabels:        maxLabels,
+			maxLabelBytes:    maxLabelBytes,
+			cleanup:          mgr.cleanupExpiringCollectors,
+			now:              time.Now,
+		}
+	}
+	aggregationTransportActive := aggregationConfig != nil && (config.RemoteWriteURL != "" || exporterConfig != nil)
+	if aggregationTransportActive {
+		mgr.aggregationRunner = &aggregationRunner{config: *aggregationConfig, now: time.Now}
+		maxPayloadBytes := aggregationConfig.limits.MaxSnapshotBytes
+		if exporterConfig != nil {
+			maxPayloadBytes = minInt64(maxPayloadBytes, exporterConfig.MaxSnapshotBytes)
+		}
+		if exporterConfig != nil {
+			mgr.exporterErrors = newExporterErrorDispatcher(config.ErrorHandler)
+		}
+		mgr.snapshotCache = newSnapshotCache(aggregationConfig.snapshotCacheTTL, func(ctx context.Context) (*snapshot, error) {
+			built, err := mgr.buildAggregatedSnapshotUnrecorded(ctx)
+			if err != nil {
+				mgr.internal.recordSnapshotEncoding(0, 0, err)
+				return nil, err
+			}
+			if exporterConfig != nil {
+				if err := encodeExposition(built, maxPayloadBytes); err != nil {
+					mgr.internal.recordSnapshotEncoding(0, 0, err)
+					return nil, err
+				}
+				mgr.internal.recordSnapshotEncoding(int64(len(built.textPayload)), int64(len(built.gzipPayload)), nil)
+			} else {
+				mgr.internal.recordSnapshotEncoding(0, 0, nil)
+			}
+			return built, nil
+		})
+		mgr.snapshotCache.onRequest = mgr.internal.recordCacheRequest
+		mgr.snapshotCache.onBuildError = mgr.reportExporterSnapshotError
+		mgr.snapshotCache.onBuildResult = func(built *snapshot, err error, duration time.Duration) {
+			mgr.internal.recordSnapshotBuild(built, err, duration)
+			mgr.internal.recordAggregationBuild(built, err, duration)
+		}
+	} else if exporterConfig != nil {
+		maxSnapshotBytes := exporterConfig.MaxSnapshotBytes
+		if registryLimits != nil {
+			maxSnapshotBytes = minInt64(maxSnapshotBytes, registryLimits.MaxSnapshotBytes)
+		}
+		mgr.exporterErrors = newExporterErrorDispatcher(config.ErrorHandler)
 		mgr.snapshotCache = newSnapshotCache(exporterConfig.SnapshotCacheTTL, func(ctx context.Context) (*snapshot, error) {
 			built, err := mgr.buildSnapshotUnrecorded(ctx)
 			if err != nil {
 				mgr.internal.recordSnapshotEncoding(0, 0, err)
 				return nil, err
 			}
-			if err := encodeExposition(built, exporterConfig.MaxSnapshotBytes); err != nil {
+			if err := encodeExposition(built, maxSnapshotBytes); err != nil {
 				mgr.internal.recordSnapshotEncoding(0, 0, err)
 				return nil, err
 			}
@@ -471,8 +579,14 @@ func (m *managerImpl) Stop() {
 		m.stopping = true
 		m.lifecycleMu.Unlock()
 
-		m.stopExporter()
-		m.cancel()
+		if m.aggregationConfig != nil && m.snapshotCache != nil {
+			m.cancel()
+			m.snapshotCache.Close()
+			m.stopExporter()
+		} else {
+			m.stopExporter()
+			m.cancel()
+		}
 		m.wg.Wait()
 		m.exporterErrors.Stop()
 		m.detachRegisteredCollectors()
@@ -530,63 +644,132 @@ func (m *managerImpl) buildLegacyRemoteWriteSnapshot(ctx context.Context) (built
 }
 
 func (m *managerImpl) buildSnapshotWithProfile(ctx context.Context, legacyRemoteWrite bool) (*snapshot, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	m.mutex.RLock()
-	collectors := append([]Collector(nil), m.collectors...)
-	m.mutex.RUnlock()
-
+	maxSeries := 0
 	maxBytes := int64(0)
 	maxLabels := 0
 	maxLabelBytes := 0
-	if m.exporterConfig != nil {
+	if m.registryLimits != nil {
+		maxSeries = m.registryLimits.MaxSnapshotSeries
+		maxBytes = m.registryLimits.MaxSnapshotBytes
+		maxLabels = m.registryLimits.MaxLabelsPerSeries
+		maxLabelBytes = m.registryLimits.MaxLabelBytesPerSeries
+	}
+	if m.exporterConfig != nil && m.registryLimits == nil {
 		maxBytes = m.exporterConfig.MaxSnapshotBytes
 		maxLabels = m.exporterConfig.MaxLabelsPerSeries
 		maxLabelBytes = m.exporterConfig.MaxLabelBytesPerSeries
+	} else if m.exporterConfig != nil {
+		maxBytes = minInt64(maxBytes, m.exporterConfig.MaxSnapshotBytes)
+		maxLabels = minInt(maxLabels, m.exporterConfig.MaxLabelsPerSeries)
+		maxLabelBytes = minInt(maxLabelBytes, m.exporterConfig.MaxLabelBytesPerSeries)
 	}
-	builder, err := newSnapshotBuilder(snapshotBuildConfig{
+	return m.collectSnapshot(ctx, snapshotBuildConfig{
 		capturedAt:        time.Now(),
 		namespace:         m.config.Namespace,
 		subsystem:         m.config.Subsystem,
 		commonLabels:      m.commonLabels,
+		maxSeries:         maxSeries,
 		maxBytes:          maxBytes,
 		maxLabels:         maxLabels,
 		maxLabelBytes:     maxLabelBytes,
 		legacyRemoteWrite: legacyRemoteWrite,
+	}, !legacyRemoteWrite, m.exporterConfig != nil && !legacyRemoteWrite)
+}
+
+const localAggregationSourceID = "monitor-local"
+
+func (m *managerImpl) buildAggregatedSnapshotUnrecorded(ctx context.Context) (*snapshot, error) {
+	if m.aggregationConfig == nil || m.aggregationRunner == nil {
+		return nil, fmt.Errorf("%w: manager runner is not initialized", ErrAggregationInvalidConfig)
+	}
+	gatherCtx, cancel := context.WithTimeout(ctx, m.aggregationConfig.gatherTimeout)
+	defer cancel()
+
+	result, err := m.aggregationRunner.runWithLocalCollector(gatherCtx, SourceDescriptor{
+		SourceID:     localAggregationSourceID,
+		ServiceName:  m.config.ServiceName,
+		InstanceIP:   m.config.InstanceIP,
+		CustomLabels: m.config.CustomLabels,
+	}, m.config.Namespace, m.config.Subsystem, func(collectCtx context.Context, business, internal SnapshotAppender) error {
+		if err := m.internal.reserveAggregationCapacity(internal); err != nil {
+			return fmt.Errorf("collector %q aggregation capacity: %w", m.internal.Name(), err)
+		}
+		// The current attempt is recorded only after publication completes, so
+		// these atomics intentionally become visible in the next generation.
+		if err := m.internal.CollectAggregationTo(internal); err != nil {
+			return fmt.Errorf("collector %q aggregation metrics: %w", m.internal.Name(), err)
+		}
+		if err := m.collectIntoAppenders(collectCtx, business, internal, true); err != nil {
+			return err
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	if !legacyRemoteWrite {
-		if err := m.internal.CollectTo(internalSnapshotAppender{builder: builder}); err != nil {
-			return nil, fmt.Errorf("collector %q: %w", m.internal.Name(), err)
-		}
+	result.Snapshot.aggregation = aggregationSnapshotMetrics{
+		Valid:            true,
+		Partial:          result.Partial,
+		SucceededSources: result.SucceededSources,
+		FailedSources:    result.FailedSources,
 	}
-	businessAppender := businessSnapshotAppender{
+	return result.Snapshot, nil
+}
+
+func (m *managerImpl) collectSnapshot(ctx context.Context, config snapshotBuildConfig, includeInternal, reserveInternalFamilies bool) (*snapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	builder, err := newSnapshotBuilder(config)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.collectIntoBuilder(ctx, builder, includeInternal, reserveInternalFamilies); err != nil {
+		return nil, err
+	}
+	return builder.Finish()
+}
+
+func (m *managerImpl) collectIntoBuilder(ctx context.Context, builder *snapshotBuilder, includeInternal, reserveInternalFamilies bool) error {
+	return m.collectIntoAppenders(ctx, businessSnapshotAppender{
 		builder:                 builder,
-		reserveInternalFamilies: m.exporterConfig != nil && !legacyRemoteWrite,
+		reserveInternalFamilies: reserveInternalFamilies,
+	}, internalSnapshotAppender{builder: builder}, includeInternal)
+}
+
+func (m *managerImpl) collectIntoAppenders(ctx context.Context, business, internal SnapshotAppender, includeInternal bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mutex.RLock()
+	collectors := append([]Collector(nil), m.collectors...)
+	m.mutex.RUnlock()
+
+	if includeInternal {
+		if err := m.internal.CollectTo(internal); err != nil {
+			return fmt.Errorf("collector %q: %w", m.internal.Name(), err)
+		}
 	}
 
 	for _, collector := range collectors {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		if fast, ok := collector.(SnapshotCollector); ok {
-			if err := fast.CollectTo(businessAppender); err != nil {
-				return nil, fmt.Errorf("collector %q: %w", collector.Name(), err)
+			if err := fast.CollectTo(business); err != nil {
+				return fmt.Errorf("collector %q: %w", collector.Name(), err)
 			}
 		} else {
-			if err := adaptLegacyMetrics(ctx, businessAppender, collector.Collect()); err != nil {
-				return nil, fmt.Errorf("collector %q: %w", collector.Name(), err)
+			if err := adaptLegacyMetrics(ctx, business, collector.Collect()); err != nil {
+				return fmt.Errorf("collector %q: %w", collector.Name(), err)
 			}
 		}
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	return builder.Finish()
+	return nil
 }
 
 // writeMetrics sends collected metrics to remote write endpoint

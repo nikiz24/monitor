@@ -218,7 +218,7 @@ func TestBuiltInCollectorsProvidePrivateCapacityHints(t *testing.T) {
 		if err := collector.CollectTo(appender); err != nil {
 			t.Fatal(err)
 		}
-		want := snapshotCapacityHint{sampleCount: 2}
+		want := snapshotCapacityHint{sampleCount: 2, familyCount: 2}
 		if appender.reserveCalls != 1 || appender.capacityHint != want {
 			t.Fatalf("counter capacity hint = %#v in %d calls, want %#v once", appender.capacityHint, appender.reserveCalls, want)
 		}
@@ -235,6 +235,7 @@ func TestBuiltInCollectorsProvidePrivateCapacityHints(t *testing.T) {
 		}
 		want := snapshotCapacityHint{
 			sampleCount:         2,
+			familyCount:         1,
 			labelCount:          4,
 			labelDataBytes:      37,
 			maxSampleLabels:     2,
@@ -251,7 +252,7 @@ func TestBuiltInCollectorsProvidePrivateCapacityHints(t *testing.T) {
 		if err := collector.CollectTo(appender); err != nil {
 			t.Fatal(err)
 		}
-		want := snapshotCapacityHint{sampleCount: 10}
+		want := snapshotCapacityHint{sampleCount: 10, familyCount: 10}
 		if appender.reserveCalls != 1 || appender.capacityHint != want {
 			t.Fatalf("system capacity hint = %#v in %d calls, want %#v once", appender.capacityHint, appender.reserveCalls, want)
 		}
@@ -507,19 +508,19 @@ func TestLabeledCounterSnapshotCapacityHintTracksLifecycle(t *testing.T) {
 	collector.Inc("requests_total", "method", "GET", "route", "/v1")
 	collector.Inc("requests_total", "status", "200")
 	assertLabeledCounterSnapshotCapacityHint(t, collector, snapshotCapacityHint{
-		sampleCount: 2, labelCount: 3, labelDataBytes: 26,
+		sampleCount: 2, familyCount: 1, labelCount: 3, labelDataBytes: 26,
 		maxSampleLabels: 2, maxSampleLabelBytes: 17,
 	})
 
 	collector.Inc("requests_total", "method", "GET", "route", "/v1")
 	assertLabeledCounterSnapshotCapacityHint(t, collector, snapshotCapacityHint{
-		sampleCount: 2, labelCount: 3, labelDataBytes: 26,
+		sampleCount: 2, familyCount: 1, labelCount: 3, labelDataBytes: 26,
 		maxSampleLabels: 2, maxSampleLabelBytes: 17,
 	})
 
 	collector.Delete("requests_total", "method", "GET", "route", "/v1")
 	assertLabeledCounterSnapshotCapacityHint(t, collector, snapshotCapacityHint{
-		sampleCount: 1, labelCount: 1, labelDataBytes: 9,
+		sampleCount: 1, familyCount: 1, labelCount: 1, labelDataBytes: 9,
 		maxSampleLabels: 1, maxSampleLabelBytes: 9,
 	})
 
@@ -528,7 +529,7 @@ func TestLabeledCounterSnapshotCapacityHintTracksLifecycle(t *testing.T) {
 	collector.SetTTL(time.Second)
 	collector.ForceCleanup()
 	assertLabeledCounterSnapshotCapacityHint(t, collector, snapshotCapacityHint{
-		sampleCount: 1, labelCount: 1, labelDataBytes: 9,
+		sampleCount: 1, familyCount: 1, labelCount: 1, labelDataBytes: 9,
 		maxSampleLabels: 1, maxSampleLabelBytes: 9,
 	})
 
@@ -541,7 +542,7 @@ func TestLabeledCounterSnapshotCapacityHintTracksLifecycle(t *testing.T) {
 	collector.SetMaxSeries(1)
 	collector.ForceCleanup()
 	assertLabeledCounterSnapshotCapacityHint(t, collector, snapshotCapacityHint{
-		sampleCount: 1, labelCount: 3, labelDataBytes: 9,
+		sampleCount: 1, familyCount: 1, labelCount: 3, labelDataBytes: 9,
 		maxSampleLabels: 3, maxSampleLabelBytes: 9,
 	})
 
@@ -559,7 +560,7 @@ func TestLabeledCounterSnapshotCapacityHintRemainsConservativeAfterDeletingForme
 	collector.Delete("requests_total", "alpha", "1111", "beta", "2222", "gamma", "3333", "delta", "4444")
 
 	want := snapshotCapacityHint{
-		sampleCount: 2, labelCount: 3, labelDataBytes: 25,
+		sampleCount: 2, familyCount: 1, labelCount: 3, labelDataBytes: 25,
 		maxSampleLabels: 3, maxSampleLabelBytes: 25,
 	}
 	assertLabeledCounterSnapshotCapacityHint(t, collector, want)

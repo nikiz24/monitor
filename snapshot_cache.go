@@ -6,8 +6,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"golang.org/x/sync/singleflight"
 )
 
 var (
@@ -52,10 +50,26 @@ type snapshotLease struct {
 	retired         bool // guarded by the owning snapshotCache.mu
 }
 
+type snapshotBuildCall struct {
+	ctx       context.Context
+	cancel    context.CancelCauseFunc
+	done      chan struct{}
+	result    *cachedSnapshot
+	err       error
+	waiters   int
+	accepting bool
+	completed bool
+}
+
+type snapshotBuildCoordinator struct {
+	mu      sync.Mutex
+	current *snapshotBuildCall
+}
+
 type snapshotCache struct {
 	ttl                time.Duration
 	build              func(context.Context) (*snapshot, error)
-	group              singleflight.Group
+	buildCoordinator   snapshotBuildCoordinator
 	current            atomic.Pointer[cachedSnapshot]
 	mu                 sync.Mutex
 	retiredGenerations int         // guarded by mu
@@ -112,64 +126,183 @@ func (c *snapshotCache) Get(ctx context.Context, consumer cacheConsumer) (*cache
 		}
 	}
 
-	result := c.group.DoChan("snapshot", func() (any, error) {
-		c.buildGate.RLock()
-		if c.closed {
-			c.buildGate.RUnlock()
-			return nil, context.Canceled
-		}
-		if current := c.current.Load(); current != nil && c.now().Before(current.expiresAt) {
-			c.buildGate.RUnlock()
-			return current, nil
-		}
-		c.builds.Add(1)
-		onBuildError := c.onBuildError
-		onBuildResult := c.onBuildResult
-		c.buildGate.RUnlock()
-		defer c.builds.Done()
-
-		started := time.Now()
-		built, err := c.build(c.ctx)
+	for {
+		call, waiter, start, err := c.joinBuild()
 		if err != nil {
-			if onBuildResult != nil {
-				onBuildResult(built, err, time.Since(started))
-			}
-			if onBuildError != nil {
-				onBuildError(err)
-			}
 			return nil, err
 		}
-		published, err := c.publish(built)
-		if errors.Is(err, ErrRetiredPayloadBusy) {
-			publishErr := &snapshotPublishError{snapshot: built, cause: err}
-			if onBuildResult != nil {
-				onBuildResult(built, publishErr, time.Since(started))
-			}
-			if onBuildError != nil {
-				// Never hand the rejected snapshot to an asynchronous reporter.
-				onBuildError(publishErr.cause)
-			}
-			return nil, publishErr
+		if start {
+			go c.runBuild(call)
 		}
-		if onBuildResult != nil {
-			onBuildResult(built, err, time.Since(started))
+		result, err, retry := c.awaitBuild(ctx, call, waiter)
+		if !retry {
+			return result, err
 		}
-		if err != nil {
-			if onBuildError != nil {
-				onBuildError(err)
+	}
+}
+
+func (c *snapshotCache) joinBuild() (*snapshotBuildCall, bool, bool, error) {
+	c.buildGate.RLock()
+	defer c.buildGate.RUnlock()
+	if c.closed {
+		return nil, false, false, context.Canceled
+	}
+
+	coordinator := &c.buildCoordinator
+	coordinator.mu.Lock()
+	defer coordinator.mu.Unlock()
+	if call := coordinator.current; call != nil {
+		if !call.accepting {
+			return call, false, false, nil
+		}
+		call.waiters++
+		return call, true, false, nil
+	}
+
+	ctx, cancel := context.WithCancelCause(c.ctx)
+	call := &snapshotBuildCall{
+		ctx:       ctx,
+		cancel:    cancel,
+		done:      make(chan struct{}),
+		waiters:   1,
+		accepting: true,
+	}
+	coordinator.current = call
+	c.builds.Add(1)
+	return call, true, true, nil
+}
+
+func (c *snapshotCache) awaitBuild(ctx context.Context, call *snapshotBuildCall, waiter bool) (*cachedSnapshot, error, bool) {
+	if !waiter {
+		select {
+		case <-ctx.Done():
+			return nil, context.Cause(ctx), false
+		case <-call.done:
+			if cause := context.Cause(ctx); cause != nil {
+				return nil, cause, false
 			}
+			return nil, nil, true
 		}
-		return published, err
-	})
+	}
 
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
-	case result := <-result:
-		if result.Err != nil {
-			return nil, result.Err
+		c.leaveBuild(call, context.Cause(ctx))
+		return nil, context.Cause(ctx), false
+	case <-call.done:
+		result, err := c.leaveBuild(call, nil)
+		return result, err, false
+	}
+}
+
+func (c *snapshotCache) leaveBuild(call *snapshotBuildCall, cause error) (*cachedSnapshot, error) {
+	coordinator := &c.buildCoordinator
+	coordinator.mu.Lock()
+	defer coordinator.mu.Unlock()
+	result, err := call.result, call.err
+	call.waiters--
+	if call.waiters == 0 && !call.completed && call.accepting {
+		call.accepting = false
+		call.cancel(cause)
+	}
+	if call.waiters == 0 && call.completed {
+		call.result = nil
+		call.err = nil
+	}
+	return result, err
+}
+
+func (c *snapshotCache) runBuild(call *snapshotBuildCall) {
+	defer c.builds.Done()
+
+	c.buildGate.RLock()
+	if c.closed {
+		c.buildGate.RUnlock()
+		c.finishBuild(call, nil, context.Canceled)
+		return
+	}
+	if current := c.current.Load(); current != nil && c.now().Before(current.expiresAt) {
+		c.buildGate.RUnlock()
+		c.finishBuild(call, current, nil)
+		return
+	}
+	build := c.build
+	onBuildError := c.onBuildError
+	onBuildResult := c.onBuildResult
+	c.buildGate.RUnlock()
+
+	started := time.Now()
+	built, err := build(call.ctx)
+	var published *cachedSnapshot
+	if err == nil {
+		published, err = c.publishBuild(call, built)
+	}
+	if errors.Is(err, ErrRetiredPayloadBusy) {
+		err = &snapshotPublishError{snapshot: built, cause: err}
+	}
+	if onBuildResult != nil {
+		onBuildResult(built, err, time.Since(started))
+	}
+	if err != nil && onBuildError != nil && c.shouldReportBuildError(call) {
+		var publishErr *snapshotPublishError
+		if errors.As(err, &publishErr) {
+			// Never hand the rejected snapshot to an asynchronous reporter.
+			onBuildError(publishErr.cause)
+		} else {
+			onBuildError(err)
 		}
-		return result.Val.(*cachedSnapshot), nil
+	}
+	if publishErr, ok := err.(*snapshotPublishError); ok {
+		c.finishBuild(call, nil, publishErr)
+		return
+	}
+	c.finishBuild(call, published, err)
+}
+
+func (c *snapshotCache) publishBuild(call *snapshotBuildCall, built *snapshot) (*cachedSnapshot, error) {
+	c.buildGate.RLock()
+	defer c.buildGate.RUnlock()
+	if c.closed {
+		return nil, context.Canceled
+	}
+
+	coordinator := &c.buildCoordinator
+	coordinator.mu.Lock()
+	defer coordinator.mu.Unlock()
+	if !call.accepting {
+		return nil, context.Cause(call.ctx)
+	}
+	if cause := context.Cause(call.ctx); cause != nil {
+		return nil, cause
+	}
+	return c.publishOpen(built)
+}
+
+func (c *snapshotCache) shouldReportBuildError(call *snapshotBuildCall) bool {
+	coordinator := &c.buildCoordinator
+	coordinator.mu.Lock()
+	defer coordinator.mu.Unlock()
+	return call.accepting
+}
+
+func (c *snapshotCache) finishBuild(call *snapshotBuildCall, result *cachedSnapshot, err error) {
+	coordinator := &c.buildCoordinator
+	coordinator.mu.Lock()
+	cancel := call.accepting
+	call.result = result
+	call.err = err
+	call.completed = true
+	close(call.done)
+	if call.waiters == 0 {
+		call.result = nil
+		call.err = nil
+	}
+	if coordinator.current == call {
+		coordinator.current = nil
+	}
+	coordinator.mu.Unlock()
+	if cancel {
+		call.cancel(context.Canceled)
 	}
 }
 
@@ -196,7 +329,10 @@ func (c *snapshotCache) publish(built *snapshot) (*cachedSnapshot, error) {
 	if c.closed {
 		return nil, context.Canceled
 	}
+	return c.publishOpen(built)
+}
 
+func (c *snapshotCache) publishOpen(built *snapshot) (*cachedSnapshot, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	current := c.current.Load()

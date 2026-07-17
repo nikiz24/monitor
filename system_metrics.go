@@ -83,7 +83,7 @@ func (s *SystemMetricsCollector) collectTo(appendSample systemSampleAppender) er
 func (s *SystemMetricsCollector) CollectTo(app SnapshotAppender) error {
 	if capacityAppender, ok := app.(snapshotCapacityAppender); ok {
 		// RSS and FD samples are optional; reserve only the unconditional lower bound.
-		if err := capacityAppender.reserveSnapshotCapacity(snapshotCapacityHint{sampleCount: 10}); err != nil {
+		if err := capacityAppender.reserveSnapshotCapacity(snapshotCapacityHint{sampleCount: 10, familyCount: 10}); err != nil {
 			return err
 		}
 	}

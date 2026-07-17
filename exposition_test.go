@@ -173,6 +173,148 @@ func TestEncodeOfficialHistogramRoundTrip(t *testing.T) {
 	}
 }
 
+func TestEncodeExpositionExpandsSourceLabelsForScalarAndHistogram(t *testing.T) {
+	builder, err := newSnapshotBuilder(snapshotBuildConfig{
+		capturedAt:   time.Unix(1_700_000_000, 0),
+		namespace:    "app",
+		subsystem:    "prod",
+		commonLabels: []snapshotLabel{{Name: "zone", Value: "west"}},
+		maxBytes:     16 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceID, err := builder.internSourceLabelSet([]SnapshotLabel{
+		{Name: "source", Value: "worker-1"},
+		{Name: "_instance_", Value: "source-instance"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appender := sourceSnapshotAppender{builder: builder, sourceLabelSetID: sourceID}
+	labels := []SnapshotLabel{{Name: "route", Value: "/v1"}}
+	if err := appender.AppendScalar("requests", Gauge, 3, labels); err != nil {
+		t.Fatal(err)
+	}
+	if err := appender.AppendHistogram("latency", testClassicHistogram(2, false), labels); err != nil {
+		t.Fatal(err)
+	}
+	built, err := builder.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := encodeExposition(built, 16<<20); err != nil {
+		t.Fatal(err)
+	}
+
+	families := parseExposition(t, built.textPayload)
+	wantLabels := map[string]string{
+		"_instance_": "source-instance",
+		"route":      "/v1",
+		"source":     "worker-1",
+		"zone":       "west",
+	}
+	assertScalarFamily(t, families["app_prod_requests"], dto.MetricType_GAUGE, 3, wantLabels)
+	histogramFamily := families["app_prod_latency"]
+	if histogramFamily == nil || len(histogramFamily.Metric) != 1 {
+		t.Fatalf("histogram family = %#v, want one metric", histogramFamily)
+	}
+	if got := labelMap(histogramFamily.Metric[0]); !reflect.DeepEqual(got, wantLabels) {
+		t.Fatalf("histogram labels = %#v, want %#v", got, wantLabels)
+	}
+}
+
+func TestFamilyDTOWorkspaceSharesSourceLabelPairsAcrossSamples(t *testing.T) {
+	builder, err := newSnapshotBuilder(snapshotBuildConfig{namespace: "app", subsystem: "prod", maxBytes: 16 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceID, err := builder.internSourceLabelSet([]SnapshotLabel{{Name: "source", Value: "worker-1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appender := sourceSnapshotAppender{builder: builder, sourceLabelSetID: sourceID}
+	for index, route := range []string{"/a", "/b"} {
+		if err := appender.AppendScalar("requests", Gauge, float64(index), []SnapshotLabel{{Name: "route", Value: route}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	built, err := builder.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, plan, err := validateAndEstimateExposition(built)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace := newFamilyDTOWorkspace(plan)
+	family, err := snapshotFamilyDTO(&workspace, built, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := metricLabelPairByName(family.Metric[0], "source")
+	second := metricLabelPairByName(family.Metric[1], "source")
+	if first == nil || second == nil || first != second {
+		t.Fatalf("source LabelPair pointers = %p and %p, want one shared struct", first, second)
+	}
+}
+
+func metricLabelPairByName(metric *dto.Metric, name string) *dto.LabelPair {
+	for _, pair := range metric.Label {
+		if pair.GetName() == name {
+			return pair
+		}
+	}
+	return nil
+}
+
+func TestEncodeExpositionRejectsMalformedSourceLabelBacking(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*snapshot)
+		want   error
+	}{
+		{
+			name: "sample ID",
+			mutate: func(value *snapshot) {
+				value.Samples[0].SourceLabelSetID = 2
+			},
+		},
+		{
+			name: "set range",
+			mutate: func(value *snapshot) {
+				value.SourceLabelSets[0].LabelStart = math.MaxUint32
+			},
+		},
+		{
+			name: "business conflict",
+			mutate: func(value *snapshot) {
+				value.SourceLabels[0].Name = "route"
+			},
+			want: ErrLabelConflict,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			value := directScalarExpositionSnapshot()
+			value.SourceLabelSets = []snapshotLabelSet{{LabelCount: 1}}
+			value.SourceLabels = []snapshotLabel{{Name: "source", Value: "worker-1"}}
+			value.Samples[0].SourceLabelSetID = 1
+			test.mutate(value)
+			err := encodeExposition(value, 16<<20)
+			if err == nil {
+				t.Fatal("malformed source backing encoded successfully")
+			}
+			if test.want != nil && !errors.Is(err, test.want) {
+				t.Fatalf("error = %v, want %v", err, test.want)
+			}
+			if !strings.Contains(err.Error(), "source") && test.want == nil {
+				t.Fatalf("error = %q, want source context", err)
+			}
+		})
+	}
+}
+
 func TestEncodeExpositionPreservesSpecialFloatValues(t *testing.T) {
 	builder, err := newSnapshotBuilder(snapshotBuildConfig{
 		capturedAt: time.Unix(1_700_000_000, 0),
@@ -241,6 +383,22 @@ func TestEncodeExpositionIsDeterministic(t *testing.T) {
 			t.Fatalf("missing ordered fragment %q in:\n%s", fragment, forward.textPayload)
 		}
 		offset += index + len(fragment)
+	}
+}
+
+func TestEncodeExpositionValidatesCanonicalExactlyOnce(t *testing.T) {
+	value := directScalarExpositionSnapshot()
+	validationCalls := 0
+	ops := defaultExpositionOps
+	ops.validateCanonical = func(value *snapshot) error {
+		validationCalls++
+		return validateCanonicalSnapshot(value)
+	}
+	if err := encodeExpositionWithOps(value, 16<<20, ops); err != nil {
+		t.Fatal(err)
+	}
+	if validationCalls != 1 {
+		t.Fatalf("canonical validator calls = %d, want 1", validationCalls)
 	}
 }
 
