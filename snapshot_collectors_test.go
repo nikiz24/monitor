@@ -252,7 +252,7 @@ func TestBuiltInCollectorsProvidePrivateCapacityHints(t *testing.T) {
 		if err := collector.CollectTo(appender); err != nil {
 			t.Fatal(err)
 		}
-		want := snapshotCapacityHint{sampleCount: 10, familyCount: 10}
+		want := snapshotCapacityHint{sampleCount: 14, familyCount: 14}
 		if appender.reserveCalls != 1 || appender.capacityHint != want {
 			t.Fatalf("system capacity hint = %#v in %d calls, want %#v once", appender.capacityHint, appender.reserveCalls, want)
 		}
@@ -805,8 +805,8 @@ func TestSystemMetricsCollectToMatchesLegacyFamilyTypes(t *testing.T) {
 	if !reflect.DeepEqual(directFamilies, legacyFamilies) {
 		t.Fatalf("direct family types = %#v, legacy = %#v", directFamilies, legacyFamilies)
 	}
-	if len(legacy) < 10 || len(legacy) > 12 {
-		t.Fatalf("system metric count = %d, want 10 required metrics plus optional RSS/FD", len(legacy))
+	if len(legacy) < 14 || len(legacy) > 16 {
+		t.Fatalf("system metric count = %d, want 14 required metrics plus optional RSS/FD", len(legacy))
 	}
 	legacyMetrics := collector.Collect()
 	for i := 1; i < len(legacyMetrics); i++ {

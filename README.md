@@ -309,6 +309,13 @@ _ = sys
 _ = heapInUse
 ```
 
+The system collector also exports container-aware process CPU metrics:
+
+- `process_cpu_seconds_total`: monotonic process user plus system CPU seconds.
+- `process_cpu_limit_cores`: cgroup v2 `cpu.max` or cgroup v1 quota, falling back to `GOMAXPROCS` when unlimited.
+- `process_cpu_usage_cores`: CPU-second delta divided by the sampling interval; `1.0` means one fully used core and values above `1.0` represent multi-core use.
+- `process_cpu_usage_percent`: usage normalized to the process CPU limit and capped to the `0-100` range.
+
 Advanced Remote Write DNS resolution remains optional:
 
 ```go

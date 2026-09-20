@@ -2,10 +2,12 @@ package monitor
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -14,35 +16,66 @@ import (
 // SystemMetricsCollector collects basic system metrics
 type SystemMetricsCollector struct {
 	BaseCollector
+
+	cpuMu                  sync.Mutex
+	readProcessCPUSeconds  func() (float64, error)
+	readProcessCPULimit    func() float64
+	now                    func() time.Time
+	lastCPUSeconds         float64
+	lastCPUUsageSeconds    float64
+	lastCPUUsageSampleTime time.Time
+	hasCPUUsageBaseline    bool
 }
 
 type systemSampleAppender func(name string, value float64, metricType MetricType) error
 
+type systemCPUSample struct {
+	collectedAt  time.Time
+	secondsTotal float64
+	limitCores   float64
+	usageCores   float64
+	usagePercent float64
+}
+
 // NewSystemMetricsCollector creates a new system metrics collector
 func NewSystemMetricsCollector(logger *zap.Logger) *SystemMetricsCollector {
+	return newSystemMetricsCollector(logger, platformProcessCPUSeconds, platformProcessCPULimitCores, time.Now)
+}
+
+func newSystemMetricsCollector(
+	logger *zap.Logger,
+	readCPUSeconds func() (float64, error),
+	readCPULimit func() float64,
+	now func() time.Time,
+) *SystemMetricsCollector {
 	return &SystemMetricsCollector{
-		BaseCollector: NewBaseCollector("system", logger),
+		BaseCollector:         NewBaseCollector("system", logger),
+		readProcessCPUSeconds: readCPUSeconds,
+		readProcessCPULimit:   readCPULimit,
+		now:                   now,
 	}
 }
 
 // Collect implements Collector interface
 func (s *SystemMetricsCollector) Collect() []Metric {
-	now := time.Now()
 	var metrics []Metric
-	_ = s.collectTo(func(name string, value float64, metricType MetricType) error {
+	collectedAt, _ := s.collectTo(func(name string, value float64, metricType MetricType) error {
 		metrics = append(metrics, Metric{
 			Name:       name,
 			Value:      value,
 			Labels:     map[string]string{},
 			MetricType: metricType,
-			Timestamp:  now,
 		})
 		return nil
 	})
+	for index := range metrics {
+		metrics[index].Timestamp = collectedAt
+	}
 	return metrics
 }
 
-func (s *SystemMetricsCollector) collectTo(appendSample systemSampleAppender) error {
+func (s *SystemMetricsCollector) collectTo(appendSample systemSampleAppender) (time.Time, error) {
+	cpu := s.sampleCPU()
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	samples := []struct {
@@ -60,36 +93,99 @@ func (s *SystemMetricsCollector) collectTo(appendSample systemSampleAppender) er
 		{name: "goroutines_num", value: float64(runtime.NumGoroutine()), metricType: Gauge},
 		{name: "gc_runs_total", value: float64(ms.NumGC), metricType: Counter},
 		{name: "gc_pause_total_ns", value: float64(ms.PauseTotalNs), metricType: Counter},
+		{name: "process_cpu_seconds_total", value: cpu.secondsTotal, metricType: Counter},
+		{name: "process_cpu_limit_cores", value: cpu.limitCores, metricType: Gauge},
+		{name: "process_cpu_usage_cores", value: cpu.usageCores, metricType: Gauge},
+		{name: "process_cpu_usage_percent", value: cpu.usagePercent, metricType: Gauge},
 	}
 	for _, sample := range samples {
 		if err := appendSample(sample.name, sample.value, sample.metricType); err != nil {
-			return err
+			return cpu.collectedAt, err
 		}
 	}
 	if rss := getProcessRSS(); rss > 0 {
 		if err := appendSample("memory_rss_bytes", float64(rss), Gauge); err != nil {
-			return err
+			return cpu.collectedAt, err
 		}
 	}
 	if fdCount := getOpenFileDescriptors(); fdCount > 0 {
 		if err := appendSample("file_descriptors_num", float64(fdCount), Gauge); err != nil {
-			return err
+			return cpu.collectedAt, err
 		}
 	}
-	return nil
+	return cpu.collectedAt, nil
+}
+
+func (s *SystemMetricsCollector) sampleCPU() systemCPUSample {
+	s.cpuMu.Lock()
+	defer s.cpuMu.Unlock()
+
+	readCPULimit := s.readProcessCPULimit
+	if readCPULimit == nil {
+		readCPULimit = platformProcessCPULimitCores
+	}
+	readCPUSeconds := s.readProcessCPUSeconds
+	if readCPUSeconds == nil {
+		readCPUSeconds = platformProcessCPUSeconds
+	}
+	now := s.now
+	if now == nil {
+		now = time.Now
+	}
+
+	limitCores := readCPULimit()
+	if limitCores <= 0 || math.IsNaN(limitCores) || math.IsInf(limitCores, 0) {
+		limitCores = float64(runtime.GOMAXPROCS(0))
+	}
+
+	usageCores := 0.0
+	observedCPUSeconds, err := readCPUSeconds()
+	collectedAt := now()
+	if err == nil && observedCPUSeconds >= 0 && !math.IsNaN(observedCPUSeconds) && !math.IsInf(observedCPUSeconds, 0) {
+		if observedCPUSeconds > s.lastCPUSeconds {
+			s.lastCPUSeconds = observedCPUSeconds
+		}
+		if !s.hasCPUUsageBaseline {
+			s.lastCPUUsageSampleTime = collectedAt
+			s.lastCPUUsageSeconds = s.lastCPUSeconds
+			s.hasCPUUsageBaseline = true
+		} else if collectedAt.After(s.lastCPUUsageSampleTime) {
+			usageCores = (s.lastCPUSeconds - s.lastCPUUsageSeconds) /
+				collectedAt.Sub(s.lastCPUUsageSampleTime).Seconds()
+			s.lastCPUUsageSampleTime = collectedAt
+			s.lastCPUUsageSeconds = s.lastCPUSeconds
+		}
+	}
+	if usageCores < 0 || math.IsNaN(usageCores) || math.IsInf(usageCores, 0) {
+		usageCores = 0
+	}
+
+	usagePercent := usageCores / limitCores * 100
+	if usagePercent > 100 {
+		usagePercent = 100
+	}
+
+	return systemCPUSample{
+		collectedAt:  collectedAt,
+		secondsTotal: s.lastCPUSeconds,
+		limitCores:   limitCores,
+		usageCores:   usageCores,
+		usagePercent: usagePercent,
+	}
 }
 
 // CollectTo appends system metrics directly to a snapshot.
 func (s *SystemMetricsCollector) CollectTo(app SnapshotAppender) error {
 	if capacityAppender, ok := app.(snapshotCapacityAppender); ok {
 		// RSS and FD samples are optional; reserve only the unconditional lower bound.
-		if err := capacityAppender.reserveSnapshotCapacity(snapshotCapacityHint{sampleCount: 10, familyCount: 10}); err != nil {
+		if err := capacityAppender.reserveSnapshotCapacity(snapshotCapacityHint{sampleCount: 14, familyCount: 14}); err != nil {
 			return err
 		}
 	}
-	return s.collectTo(func(name string, value float64, metricType MetricType) error {
+	_, err := s.collectTo(func(name string, value float64, metricType MetricType) error {
 		return app.AppendScalar(name, metricType, value, nil)
 	})
+	return err
 }
 
 // RegisterSystemMetricsCollector registers the system metrics collector with the global monitor
