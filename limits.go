@@ -58,12 +58,15 @@ type collectorRegistrationToken struct {
 	limited                 bool
 	reserveInternalFamilies bool
 	labelNames              []string
+	remoteWriteWake         chan time.Time
 }
 
 type collectorRegistrations struct {
 	limited   *collectorRegistrationToken
 	push      map[*collectorRegistrationToken]struct{}
 	labelRefs map[string]int
+	// Published lists are immutable so metric writes can notify without taking a lock.
+	remoteWriteWakes atomic.Pointer[[]chan time.Time]
 }
 
 type seriesReservationPlan struct {
@@ -323,6 +326,9 @@ func commitCollectorBinding(registrations *collectorRegistrations, token *collec
 		}
 		registrations.push[token] = struct{}{}
 	}
+	if token.remoteWriteWake != nil {
+		registrations.updateRemoteWriteWakes()
+	}
 	if len(token.labelNames) == 0 {
 		return
 	}
@@ -340,6 +346,9 @@ func unregisterCollectorBinding(registrations *collectorRegistrations, token *co
 			return false
 		}
 		registrations.limited = nil
+		if token.remoteWriteWake != nil {
+			registrations.updateRemoteWriteWakes()
+		}
 		releaseCollectorLabelRefs(registrations, token)
 		return true
 	}
@@ -350,8 +359,36 @@ func unregisterCollectorBinding(registrations *collectorRegistrations, token *co
 	if len(registrations.push) == 0 {
 		registrations.push = nil
 	}
+	if token.remoteWriteWake != nil {
+		registrations.updateRemoteWriteWakes()
+	}
 	releaseCollectorLabelRefs(registrations, token)
 	return false
+}
+
+func (r *collectorRegistrations) updateRemoteWriteWakes() {
+	var wakes []chan time.Time
+	if r.limited != nil && r.limited.remoteWriteWake != nil {
+		wakes = append(wakes, r.limited.remoteWriteWake)
+	}
+	for token := range r.push {
+		if token.remoteWriteWake != nil {
+			wakes = append(wakes, token.remoteWriteWake)
+		}
+	}
+	if len(wakes) == 0 {
+		r.remoteWriteWakes.Store(nil)
+		return
+	}
+	r.remoteWriteWakes.Store(&wakes)
+}
+
+func (r *collectorRegistrations) notifyRemoteWrite() {
+	if wakes := r.remoteWriteWakes.Load(); wakes != nil {
+		for _, wake := range *wakes {
+			signalRemoteWrite(wake)
+		}
+	}
 }
 
 func releaseCollectorLabelRefs(registrations *collectorRegistrations, token *collectorRegistrationToken) {

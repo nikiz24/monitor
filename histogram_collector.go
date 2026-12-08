@@ -212,25 +212,13 @@ func (h *HistogramCollector) tryRegisterHistogram(name string, buckets []float64
 	h.histograms[name] = replacement
 	h.mutex.Unlock()
 	releaseSeriesReservation(&abortedReservation)
+	h.registrations.notifyRemoteWrite()
 	return nil
 }
 
 // Observe records a value in a histogram.
 func (h *HistogramCollector) Observe(name string, value float64) {
-	if h.reserveInternalFamilies.Load() {
-		if err := validateBusinessMetricFamily(name); err != nil {
-			reportGlobalMetricError(err)
-			return
-		}
-	}
-	h.mutex.RLock()
-	histogram, exists := h.histograms[name]
-	h.mutex.RUnlock()
-	if exists {
-		histogram.metric.Observe(value)
-		return
-	}
-	if err := h.tryObserveMissing(name, value); err != nil {
+	if err := h.tryObserve(name, value); err != nil {
 		reportGlobalMetricError(err)
 	}
 }
@@ -246,9 +234,11 @@ func (h *HistogramCollector) tryObserve(name string, value float64) error {
 	h.mutex.RUnlock()
 	if exists {
 		histogram.metric.Observe(value)
-		return nil
+	} else if err := h.tryObserveMissing(name, value); err != nil {
+		return err
 	}
-	return h.tryObserveMissing(name, value)
+	h.registrations.notifyRemoteWrite()
+	return nil
 }
 
 func (h *HistogramCollector) tryObserveMissing(name string, value float64) error {

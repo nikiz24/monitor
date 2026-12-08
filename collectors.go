@@ -147,20 +147,7 @@ func (c *CounterCollector) reservationPlansLocked() []seriesReservationPlan {
 
 // Inc increments a counter by 1
 func (c *CounterCollector) Inc(name string) {
-	if c.reserveInternalFamilies.Load() {
-		if err := validateBusinessMetricFamily(name); err != nil {
-			reportGlobalMetricError(err)
-			return
-		}
-	}
-	c.mutex.RLock()
-	counter, exists := c.counters[name]
-	c.mutex.RUnlock()
-	if exists {
-		counter.value.Add(1)
-		return
-	}
-	if err := c.addMissing(name, 1); err != nil {
+	if err := c.add(name, 1); err != nil {
 		reportGlobalMetricError(err)
 	}
 }
@@ -212,9 +199,11 @@ func (c *CounterCollector) add(name string, delta int64) error {
 	c.mutex.RUnlock()
 	if exists {
 		counter.value.Add(delta)
-		return nil
+	} else if err := c.addMissing(name, delta); err != nil {
+		return err
 	}
-	return c.addMissing(name, delta)
+	c.registrations.notifyRemoteWrite()
+	return nil
 }
 
 func (c *CounterCollector) addMissing(name string, delta int64) error {
@@ -324,6 +313,7 @@ func (c *CounterCollector) trySet(name string, value int64) error {
 	c.mutex.Lock()
 	c.types[name] = Gauge
 	c.mutex.Unlock()
+	c.registrations.notifyRemoteWrite()
 	return nil
 }
 
@@ -584,6 +574,7 @@ func (c *LabeledCounterCollector) tryUpdate(metricName string, value float64, me
 			valueEntry.add(value, metricType)
 		}
 		valueEntry.lastUpdated.Store(now)
+		c.registrations.notifyRemoteWrite()
 		return nil
 	}
 
@@ -600,6 +591,7 @@ func (c *LabeledCounterCollector) tryUpdate(metricName string, value float64, me
 			valueEntry.add(value, metricType)
 		}
 		valueEntry.lastUpdated.Store(now)
+		c.registrations.notifyRemoteWrite()
 		return nil
 	}
 	if err := c.validateMissingLabelPairsLocked(metricName, labels); err != nil {
@@ -631,6 +623,7 @@ func (c *LabeledCounterCollector) tryUpdate(metricName string, value float64, me
 			existing.add(value, metricType)
 		}
 		existing.lastUpdated.Store(now)
+		c.registrations.notifyRemoteWrite()
 		return nil
 	}
 	c.setValueEntryLocked(metricName, labelHash, valueEntry)
@@ -642,6 +635,7 @@ func (c *LabeledCounterCollector) tryUpdate(metricName string, value float64, me
 		valueEntry.add(value, metricType)
 	}
 	valueEntry.lastUpdated.Store(now)
+	c.registrations.notifyRemoteWrite()
 	return nil
 }
 
@@ -709,6 +703,7 @@ func (c *LabeledCounterCollector) dec(metricName string, labels []string) error 
 	if exists {
 		valueEntry.add(-1, Counter)
 		valueEntry.lastUpdated.Store(time.Now().UnixNano())
+		c.registrations.notifyRemoteWrite()
 		return nil
 	}
 
@@ -720,6 +715,7 @@ func (c *LabeledCounterCollector) dec(metricName string, labels []string) error 
 	if exists {
 		valueEntry.add(-1, Counter)
 		valueEntry.lastUpdated.Store(time.Now().UnixNano())
+		c.registrations.notifyRemoteWrite()
 		return nil
 	}
 	return c.validateMissingLabelPairsLocked(metricName, labels)
@@ -763,6 +759,7 @@ func (c *LabeledCounterCollector) tryDelete(metricName string, labels []string) 
 	c.mutex.Unlock()
 	if removed != nil {
 		releaseSeriesReservation(&removed.reservation)
+		c.registrations.notifyRemoteWrite()
 		return nil
 	}
 
@@ -773,6 +770,7 @@ func (c *LabeledCounterCollector) tryDelete(metricName string, labels []string) 
 	c.mutex.Unlock()
 	if removed != nil {
 		releaseSeriesReservation(&removed.reservation)
+		c.registrations.notifyRemoteWrite()
 		return nil
 	}
 	return c.validateMissingLabelPairsLocked(metricName, labels)

@@ -28,6 +28,9 @@ type Config struct {
 	// Remote write configuration
 	RemoteWriteURL      string
 	RemoteWriteInterval time.Duration
+	// RemoteWriteIdleInterval enables a longer interval between writes when metrics are idle.
+	// A positive value must exceed the effective RemoteWriteInterval. Zero uses fixed scheduling.
+	RemoteWriteIdleInterval time.Duration
 
 	// Instance information
 	InstanceIP   string
@@ -68,7 +71,7 @@ func DefaultConfig() Config {
 		Namespace:           "app",
 		Subsystem:           "prod",
 		ServiceName:         "service",
-		RemoteWriteInterval: 15 * time.Second,
+		RemoteWriteInterval: defaultRemoteWriteInterval,
 		InstanceIP:          ip,
 		CustomLabels:        make(map[string]string),
 	}
@@ -130,6 +133,8 @@ type managerImpl struct {
 	client            *promwrite.Client
 	clientMu          sync.RWMutex
 	remoteWriteBusy   atomic.Bool
+	remoteWriteWake   chan time.Time
+	snapshotBuildGate chan struct{}
 	ctx               context.Context
 	cancel            context.CancelFunc
 	wg                sync.WaitGroup
@@ -175,6 +180,9 @@ type dnsCacheEntry struct {
 func NewManager(config Config) (Manager, error) {
 	if config.ServiceName == "" {
 		return nil, fmt.Errorf("service name cannot be empty")
+	}
+	if config.RemoteWriteIdleInterval != 0 && config.RemoteWriteIdleInterval <= pickDuration(config.RemoteWriteInterval, defaultRemoteWriteInterval) {
+		return nil, fmt.Errorf("RemoteWriteIdleInterval must be greater than the effective RemoteWriteInterval")
 	}
 
 	if err := validateMetricName(config.Namespace + "_" + config.Subsystem); err != nil {
@@ -269,6 +277,10 @@ func NewManager(config Config) (Manager, error) {
 			reserveInternalFamilies: exporterConfig != nil,
 		},
 	}
+	if config.RemoteWriteURL != "" && config.RemoteWriteIdleInterval > 0 {
+		mgr.remoteWriteWake = make(chan time.Time, 1)
+		mgr.registrationToken.remoteWriteWake = mgr.remoteWriteWake
+	}
 	mgr.registrationToken.labelNames = make([]string, len(commonLabels))
 	for i, label := range commonLabels {
 		mgr.registrationToken.labelNames[i] = label.Name
@@ -328,7 +340,7 @@ func NewManager(config Config) (Manager, error) {
 			mgr.exporterErrors = newExporterErrorDispatcher(config.ErrorHandler)
 		}
 		mgr.snapshotCache = newSnapshotCache(aggregationConfig.snapshotCacheTTL, func(ctx context.Context) (*snapshot, error) {
-			built, err := mgr.buildAggregatedSnapshotUnrecorded(ctx)
+			built, err := mgr.collectCanonicalSnapshot(ctx)
 			if err != nil {
 				mgr.internal.recordSnapshotEncoding(0, 0, err)
 				return nil, err
@@ -357,7 +369,7 @@ func NewManager(config Config) (Manager, error) {
 		}
 		mgr.exporterErrors = newExporterErrorDispatcher(config.ErrorHandler)
 		mgr.snapshotCache = newSnapshotCache(exporterConfig.SnapshotCacheTTL, func(ctx context.Context) (*snapshot, error) {
-			built, err := mgr.buildSnapshotUnrecorded(ctx)
+			built, err := mgr.collectCanonicalSnapshot(ctx)
 			if err != nil {
 				mgr.internal.recordSnapshotEncoding(0, 0, err)
 				return nil, err
@@ -372,6 +384,9 @@ func NewManager(config Config) (Manager, error) {
 		mgr.snapshotCache.onRequest = mgr.internal.recordCacheRequest
 		mgr.snapshotCache.onBuildError = mgr.reportExporterSnapshotError
 		mgr.snapshotCache.onBuildResult = mgr.internal.recordSnapshotBuild
+	}
+	if mgr.remoteWriteWake != nil && mgr.snapshotCache != nil {
+		mgr.snapshotBuildGate = make(chan struct{}, 1)
 	}
 	mgr.client = mgr.newRemoteWriteClient()
 	return mgr, nil
@@ -440,6 +455,7 @@ func (m *managerImpl) registerCollectorWithoutLogging(collector Collector) (bool
 	m.collectors = append(m.collectors, collector)
 	m.mutex.Unlock()
 	m.registrationMu.Unlock()
+	signalRemoteWrite(m.remoteWriteWake)
 	return true, nil
 }
 
@@ -523,30 +539,8 @@ func (m *managerImpl) Start() error {
 			m.config.Logger.Warn("Starting metrics manager without remote write URL")
 		}
 	} else {
-		// Periodic write loop
 		m.wg.Add(1)
-		go func() {
-			defer m.wg.Done()
-			interval := m.config.RemoteWriteInterval
-			if interval <= 0 {
-				interval = 15 * time.Second
-			}
-			ticker := time.NewTicker(interval)
-			defer ticker.Stop()
-
-			for {
-				select {
-				case <-ticker.C:
-					if err := m.writeMetrics(); err != nil {
-						if m.config.Logger != nil {
-							m.config.Logger.Error("Failed to write metrics", zap.Error(err))
-						}
-					}
-				case <-m.ctx.Done():
-					return
-				}
-			}
-		}()
+		go m.runRemoteWrite()
 	}
 
 	// DNS refresh loop
@@ -633,6 +627,22 @@ func (m *managerImpl) buildSnapshot(ctx context.Context) (built *snapshot, err e
 
 func (m *managerImpl) buildSnapshotUnrecorded(ctx context.Context) (*snapshot, error) {
 	return m.buildSnapshotWithProfile(ctx, false)
+}
+
+func (m *managerImpl) collectCanonicalSnapshot(ctx context.Context) (*snapshot, error) {
+	// Idle-mode pushes bypass the pull cache but still share its collection slot.
+	if m.snapshotBuildGate != nil {
+		select {
+		case m.snapshotBuildGate <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		defer func() { <-m.snapshotBuildGate }()
+	}
+	if m.aggregationConfig != nil {
+		return m.buildAggregatedSnapshotUnrecorded(ctx)
+	}
+	return m.buildSnapshotUnrecorded(ctx)
 }
 
 func (m *managerImpl) buildLegacyRemoteWriteSnapshot(ctx context.Context) (built *snapshot, err error) {
@@ -784,7 +794,7 @@ func (m *managerImpl) writeMetrics() error {
 	}
 
 	var current *snapshot
-	if m.snapshotCache != nil {
+	if m.snapshotCache != nil && m.remoteWriteWake == nil {
 		cached, release, err := m.snapshotCache.AcquireSnapshot(m.ctx, cachePush)
 		if err == nil {
 			defer release()
@@ -797,7 +807,7 @@ func (m *managerImpl) writeMetrics() error {
 			current = publishErr.snapshot
 		}
 	} else {
-		built, err := m.buildLegacyRemoteWriteSnapshot(m.ctx)
+		built, err := m.buildRemoteWriteSnapshot(m.ctx)
 		if err != nil {
 			return err
 		}

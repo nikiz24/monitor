@@ -45,6 +45,30 @@ func main() {
 }
 ```
 
+### Remote Write with a longer idle interval
+
+Set both intervals in `monitor.Config` to coalesce bursts of updates while
+retaining periodic samples during quiet periods.
+
+```go
+RemoteWriteInterval:     time.Second,
+RemoteWriteIdleInterval: time.Minute,
+```
+
+The first counter, gauge, or histogram update schedules a write after the
+short interval. Further updates in that window share the same write. With
+no updates, the next write is due one idle interval after the previous
+successful scheduled write. Collector registration also schedules an early write.
+System metrics, custom collectors, and aggregation sources are sampled at
+each write. Changes internal to those collectors or sources are picked up
+at the next scheduled write. Failed scheduled writes retry at the short
+interval.
+
+The idle interval must be larger than the effective write interval. Its zero
+value keeps fixed scheduling. With idle scheduling enabled, Remote Write
+collects a fresh snapshot for each write, including `ForceWrite`, and
+`/metrics` continues to use its pull snapshot cache.
+
 ## Prometheus pull exporter
 
 Set `PrometheusExporter` to enable pull. The following configuration enables

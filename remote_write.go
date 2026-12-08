@@ -8,10 +8,118 @@ import (
 	"time"
 
 	"github.com/eryajf/promwrite"
+	"go.uber.org/zap"
 )
+
+const defaultRemoteWriteInterval = 15 * time.Second
 
 // ErrRemoteWriteBusy reports that another Remote Write attempt is active.
 var ErrRemoteWriteBusy = errors.New("remote write already in progress")
+
+func signalRemoteWrite(wake chan time.Time) {
+	if wake == nil || len(wake) != 0 {
+		return
+	}
+	select {
+	case wake <- time.Now():
+	default:
+	}
+}
+
+func (m *managerImpl) runRemoteWrite() {
+	defer m.wg.Done()
+	interval := pickDuration(m.config.RemoteWriteInterval, defaultRemoteWriteInterval)
+	if m.remoteWriteWake != nil {
+		m.runIdleRemoteWrite(interval)
+		return
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			m.writeScheduledMetrics()
+		case <-m.ctx.Done():
+			return
+		}
+	}
+}
+
+func (m *managerImpl) runIdleRemoteWrite(interval time.Duration) {
+	idleInterval := m.config.RemoteWriteIdleInterval
+	nextWrite := time.Now().Add(idleInterval)
+	timer := time.NewTimer(time.Until(nextWrite))
+	defer timer.Stop()
+	wake := m.remoteWriteWake
+	for {
+		select {
+		case <-m.ctx.Done():
+			return
+		case updatedAt := <-wake:
+			// Keep the first update's deadline while more updates arrive.
+			wake = nil
+			if deadline := updatedAt.Add(interval); deadline.Before(nextWrite) {
+				nextWrite = deadline
+				timer.Reset(time.Until(nextWrite))
+			}
+		case <-timer.C:
+			// Updates before collection are covered by this write. Updates during
+			// collection or sending leave a signal for the next write.
+			select {
+			case <-m.remoteWriteWake:
+			default:
+			}
+			if m.ctx.Err() != nil {
+				return
+			}
+			delay := idleInterval
+			wake = m.remoteWriteWake
+			if err := m.writeScheduledMetrics(); err != nil {
+				delay = interval
+				wake = nil
+			}
+			nextWrite = time.Now().Add(delay)
+			timer.Reset(time.Until(nextWrite))
+		}
+	}
+}
+
+func (m *managerImpl) writeScheduledMetrics() error {
+	err := m.writeMetrics()
+	if err != nil && m.config.Logger != nil {
+		m.config.Logger.Error("Failed to write metrics", zap.Error(err))
+	}
+	return err
+}
+
+// Idle scheduling collects directly so activity following a pull scrape appears
+// in the next push, even if the pull snapshot is still cached.
+func (m *managerImpl) buildRemoteWriteSnapshot(ctx context.Context) (*snapshot, error) {
+	if m.remoteWriteWake != nil {
+		// A direct build must finish before Stop detaches its collectors.
+		m.lifecycleMu.Lock()
+		if m.stopping {
+			m.lifecycleMu.Unlock()
+			return nil, context.Canceled
+		}
+		m.wg.Add(1)
+		m.lifecycleMu.Unlock()
+		defer m.wg.Done()
+	}
+	if m.snapshotCache == nil {
+		return m.buildLegacyRemoteWriteSnapshot(ctx)
+	}
+	started := time.Now()
+	built, err := m.collectCanonicalSnapshot(ctx)
+	duration := time.Since(started)
+	m.internal.recordSnapshotBuild(built, err, duration)
+	if m.aggregationConfig != nil {
+		m.internal.recordAggregationBuild(built, err, duration)
+	}
+	m.reportExporterSnapshotError(err)
+	return built, err
+}
 
 type remoteWritePartialError struct {
 	Accepted    int
