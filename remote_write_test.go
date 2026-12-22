@@ -417,6 +417,81 @@ func TestRangeRemoteSeriesRejectsMalformedSourceLabelsBeforeYield(t *testing.T) 
 	}
 }
 
+func TestRemoteLabelBufferBatchReuse(t *testing.T) {
+	buf := remoteLabelBuffer{remaining: 10000, reuse: true}
+	fill := func() {
+		for i := range 10000 {
+			n := 2 + i%13
+			labels := buf.take(n)
+			if cap(labels) != n || len(labels) != n {
+				t.Fatalf("labels len/cap = %d/%d, want %d", len(labels), cap(labels), n)
+			}
+			labels[0].Value = "active"
+		}
+		buf.reset(10000)
+	}
+	fill()
+	if allocs, measured := measuredAllocsPerRun(10, fill); measured && allocs != 0 {
+		t.Fatalf("reusing blocks allocated %.1f times per batch", allocs)
+	}
+}
+
+func TestRemoteLabelBufferBoundsTailAllocation(t *testing.T) {
+	for _, reuse := range []bool{false, true} {
+		buf := remoteLabelBuffer{remaining: 32, reuse: reuse}
+		for range 31 {
+			buf.take(4)
+		}
+		buf.take(32)
+		if len(buf.free) != 0 || buf.remaining != 0 {
+			t.Fatalf("wide final series left %d unused labels, %d remaining series", len(buf.free), buf.remaining)
+		}
+		buf.reset(2)
+		buf.take(512)
+		buf.take(513)
+		if len(buf.free) != 0 || buf.remaining != 0 {
+			t.Fatalf("partial batch left %d unused labels, %d remaining series", len(buf.free), buf.remaining)
+		}
+	}
+}
+
+func TestRemoteLabelBufferDifferentBatchWidths(t *testing.T) {
+	buf := remoteLabelBuffer{remaining: 2, reuse: true}
+	for _, width := range []int{2, 16, 1025, 3} {
+		first := buf.take(width)
+		first[0].Value = "first"
+		second := buf.take(width)
+		second[0].Value = "second"
+		if len(first) != width || len(second) != width || first[0].Value != "first" {
+			t.Fatalf("incorrect or overlapping label slices at width %d", width)
+		}
+		buf.reset(2)
+	}
+}
+
+func TestRangeRemoteSeriesRetainedLabels(t *testing.T) {
+	snapshot := buildScalarSnapshot(t, 3000)
+	var retained []promwrite.TimeSeries
+	err := rangeRemoteSeries(snapshot, func(series promwrite.TimeSeries) error {
+		retained = append(retained, series)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := make(map[string]bool)
+	for _, series := range retained {
+		id := series.Labels[1].Value
+		if seen[id] {
+			t.Fatalf("overwritten labels for id %q", id)
+		}
+		seen[id] = true
+	}
+	if len(seen) != 3000 {
+		t.Fatalf("retained %d series, want 3000", len(seen))
+	}
+}
+
 func TestRemoteLabelsAllocatesExactlyOnceWithSourceLabels(t *testing.T) {
 	value := &snapshot{
 		CommonLabels:    []snapshotLabel{{Name: "middle", Value: "common"}},
@@ -436,7 +511,7 @@ func TestRemoteLabelsAllocatesExactlyOnceWithSourceLabels(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			var labels []promwrite.Label
 			allocs := testing.AllocsPerRun(1_000, func() {
-				labels = remoteLabelsValidated(value, sample, "app_test_metric", test.extra)
+				labels = (&remoteLabelBuffer{remaining: 1}).remoteLabelsValidated(value, sample, "app_test_metric", test.extra)
 			})
 			if allocs != 1 {
 				t.Fatalf("remoteLabels allocations = %.0f, want exactly 1", allocs)

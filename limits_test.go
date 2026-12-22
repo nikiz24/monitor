@@ -1892,7 +1892,7 @@ func assertLabeledCollectorRegistrationReleased(t *testing.T, collector *Labeled
 	collector.admissionMu.Lock()
 	defer collector.admissionMu.Unlock()
 	if collectorHasRegistrations(&collector.registrations) || collector.registrations.labelRefs != nil {
-		t.Fatalf("collector registration remains after manager detach: %+v", collector.registrations)
+		t.Fatalf("collector registration remains after manager detach: %+v", &collector.registrations)
 	}
 }
 

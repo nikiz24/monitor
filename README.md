@@ -176,6 +176,10 @@ additionally cannot use the fixed self-metric dimensions `result`, `kind`,
 other metric families. Duplicate labels and conflicts between custom and
 business labels are rejected.
 
+A labeled counter identifies a series by its metric name and set of label
+pairs. Updating, reading, or deleting a series accepts the pairs in any order.
+The SDK leaves the caller's label slice unchanged.
+
 When `PrometheusExporter` is enabled, the following 11 self-metric families are
 SDK-owned and cannot be registered by business collectors:
 
@@ -225,7 +229,9 @@ func (c *MyCollector) Collect() []monitor.Metric {
 Register global collectors with `monitor.RegisterCollector`, which returns any
 checked registration error. A custom manager also exposes
 `CheckedCollectorRegistrar.RegisterCollectorChecked` without changing the
-legacy `Manager` interface.
+legacy `Manager` interface. `GetMetrics` takes a copy of the collector list
+before calling `Collect`. A collector registered during a callback participates
+in the next collection.
 
 `SnapshotCollector` is the allocation-efficient fast path. Its `CollectTo`
 method receives a synchronous `SnapshotAppender`; the collector must not retain

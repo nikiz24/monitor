@@ -359,6 +359,21 @@ func BenchmarkLabeledCounterIncExistingSeries(b *testing.B) {
 	}
 }
 
+func BenchmarkLabeledCounterUnsortedExisting(b *testing.B) {
+	for _, n := range []int{2, 8, 9, 16, 29} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			c := NewLabeledCounterCollector("bench", nil)
+			_, reverse := testLabelOrders(n)
+			c.Inc("events", reverse...)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				c.Inc("events", reverse...)
+			}
+		})
+	}
+}
+
 func BenchmarkLabeledCounterSetExistingSeries(b *testing.B) {
 	collector := NewLabeledCounterCollector("bench", nil)
 	collector.Set("temperature", 1.5, "room", "lab")
@@ -367,6 +382,51 @@ func BenchmarkLabeledCounterSetExistingSeries(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		collector.Set("temperature", float64(i), "room", "lab")
+	}
+}
+
+func BenchmarkLabeledCounterEvictOne100000Series(b *testing.B) {
+	c := NewLabeledCounterCollector("bench", nil)
+	c.SetMaxSeries(100_000)
+	for i := range 100_000 {
+		c.Inc("events_total", "route", strconv.Itoa(i))
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		c.Inc("events_total", "route", strconv.Itoa(100_000+i))
+		c.ForceCleanup()
+	}
+}
+
+func BenchmarkLabeledCounterExpire100000Series(b *testing.B) {
+	for _, expired := range []int{80_000, 100_000} {
+		b.Run(strconv.Itoa(expired), func(b *testing.B) {
+			b.ReportAllocs()
+			for range b.N {
+				b.StopTimer()
+				c := NewLabeledCounterCollector("bench", nil)
+				c.SetMaxSeries(50_000)
+				c.SetTTL(time.Hour)
+				for i := range expired {
+					c.Inc("expired", "route", strconv.Itoa(i))
+				}
+				for _, bucket := range c.values["expired"] {
+					for _, v := range bucket {
+						v.lastUpdated.Store(0)
+					}
+				}
+				for i := expired; i < 100_000; i++ {
+					c.Inc("live", "route", strconv.Itoa(i))
+				}
+				b.StartTimer()
+				c.ForceCleanup()
+				b.StopTimer()
+				if c.seriesCount != 100_000-expired {
+					b.Fatalf("remaining series = %d", c.seriesCount)
+				}
+			}
+		})
 	}
 }
 
@@ -548,7 +608,7 @@ func BenchmarkRangeRemoteSeries100000Metrics(b *testing.B) {
 	benchmarkRangeRemoteSeries(b, 100_000)
 }
 
-func benchmarkRangeRemoteSeries(b *testing.B, count int) {
+func benchmarkRemoteSnapshot(b *testing.B, count int) *snapshot {
 	b.Helper()
 	commonLabels, err := exportedCommonLabels(Config{
 		ServiceName: "svc",
@@ -583,6 +643,62 @@ func benchmarkRangeRemoteSeries(b *testing.B, count int) {
 		b.Fatal(err)
 	}
 
+	return snapshot
+}
+
+// Include protobuf encoding and compression, but exclude network latency.
+func BenchmarkRemoteWriteBatched100000Metrics(b *testing.B) {
+	benchmarkRemoteWrite(b, benchmarkRemoteSnapshot(b, 100_000), &PrometheusExporterConfig{RemoteWriteBatchSeries: 10_000})
+}
+
+func BenchmarkRemoteWriteWideTail(b *testing.B) {
+	common, err := exportedCommonLabels(validationTestConfig())
+	if err != nil {
+		b.Fatal(err)
+	}
+	builder, err := newSnapshotBuilder(snapshotBuildConfig{namespace: "m", subsystem: "s", commonLabels: common, capturedAt: time.Unix(123, 0)})
+	if err != nil {
+		b.Fatal(err)
+	}
+	for i := range 31 {
+		if err := builder.AppendScalar("a"+strconv.Itoa(i), Gauge, float64(i), nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+	labels := make([]SnapshotLabel, 28)
+	for j := range labels {
+		labels[j] = SnapshotLabel{Name: "l" + strconv.Itoa(j), Value: "v"}
+	}
+	if err := builder.AppendScalar("z", Gauge, 4, labels); err != nil {
+		b.Fatal(err)
+	}
+	snapshot, err := builder.Finish()
+	if err != nil {
+		b.Fatal(err)
+	}
+	benchmarkRemoteWrite(b, snapshot, nil)
+}
+
+func benchmarkRemoteWrite(b *testing.B, snapshot *snapshot, config *PrometheusExporterConfig) {
+	b.Helper()
+	client := promwrite.NewClient("http://example.invalid/write", promwrite.HttpClient(&http.Client{
+		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			req.Body.Close()
+			return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+		}),
+	}))
+	manager := &managerImpl{client: client, internal: &internalMetrics{}, exporterConfig: config}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if err := manager.writeSnapshot(context.Background(), snapshot); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func benchmarkRangeRemoteSeries(b *testing.B, count int) {
+	snapshot := benchmarkRemoteSnapshot(b, count)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {

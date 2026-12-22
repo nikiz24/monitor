@@ -168,6 +168,7 @@ func (m *managerImpl) writeSnapshotWithValidator(ctx context.Context, snapshot *
 		batchSize = m.exporterConfig.RemoteWriteBatchSeries
 	}
 	batch := make([]promwrite.TimeSeries, 0, min(batchSize, total))
+	labels := remoteLabelBuffer{remaining: cap(batch), reuse: batchSize < total}
 	accepted := 0
 	batchIndex := 0
 	flush := func() error {
@@ -189,12 +190,14 @@ func (m *managerImpl) writeSnapshotWithValidator(ctx context.Context, snapshot *
 		}
 		accepted += batchLength
 		batchIndex++
+		// The synchronous write and any DNS retry have consumed these labels.
+		labels.reset(min(batchSize, total-accepted))
 		clear(batch)
 		batch = batch[:0]
 		return nil
 	}
 
-	if err := rangeRemoteSeriesValidated(snapshot, func(series promwrite.TimeSeries) error {
+	if err := rangeRemoteSeriesValidated(snapshot, &labels, func(series promwrite.TimeSeries) error {
 		batch = append(batch, series)
 		if len(batch) == batchSize {
 			return flush()
@@ -260,12 +263,12 @@ func remoteSeriesCountValidated(snapshot *snapshot) int {
 	for _, family := range snapshot.Families {
 		start := int(family.SampleStart)
 		end := start + int(family.SampleCount)
+		if family.MetricType != Histogram {
+			total += int(family.SampleCount)
+			continue
+		}
 		for index := start; index < end; index++ {
-			if family.MetricType == Histogram && index < len(snapshot.Samples) && snapshot.Samples[index].Histogram != nil {
-				total += len(snapshot.Samples[index].Histogram.Bucket) + 3
-				continue
-			}
-			total++
+			total += len(snapshot.Samples[index].Histogram.Bucket) + 3
 		}
 	}
 	return total
@@ -291,10 +294,12 @@ func rangeRemoteSeriesWithValidator(snapshot *snapshot, yield func(promwrite.Tim
 	if snapshot.legacyRemoteWrite && len(snapshot.legacyTimestamps) != len(snapshot.Samples) {
 		return fmt.Errorf("malformed legacy snapshot: %d timestamps for %d samples", len(snapshot.legacyTimestamps), len(snapshot.Samples))
 	}
-	return rangeRemoteSeriesValidated(snapshot, yield)
+	// Callbacks may retain yielded series, so never recycle their label storage.
+	labels := remoteLabelBuffer{remaining: remoteSeriesCountValidated(snapshot)}
+	return rangeRemoteSeriesValidated(snapshot, &labels, yield)
 }
 
-func rangeRemoteSeriesValidated(snapshot *snapshot, yield func(promwrite.TimeSeries) error) error {
+func rangeRemoteSeriesValidated(snapshot *snapshot, labels *remoteLabelBuffer, yield func(promwrite.TimeSeries) error) error {
 	for _, family := range snapshot.Families {
 		start := int(family.SampleStart)
 		end := start + int(family.SampleCount)
@@ -306,7 +311,7 @@ func rangeRemoteSeriesValidated(snapshot *snapshot, yield func(promwrite.TimeSer
 			}
 			emit := func(name string, value float64, extra *SnapshotLabel) error {
 				return yield(promwrite.TimeSeries{
-					Labels: remoteLabelsValidated(snapshot, sample, name, extra),
+					Labels: labels.remoteLabelsValidated(snapshot, sample, name, extra),
 					Sample: promwrite.Sample{Time: sampleTime, Value: value},
 				})
 			}
@@ -345,7 +350,51 @@ func rangeRemoteSeriesValidated(snapshot *snapshot, yield func(promwrite.TimeSer
 	return nil
 }
 
-func remoteLabelsValidated(snapshot *snapshot, sample snapshotSample, name string, extra *SnapshotLabel) []promwrite.Label {
+// remoteLabelBuffer packs consecutive series into bounded blocks. Only
+// batched writes keep blocks for reuse, and only for the duration of one write.
+type remoteLabelBuffer struct {
+	remaining int // expanded series left in this batch, including the next one
+	reuse     bool
+	blocks    [][]promwrite.Label
+	next      int
+	free      []promwrite.Label
+}
+
+func (b *remoteLabelBuffer) reset(remaining int) {
+	b.remaining = remaining
+	b.next = 0
+	b.free = nil
+}
+
+func (b *remoteLabelBuffer) take(n int) []promwrite.Label {
+	const blockLabels = 1024 // 32 KiB on 64-bit systems
+	remaining := b.remaining
+	b.remaining--
+	if len(b.free) < n {
+		if n > blockLabels || remaining <= 0 {
+			return make([]promwrite.Label, n)
+		}
+		size := n * min(remaining, blockLabels/n)
+		if !b.reuse {
+			b.free = make([]promwrite.Label, size)
+		} else {
+			if b.next == len(b.blocks) {
+				b.blocks = append(b.blocks, nil)
+			}
+			// A later batch may contain wider series.
+			if len(b.blocks[b.next]) < n {
+				b.blocks[b.next] = make([]promwrite.Label, size)
+			}
+			b.free = b.blocks[b.next]
+			b.next++
+		}
+	}
+	labels := b.free[:n:n]
+	b.free = b.free[n:]
+	return labels
+}
+
+func (b *remoteLabelBuffer) remoteLabelsValidated(snapshot *snapshot, sample snapshotSample, name string, extra *SnapshotLabel) []promwrite.Label {
 	sourceLabels := publishedSourceLabels(snapshot.SourceLabelSets, snapshot.SourceLabels, sample.SourceLabelSetID)
 	start := int(sample.LabelStart)
 	businessLabels := snapshot.Labels[start : start+int(sample.LabelCount)]
@@ -357,7 +406,7 @@ func remoteLabelsValidated(snapshot *snapshot, sample snapshotSample, name strin
 		extraArray[0] = *extra
 		extraLabels = extraArray[:]
 	}
-	labels := make([]promwrite.Label, 1+len(snapshot.CommonLabels)+len(sourceLabels)+len(businessLabels)+extraCount)
+	labels := b.take(1 + len(snapshot.CommonLabels) + len(sourceLabels) + len(businessLabels) + extraCount)
 	nameLabel := [1]snapshotLabel{{Name: "__name__", Value: name}}
 	streams := [5][]snapshotLabel{nameLabel[:], snapshot.CommonLabels, sourceLabels, businessLabels, extraLabels}
 	indexes := [5]int{}

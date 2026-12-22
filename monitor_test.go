@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +19,150 @@ import (
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 )
+
+func TestLabeledCounterOrderIndependentSeries(t *testing.T) {
+	for _, mode := range []string{"push", "pull"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := validationTestConfig()
+			if mode == "pull" {
+				cfg.PrometheusExporter = &PrometheusExporterConfig{ListenAddress: "127.0.0.1:0"}
+			}
+			c := NewLabeledCounterCollector("requests", nil)
+			m := newRegistryOnlyManager(t, cfg, c)
+			first := []string{"status", "200", "method", "GET", "route", "/v1"}
+			original := slices.Clone(first)
+			second := []string{"route", "/v1", "status", "200", "method", "GET"}
+			for _, labels := range [][]string{first, second} {
+				if err := c.tryInc("requests_total", labels...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := m.buildSnapshotWithProfile(context.Background(), mode == "push"); err != nil {
+				t.Fatal(err)
+			}
+			if got := c.Get("requests_total", "method", "GET", "route", "/v1", "status", "200"); got != 2 {
+				t.Fatalf("count = %d, want 2", got)
+			}
+			if err := c.tryInc("requests_total", "status", "200", "method", "GET", "method", "GET"); !errors.Is(err, ErrLabelConflict) {
+				t.Fatalf("duplicate key error = %v", err)
+			}
+			if err := c.dec("requests_total", second); err != nil {
+				t.Fatal(err)
+			}
+			if got := c.Get("requests_total", first...); got != 1 {
+				t.Fatalf("count after decrement = %d", got)
+			}
+			c.Set("requests_total", 7, second...)
+			if got := c.Get("requests_total", first...); got != 7 {
+				t.Fatalf("value after set = %d", got)
+			}
+			c.Delete("requests_total", first...)
+			if got := len(c.Collect()); got != 0 {
+				t.Fatalf("remaining series = %d", got)
+			}
+			if !slices.Equal(first, original) {
+				t.Fatalf("caller labels changed: %v", first)
+			}
+			if m.limiter != nil && m.limiter.series.Load() != 0 {
+				t.Fatal("series reservation leaked")
+			}
+		})
+	}
+}
+
+func testLabelOrders(n int) (forward, reverse []string) {
+	forward = make([]string, 2*n)
+	reverse = make([]string, 2*n)
+	for i := range n {
+		key, value := "label_"+strconv.Itoa(i), strconv.Itoa(i)
+		forward[2*i], forward[2*i+1] = key, value
+		j := 2 * (n - 1 - i)
+		reverse[j], reverse[j+1] = key, value
+	}
+	return forward, reverse
+}
+
+func TestLabeledCounterReorderedUpdates(t *testing.T) {
+	for _, n := range []int{2, 8, 9, 12, 29, 32, 33} {
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
+			c := NewLabeledCounterCollector("ordered", nil)
+			forward, reverse := testLabelOrders(n)
+			c.Inc("events", reverse...)
+			allocs, measured := measuredAllocsPerRun(100, func() {
+				c.Inc("events", reverse...)
+				c.Inc("events", forward...)
+			})
+			if measured && n <= 32 && allocs != 0 {
+				t.Fatalf("reordered updates allocated %.2f times", allocs)
+			}
+			if got := c.Get("events", forward...); got <= 1 || got != c.Get("events", reverse...) || c.seriesCount != 1 {
+				t.Fatalf("count=%d, series=%d", got, c.seriesCount)
+			}
+			// Force collision checks independently of the randomized bucket hash.
+			invalid := slices.Clone(reverse)
+			copy(invalid[:2], invalid[2:4])
+			if labelsEqual(forward, invalid) {
+				t.Fatal("duplicate key matched a missing label")
+			}
+			c.Delete("events", forward...)
+			if c.seriesCount != 0 {
+				t.Fatal("reordered delete left an entry")
+			}
+		})
+	}
+}
+
+func TestLabeledCounterConcurrentCleanupPreservesIncrement(t *testing.T) {
+	c := NewLabeledCounterCollector("test", nil)
+	c.SetTTL(0)
+	c.SetMaxSeries(1)
+	for i := range 4096 {
+		c.Set("events", 1, "id", "old")
+		c.Set("events", 1, "id", "new")
+		setLabeledLastUpdated(t, c, "events", []string{"id", "old"}, time.Unix(1, 0))
+		setLabeledLastUpdated(t, c, "events", []string{"id", "new"}, time.Unix(2, 0))
+		done := make(chan struct{})
+		go func() { c.ForceCleanup(); close(done) }()
+		err := c.tryInc("events", "id", "old")
+		<-done
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Cleanup either evicts old before the increment recreates it (1),
+		// or sees its new timestamp and evicts new instead (2).
+		if got := c.Get("events", "id", "old"); got != 1 && got != 2 {
+			t.Fatalf("iteration %d: count=%d after successful increment", i, got)
+		}
+	}
+}
+
+func TestGetMetricsAllowsRegistrationDuringCollect(t *testing.T) {
+	m, err := NewManager(validationTestConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	added := NewCounterCollector("added", nil)
+	added.Inc("added_total")
+	var once sync.Once
+	m.RegisterCollector(registryLegacyCollector{name: "register", collect: func() []Metric {
+		once.Do(func() { m.RegisterCollector(added) })
+		return nil
+	}})
+	first := make(chan []Metric, 1)
+	go func() { first <- m.GetMetrics() }()
+	select {
+	case result := <-first:
+		defer m.Stop()
+		if len(result) != 0 {
+			t.Fatalf("new collector visible during collection: %v", result)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("GetMetrics blocked registering a collector")
+	}
+	if result := m.GetMetrics(); len(result) != 1 || result[0].Name != "added_total" {
+		t.Fatalf("next collection = %v", result)
+	}
+}
 
 func TestLabeledCounterExistingSeriesUpdateDoesNotAllocate(t *testing.T) {
 	collector := NewLabeledCounterCollector("alloc", nil)
@@ -48,6 +193,35 @@ func TestLabeledCounterSeriesCountAfterDeleteAndCleanup(t *testing.T) {
 	metrics = collector.Collect()
 	if len(metrics) != 0 {
 		t.Fatalf("expected no series after cleanup, got %d", len(metrics))
+	}
+}
+
+func TestLabeledCounterEvictsOldestAfterTTL(t *testing.T) {
+	for _, keep := range []int{1, 13, 62, 63, 64} {
+		t.Run(strconv.Itoa(keep), func(t *testing.T) {
+			c := NewLabeledCounterCollector("test", nil)
+			limiter := newTestSeriesLimiter(100, 1<<20, 10, 1<<10, nil)
+			if err := c.setSeriesLimiter(limiter); err != nil {
+				t.Fatal(err)
+			}
+			c.SetTTL(63 * time.Second)
+			c.SetMaxSeries(keep)
+			for i := range 64 {
+				labels := []string{"route", strconv.Itoa(i)}
+				c.Inc("requests_total", labels...)
+				setLabeledLastUpdated(t, c, "requests_total", labels, time.Unix(int64(i), 0))
+			}
+			c.cleanup(time.Unix(64, 0), false)
+			want := min(keep, 63)
+			if got := limiter.series.Load(); got != int64(want) {
+				t.Fatalf("reserved = %d, want %d", got, want)
+			}
+			for i := range 64 {
+				if got := c.Get("requests_total", "route", strconv.Itoa(i)); (got == 1) != (i >= 64-want) {
+					t.Fatalf("unexpected route %d count %d", i, got)
+				}
+			}
+		})
 	}
 }
 

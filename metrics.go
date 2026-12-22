@@ -499,9 +499,7 @@ func (m *managerImpl) reportCollectorRegistrationError(err error) {
 }
 
 func (m *managerImpl) cleanupExpiringCollectors() {
-	m.mutex.RLock()
-	collectors := append([]Collector(nil), m.collectors...)
-	m.mutex.RUnlock()
+	collectors := m.registeredCollectors()
 
 	for _, collector := range collectors {
 		if expiring, ok := collector.(admissionCleanupCollector); ok {
@@ -594,9 +592,7 @@ func (m *managerImpl) detachRegisteredCollectors() {
 		return
 	}
 	m.stopped = true
-	m.mutex.RLock()
-	collectors := append([]Collector(nil), m.collectors...)
-	m.mutex.RUnlock()
+	collectors := m.registeredCollectors()
 	for _, collector := range collectors {
 		if registered, ok := collector.(managerRegisteredCollector); ok {
 			registered.unregisterManager(m.registrationToken)
@@ -604,13 +600,18 @@ func (m *managerImpl) detachRegisteredCollectors() {
 	}
 }
 
-// GetMetrics implements Manager interface
-func (m *managerImpl) GetMetrics() []Metric {
+// registeredCollectors takes a stable copy so callbacks can register new
+// collectors without holding the manager lock during collection.
+func (m *managerImpl) registeredCollectors() []Collector {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
+	return append([]Collector(nil), m.collectors...)
+}
 
+// GetMetrics implements Manager interface
+func (m *managerImpl) GetMetrics() []Metric {
 	var metrics []Metric
-	for _, collector := range m.collectors {
+	for _, collector := range m.registeredCollectors() {
 		metrics = append(metrics, collector.Collect()...)
 	}
 
@@ -752,9 +753,7 @@ func (m *managerImpl) collectIntoAppenders(ctx context.Context, business, intern
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	m.mutex.RLock()
-	collectors := append([]Collector(nil), m.collectors...)
-	m.mutex.RUnlock()
+	collectors := m.registeredCollectors()
 
 	if includeInternal {
 		if err := m.internal.CollectTo(internal); err != nil {

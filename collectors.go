@@ -1,9 +1,11 @@
 package monitor
 
 import (
+	"container/heap"
 	"fmt"
+	"hash/maphash"
 	"math"
-	"sort"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -555,50 +557,46 @@ func (c *LabeledCounterCollector) tryInc(metricName string, labels ...string) er
 	return c.tryUpdate(metricName, 1, Counter, false, labels)
 }
 
+// Keep the entry in the map until the value and its recency are both
+// visible to cleanup. Notify writers only after releasing the read lock.
+func (c *LabeledCounterCollector) updateExisting(name string, hash uint64, labels []string, value float64, metricType MetricType, set bool) bool {
+	c.mutex.RLock()
+	entry, ok := c.getValueEntryLocked(name, hash, labels)
+	if ok {
+		if set {
+			entry.set(value, metricType)
+		} else {
+			entry.add(value, metricType)
+		}
+		entry.lastUpdated.Store(time.Now().UnixNano())
+	}
+	c.mutex.RUnlock()
+	if ok {
+		c.registrations.notifyRemoteWrite()
+	}
+	return ok
+}
+
 func (c *LabeledCounterCollector) tryUpdate(metricName string, value float64, metricType MetricType, set bool, labels []string) error {
 	if c.reserveInternalFamilies.Load() {
 		if err := validateBusinessMetricFamily(metricName); err != nil {
 			return err
 		}
 	}
-	labelHash := hashLabels(labels)
-	c.mutex.RLock()
-	valueEntry, exists := c.getValueEntryLocked(metricName, labelHash, labels)
-	c.mutex.RUnlock()
-
-	now := time.Now().UnixNano()
-	if exists {
-		if set {
-			valueEntry.set(value, metricType)
-		} else {
-			valueEntry.add(value, metricType)
-		}
-		valueEntry.lastUpdated.Store(now)
-		c.registrations.notifyRemoteWrite()
+	hash := hashLabels(labels)
+	if c.updateExisting(metricName, hash, labels, value, metricType, set) {
 		return nil
 	}
-
 	c.admissionMu.Lock()
 	defer c.admissionMu.Unlock()
-
-	c.mutex.RLock()
-	valueEntry, exists = c.getValueEntryLocked(metricName, labelHash, labels)
-	c.mutex.RUnlock()
-	if exists {
-		if set {
-			valueEntry.set(value, metricType)
-		} else {
-			valueEntry.add(value, metricType)
-		}
-		valueEntry.lastUpdated.Store(now)
-		c.registrations.notifyRemoteWrite()
+	if c.updateExisting(metricName, hash, labels, value, metricType, set) {
 		return nil
 	}
 	if err := c.validateMissingLabelPairsLocked(metricName, labels); err != nil {
 		return err
 	}
 
-	reservation := seriesReservation{}
+	var reservation seriesReservation
 	if c.limiter != nil {
 		var err error
 		reservation, err = c.limiter.reserve(metricName, labels)
@@ -606,35 +604,18 @@ func (c *LabeledCounterCollector) tryUpdate(metricName string, value float64, me
 			return err
 		}
 	}
-	valueEntry = &labeledCounterValue{
+	// admissionMu serializes creators. Publish the initial value together
+	// with the new entry so a concurrent scrape cannot observe a zero value.
+	entry := &labeledCounterValue{
 		metricName:  metricName,
-		labelPairs:  append([]string(nil), labels...),
+		labelPairs:  slices.Clone(labels),
 		reservation: reservation,
 	}
-	valueEntry.metricType.Store(int32(metricType))
-	valueEntry.lastUpdated.Store(now)
+	entry.set(value, metricType)
 	c.mutex.Lock()
-	if existing, exists := c.getValueEntryLocked(metricName, labelHash, labels); exists {
-		c.mutex.Unlock()
-		releaseSeriesReservation(&valueEntry.reservation)
-		if set {
-			existing.set(value, metricType)
-		} else {
-			existing.add(value, metricType)
-		}
-		existing.lastUpdated.Store(now)
-		c.registrations.notifyRemoteWrite()
-		return nil
-	}
-	c.setValueEntryLocked(metricName, labelHash, valueEntry)
+	entry.lastUpdated.Store(time.Now().UnixNano())
+	c.setValueEntryLocked(metricName, hash, entry)
 	c.mutex.Unlock()
-
-	if set {
-		valueEntry.set(value, metricType)
-	} else {
-		valueEntry.add(value, metricType)
-	}
-	valueEntry.lastUpdated.Store(now)
 	c.registrations.notifyRemoteWrite()
 	return nil
 }
@@ -695,27 +676,13 @@ func (c *LabeledCounterCollector) dec(metricName string, labels []string) error 
 			return err
 		}
 	}
-	labelHash := hashLabels(labels)
-	c.mutex.RLock()
-	valueEntry, exists := c.getValueEntryLocked(metricName, labelHash, labels)
-	c.mutex.RUnlock()
-
-	if exists {
-		valueEntry.add(-1, Counter)
-		valueEntry.lastUpdated.Store(time.Now().UnixNano())
-		c.registrations.notifyRemoteWrite()
+	hash := hashLabels(labels)
+	if c.updateExisting(metricName, hash, labels, -1, Counter, false) {
 		return nil
 	}
-
 	c.admissionMu.Lock()
 	defer c.admissionMu.Unlock()
-	c.mutex.RLock()
-	valueEntry, exists = c.getValueEntryLocked(metricName, labelHash, labels)
-	c.mutex.RUnlock()
-	if exists {
-		valueEntry.add(-1, Counter)
-		valueEntry.lastUpdated.Store(time.Now().UnixNano())
-		c.registrations.notifyRemoteWrite()
+	if c.updateExisting(metricName, hash, labels, -1, Counter, false) {
 		return nil
 	}
 	return c.validateMissingLabelPairsLocked(metricName, labels)
@@ -902,37 +869,91 @@ func (c *LabeledCounterCollector) maybeCleanup(now time.Time, valueCount int) {
 	}
 }
 
+type evictionCandidate struct {
+	entry *labeledCounterValue
+	hash  uint64
+	last  int64
+}
+
+// evictionHeap keeps the oldest candidates, with the newest at the root.
+type evictionHeap []evictionCandidate
+
+func (h evictionHeap) Len() int           { return len(h) }
+func (h evictionHeap) Less(i, j int) bool { return h[i].last > h[j].last }
+func (h evictionHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *evictionHeap) Push(x any)        { *h = append(*h, x.(evictionCandidate)) }
+func (h *evictionHeap) Pop() any {
+	old := *h
+	last := old[len(old)-1]
+	old[len(old)-1] = evictionCandidate{}
+	*h = old[:len(old)-1]
+	return last
+}
+
+func (h *evictionHeap) consider(candidate evictionCandidate) {
+	if len(*h) < cap(*h) {
+		*h = append(*h, candidate)
+		if len(*h) == cap(*h) {
+			heap.Init(h)
+		}
+	} else if candidate.last < (*h)[0].last {
+		(*h)[0] = candidate
+		heap.Fix(h, 0)
+	}
+}
+
+func (c *LabeledCounterCollector) oldestLocked(count int) evictionHeap {
+	oldest := make(evictionHeap, 0, count)
+	for _, entries := range c.values {
+		for hash, bucket := range entries {
+			for _, entry := range bucket {
+				oldest.consider(evictionCandidate{entry, hash, entry.lastUpdated.Load()})
+			}
+		}
+	}
+	return oldest
+}
+
 func (c *LabeledCounterCollector) cleanup(now time.Time, report bool) {
 	c.mutex.Lock()
 	initialCount := c.valueCountLocked()
 	c.lastCleanup = now
-	removedReservations := make([]*seriesReservation, 0)
+	var removedReservations []*seriesReservation
+	recordRemoval := func(v *labeledCounterValue) {
+		if v.reservation.owner != nil {
+			removedReservations = append(removedReservations, &v.reservation)
+		}
+	}
 
-	ttlCleaned := 0
-	maxSeriesCleaned := 0
-
-	// TTL cleanup
+	// When just one series is over the limit, remember the oldest during
+	// expiry. Larger overflows only need a heap if expiry leaves an excess.
+	var oldest evictionCandidate
+	trackOldest := c.maxSeries > 0 && initialCount-c.maxSeries == 1
 	if c.seriesTTL > 0 {
 		cutoff := now.Add(-c.seriesTTL).UnixNano()
 		for metricName, entries := range c.values {
-			for labelHash, bucket := range entries {
+			for hash, bucket := range entries {
 				filtered := bucket[:0]
 				for _, v := range bucket {
-					if v.lastUpdated.Load() < cutoff {
-						ttlCleaned++
+					last := v.lastUpdated.Load()
+					if last < cutoff {
 						c.seriesCount--
-						removedReservations = append(removedReservations, &v.reservation)
+						recordRemoval(v)
 						continue
+					}
+					if trackOldest && (oldest.entry == nil || last < oldest.last) {
+						oldest = evictionCandidate{v, hash, last}
 					}
 					filtered = append(filtered, v)
 				}
-				for i := len(filtered); i < len(bucket); i++ {
-					bucket[i] = nil
+				if len(filtered) == len(bucket) {
+					continue
 				}
+				clear(bucket[len(filtered):])
 				if len(filtered) == 0 {
-					delete(entries, labelHash)
+					delete(entries, hash)
 				} else {
-					entries[labelHash] = filtered
+					entries[hash] = filtered
 				}
 			}
 			if len(entries) == 0 {
@@ -940,51 +961,22 @@ func (c *LabeledCounterCollector) cleanup(now time.Time, report bool) {
 			}
 		}
 	}
-
-	// Max series cleanup (LRU eviction)
-	if c.maxSeries > 0 && c.valueCountLocked() > c.maxSeries {
-		pairs := make([]struct {
-			metricName string
-			labelHash  uint64
-			valueEntry *labeledCounterValue
-			last       int64
-		}, 0, c.valueCountLocked())
-		for metricName, entries := range c.values {
-			for labelHash, bucket := range entries {
-				for _, v := range bucket {
-					pairs = append(pairs, struct {
-						metricName string
-						labelHash  uint64
-						valueEntry *labeledCounterValue
-						last       int64
-					}{metricName: metricName, labelHash: labelHash, valueEntry: v, last: v.lastUpdated.Load()})
-				}
-			}
+	ttlCleaned := initialCount - c.seriesCount
+	if excess := c.seriesCount - c.maxSeries; c.maxSeries > 0 && excess > 0 {
+		var victims []evictionCandidate
+		if oldest.entry != nil {
+			victims = []evictionCandidate{oldest}
+		} else {
+			victims = c.oldestLocked(excess)
 		}
-		sort.Slice(pairs, func(i, j int) bool { return pairs[i].last < pairs[j].last })
-		excess := c.valueCountLocked() - c.maxSeries
-		for i := 0; i < excess; i++ {
-			entries := c.values[pairs[i].metricName]
-			bucket := entries[pairs[i].labelHash]
-			var removed bool
-			bucket, removed = removeValueEntry(bucket, pairs[i].valueEntry)
-			if !removed {
-				continue
+		for _, candidate := range victims {
+			v := candidate.entry
+			if removed := c.deleteValueEntryLocked(v.metricName, candidate.hash, v.labelPairs); removed != nil {
+				recordRemoval(removed)
 			}
-			c.seriesCount--
-			removedReservations = append(removedReservations, &pairs[i].valueEntry.reservation)
-			if len(bucket) == 0 {
-				delete(entries, pairs[i].labelHash)
-			} else {
-				entries[pairs[i].labelHash] = bucket
-			}
-			if len(entries) == 0 {
-				delete(c.values, pairs[i].metricName)
-			}
-			maxSeriesCleaned++
 		}
 	}
-
+	maxSeriesCleaned := initialCount - ttlCleaned - c.seriesCount
 	if ttlCleaned > 0 || maxSeriesCleaned > 0 {
 		c.rebuildSnapshotCapacityHintLocked()
 	}
@@ -1115,45 +1107,47 @@ func (c *LabeledCounterCollector) valueCountLocked() int {
 	return c.seriesCount
 }
 
-func labelsEqual(a []string, b []string) bool {
-	if len(a) != len(b) {
+// Stored pairs have unique names. Check every stored pair against the
+// input so a duplicate input key cannot stand in for a missing label.
+func labelsEqual(stored, input []string) bool {
+	if len(stored) != len(input) || len(input)%2 != 0 {
 		return false
 	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
+	if slices.Equal(stored, input) {
+		return true
+	}
+	// Bound the quadratic fallback for collectors with custom label limits.
+	if len(input) > 64 {
+		values := labelsToMap(input)
+		for i := 0; i < len(stored); i += 2 {
+			if v, ok := values[stored[i]]; !ok || v != stored[i+1] {
+				return false
+			}
 		}
+		return true
+	}
+outer:
+	for i := 0; i < len(stored); i += 2 {
+		for j := 0; j < len(input); j += 2 {
+			if stored[i] == input[j] && stored[i+1] == input[j+1] {
+				continue outer
+			}
+		}
+		return false
 	}
 	return true
 }
 
-func hashLabels(labels []string) uint64 {
-	const (
-		offset64 = 14695981039346656037
-		prime64  = 1099511628211
-	)
+var labelHashSeed = maphash.MakeSeed()
 
-	hash := uint64(offset64)
-	for _, label := range labels {
-		for i := 0; i < len(label); i++ {
-			hash ^= uint64(label[i])
-			hash *= prime64
-		}
-		hash ^= 0xff
-		hash *= prime64
+// Sum independent pair hashes to make the bucket order-independent. Keep
+// the first caller's order so repeated updates usually match directly.
+func hashLabels(labels []string) uint64 {
+	var hash uint64
+	for i := 1; i < len(labels); i += 2 {
+		hash += maphash.Comparable(labelHashSeed, [2]string{labels[i-1], labels[i]})
 	}
 	return hash
-}
-
-func removeValueEntry(bucket []*labeledCounterValue, valueEntry *labeledCounterValue) ([]*labeledCounterValue, bool) {
-	for i, candidate := range bucket {
-		if candidate == valueEntry {
-			copy(bucket[i:], bucket[i+1:])
-			bucket[len(bucket)-1] = nil
-			return bucket[:len(bucket)-1], true
-		}
-	}
-	return bucket, false
 }
 
 func labelsToMap(labels []string) map[string]string {
